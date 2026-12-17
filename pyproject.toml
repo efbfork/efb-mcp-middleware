@@ -1,0 +1,25 @@
+[project]
+name = "efb-mcp-middleware"
+version = "0.1.0"
+description = "Let an AI agent read bridged chats and send messages over MCP, for EFB Telegram Master."
+requires-python = ">=3.10"
+# Also needs efb-telegram-master (the Ovler-Young fork); it is not on PyPI in that form.
+# Install with a constraint cffi==1.17.1 where cairocffi is present.
+dependencies = ["ehforwarderbot>=2.1.1", "mcp>=2.3,<3", "pillow", "ruamel.yaml"]
+
+[project.optional-dependencies]
+tests = ["pytest"]
+
+[project.entry-points."ehforwarderbot.middleware"]
+"mcp.bridge" = "efb_mcp_middleware:McpBridgeMiddleware"
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["efb_mcp_middleware*"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"

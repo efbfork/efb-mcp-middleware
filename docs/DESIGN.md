@@ -1,0 +1,172 @@
+# efb-mcp-middleware 设计
+
+让 AI Agent 通过 MCP 读取 EFB 桥接的聊天（包括自己发的和对方发的）、看图、按 ID 或时间定位，并代为发消息。
+数据直接读 ETM 已有的表（生产环境在 PostgreSQL 上），不另建消息库。只依赖 ETM，不管对面接的是 QQ 还是微信：
+slave 一侧只用 EFB 的通用接口。
+
+## 1. 架构
+
+```
+EFB 进程
+ ├─ ETM（master）── 写 msglog / slavechatinfo / topicassoc ──> PG
+ ├─ slave（QQ / 微信 / 任意）
+ └─ mcp.bridge middleware
+      ├─ process_message / process_status：原样放行，什么都不做
+      └─ MCP server 线程（asyncio，Streamable HTTP，127.0.0.1:<port>/mcp，Bearer token）
+           ├─ 读：ETM 的模型和连接（coordinator.master.db），只做查询
+           ├─ 看图：ETM 的 bot_manager.get_file
+           └─ 发：coordinator.send_message → slave，再回显到 master
+```
+
+- 跟 `efb-chat-digest-middleware` 一样，用 ETM 自己的 peewee 模型和数据库连接，不单独连数据库，也不需要数据库密码。
+- MCP server 跑在 EFB 进程里：发消息要用进程内的 `coordinator`，看图要用 ETM 的 bot。
+- 只监听本机。远程用 SSH 隧道。
+- 不建表，也不改 ETM 的表。
+
+## 2. 读哪些表
+
+| 表 | 用途 |
+|---|---|
+| `slavechatinfo` | 聊天列表：`slave_channel_id`、`slave_chat_uid`、名称、备注名、类型（group/private）。生产库里这张表没有群成员行（`slave_chat_group_id` 非空的行数为 0），所以不从这里取成员 |
+| `msglog` | 消息：`master_msg_id`（`<tg_chat_id>.<tg_msg_id>`）、`master_msg_id_alt`、`slave_origin_uid`、`slave_member_uid`、`slave_message_id`、`text`、`msg_type`、`media_type`、`file_id`、`sent_to`、`master_message_thread_id`、`time`、`pickle` |
+| `msglogmember` | 合并消息里每条子消息的 `master_msg_id`、`slave_origin_uid`、`slave_message_id`，用来按 slave 消息 ID 反查 |
+| `topicassoc` | Telegram Topic 和 slave 聊天的对应关系，用来把 Telegram 链接换算成聊天 |
+
+以下规则沿用 digest 插件在生产库上已经核实过的结论：
+
+- **时间**：`msglog.time` 是不带时区的 UTC。返回给 Agent 时转成 `Asia/Shanghai`（可配置），格式为 ISO 8601，带偏移。
+- **方向**：`sent_to` 是 slave 的 channel id，表示从 Telegram 发出；`sent_to` 是 ETM，表示从对面收到。
+- **“我”**：`slave_member_uid`（合并消息里是子消息的 `author_uid`）按空格拆开，第二段是 `__self__` 就是“我”。
+  `slave_member_uid` 的格式是 `<channel> <uid> <chat_uid>`。这条规则同时覆盖从 Telegram 发的和在手机上自己发的，
+  已在生产库上核对过（近 30 天：Telegram 发出的行都带 `__self__`；对面一侧的行里 WeChat 1,118 条、QQ 243 条是手机上自己发的）。
+- **QQ 回显去重**：QQ 一侧（go-cqhttp 的 `handle_own_messages`）会把 Telegram 发出的每条消息再报告一遍：同一个
+  `slave_origin_uid` 和 `slave_message_id` 下，除了 `sent_to` 是 slave 的那行，还有一行 `sent_to` 是 ETM、成员是 `__self__` 的。
+  后一行在所有列表、搜索和 `get_updates` 里丢掉，否则 `from=me` 会返回两遍。WeChat 没有这种情况。
+- **合并消息**：一条 Telegram 消息可能合并了 1 到 35 条源消息，明细在 `pickle['aggregate']`。只展开 `status=active`
+  的子消息，按 UTF-16 偏移切出各自的文字。每条子消息单独返回，用 `master_msg_id#<序号>` 作 ID。
+  - 一条合并消息里常有多个作者（近期样本里约 76%），而 `msglog.slave_member_uid` 只记第一条子消息的作者，所以作者、
+    `from` 过滤和“我”都要按展开后的子消息判断，不能在 SQL 里按 `slave_member_uid` 过滤；翻页时要一直读到凑够 `limit` 条匹配的子消息。
+  - `msglog.time` 是第一条子消息的时间，只在插入时写一次；之后子消息还会继续追加（实测首尾间隔 p90 约 11 分钟，最长约 1.8 小时）。
+    每条子消息自己的接收时间是 `received_time`（不带时区的 UTC）。
+- **链接卡片**：`pickle['attributes']` 里的标题和 URL 拼进文字里。
+- **作者名**：合并消息取子消息的 `author_name`，没有就用 `uid`。Telegram 一侧发出的消息 msglog 里没有用户名，统一显示成“我”。
+- **引用**：`pickle['target']` 是被回复消息的 `master_msg_id`。
+
+这是一个独立插件，不改 ETM，也不依赖 digest 插件。展开合并消息、拼链接卡片、查作者名这几段在本插件里自己实现，
+可以参考 digest 插件的 `rows.py`。
+
+## 3. MCP 工具
+
+ID 约定：
+- `chat` 就是 `slave_origin_uid` 存的原值 `<slave_channel_id> <slave_chat_uid>`，中间是一个空格（例如 `milkice.qq group_12345`），不做转换；
+- `message` 写成 `master_msg_id`，合并消息里的子消息加 `#n`。
+
+每条结果都带这两个 ID，Agent 拿到后可以直接传给下一个工具。
+
+| 工具 | 参数 | 返回 |
+|---|---|---|
+| `list_chats` | `query?`、`type?`、`active_since?`、`limit=50` | 名称、类型、最后一条消息的时间、`active_since` 之后的条数 |
+| `get_chat` | `chat` | 聊天详情和成员。成员只来自 `msglog` 和合并消息子消息里出现过的作者（不调用 slave 的 `get_chat`），按时间和数量限定，即“最近见过”的成员 |
+| `get_messages` | `chat`、`before?`/`after?`（时间或消息 ID）、`from?`（`me`、`others` 或成员 uid，即 `slave_member_uid` 的第二段）、`limit=50` | 按时间排序的消息，带 `has_more` 和翻页游标 |
+| `search_messages` | `query`、`chat?`、`from?`、`since?`、`until?`、`limit=30` | 命中的消息；不给时间范围时只搜最近 7 天 |
+| `locate` | `ref`、`chat?`、`context=10` | 定位到的消息，加上前后各 `context` 条 |
+| `get_updates` | `since`（游标或时间）、`chats?` | 各聊天从 `since` 起的新消息（含合并消息后来追加的子消息），以及新的游标 |
+| `get_media` | `message`、`max_side=1024` | 图片或贴纸：MCP `ImageContent`，按 `max_side` 缩放，GIF 取第一帧；其他类型只给元数据 |
+| `send_message` | `chat`、`text?`、`image?`（base64 或本机路径）、`reply_to?` | 发送结果、新消息 ID |
+
+`locate` 的 `ref` 可以是以下几种：
+- Telegram 链接：`t.me/c/<id>/<msg>` 或 `t.me/c/<id>/<topic>/<msg>`，换算成 `-100<id>.<msg>`（只有 `-100` 开头的超级群才有这种链接）；
+- slave 消息 ID：在 `msglog.slave_message_id` 和 `msglogmember` 两处都查（合并消息的子消息只在后者里）；
+- `master_msg_id`，同时也匹配 `master_msg_id_alt`；
+- 时间：`2026-12-16 21:30`、`昨天 21:30`、`21:30`（指今天）。按时间定位时取 `chat` 里离该时刻最近的一条。
+  不给 `chat` 而匹配到多个聊天时，返回候选列表，不替 Agent 选。
+
+返回的消息长这样：
+
+```json
+{"id": "-1001234567890.88123", "chat": "milkice.qq group_12345", "time": "2026-12-16T21:30:05+08:00",
+ "from": {"uid": "10001", "name": "张三", "me": false},
+ "type": "image", "text": "看这个", "reply_to": "-1001234567890.88120", "media": true}
+```
+
+搜索用 `text ILIKE`，并且一定带时间范围。中文用 PG 自带的全文检索效果不好。
+生产库上实测（`msglog` 约 1630 万行、近 30 天约 44.6 万行，`shared_buffers` 256 MB，转发也在用）：
+
+| 查询 | 耗时 |
+|---|---:|
+| 全部聊天、30 天 | 1–2 秒，要读约 700 MB |
+| 全部聊天、7 天、无命中 | 0.24 秒 |
+| 单个聊天、30 天 | 0.06 秒 |
+
+所以默认只搜最近 7 天；显式给时间范围时最多 30 天，超过 30 天直接拒绝。按聊天搜也是同样的上限。
+这条 30 天、全部聊天的查询就是验收时的计时依据。不改 ETM，也不给 ETM 的表加索引。
+合并消息的 `msglog.text` 里包含已删除的子消息，命中后要在 active 子消息切出的文字上再确认一次。
+
+`get_updates` 的游标是子消息级的时间：每次调用按 `time > 游标 − ETM 合并消息的空闲窗口（有上限）` 重读行，
+只返回接收时间晚于游标的消息和子消息，再返回新的游标。这样合并消息后来追加的子消息不会漏掉。
+
+## 4. 发消息
+
+1. `coordinator.send_message(Message(chat=<slave chat>, author=chat.self, deliver_to=<slave channel>, ...))`
+   这一步只用 EFB 的通用接口，QQ 和微信走同一条路。
+2. 发送成功后，把同一条消息再投递给 master（`deliver_to=coordinator.master`，`author=chat.self`，`uid` 填 slave 返回的 ID）。
+   ETM 会把它发到对应的 Topic 并写入 `msglog`，于是 Telegram 里能看到 Agent 替你发了什么，`locate` 和 `get_messages`
+   也能查到。文字前加可配置的前缀（默认 `🤖 `）。
+   - ETM 的 `your_message_on_slave` 如果设成 `mute`，回显会被丢掉。
+   - 有的 slave 会自己回显你发出的消息（例如 QQ），再由本插件回显就会出现两条。所以不用一个全局开关，而是用
+     `echo_channels`：只有列在里面的 slave channel，本插件才自己回显；默认为空。生产环境只需要写 `blueset.wechat`，QQ 自己会回显。
+
+限制：
+- `send_allowed_chats` 默认为空，也就是哪里都不能发；`["*"]` 表示全部允许。
+- 每个聊天每分钟最多 5 条，超了直接报错。
+- 不提供撤回、编辑和群管理。
+
+## 5. 配置
+
+`<profile>/mcp.bridge/config.yaml`：
+
+```yaml
+listen: 127.0.0.1:8766     # 8765 已被 digest 插件的网页占用
+token: ...                 # 或用环境变量 EFB_MCP_TOKEN
+timezone: Asia/Shanghai
+chats: ["*"]               # 允许读哪些聊天（slave_origin_uid）
+send_allowed_chats: []
+send_rate_per_minute: 5
+echo_channels: []         # 本插件自己回显的 slave channel id 列表，如 ["blueset.wechat"]
+echo_prefix: "🤖 "
+```
+
+在 profile 的 `config.yaml` 里，把 `mcp.bridge` 加进 `middlewares`，位置不限。Agent 这样接入：
+
+```bash
+claude mcp add --transport http efb http://127.0.0.1:8766/mcp --header "Authorization: Bearer $EFB_MCP_TOKEN"
+```
+
+## 6. 依赖
+
+- Python 3.10+，`ehforwarderbot`，`mcp>=2.3,<3`（官方 SDK 2.x），`Pillow`（缩图），`ruamel.yaml`（读配置）。
+  2.x 里 `FastMCP` 没有了，用 `from mcp.server.mcpserver import MCPServer`，`streamable_http_app()` 得到 Starlette 应用；
+  按 1.x 的示例写的代码导入不了。
+- 在已装有 cairocffi 的环境里装 `mcp` 会把 `cffi` 从 1.17.1 升到 2.x，所以安装时加约束 `cffi==1.17.1`，
+  并先用 `uv pip install --dry-run` 确认没有卸载或升级已装的包。
+- ETM 用 Ovler-Young 分支，版本不低于 digest 插件要求的那个，因为要用到 `msglog` 的 `master_message_thread_id`、
+  `pickle['aggregate']` 和 `bot_manager`。
+
+## 7. 不做的事
+
+- 不另存消息，也不另存媒体。ETM 没记下的消息（例如 ETM 上线前的），这里也查不到。
+- 不做语音转文字、OCR，也不调用任何模型。图片交给 Agent 自己看。
+- 只有一个 token，不分权限。
+
+## 8. 风险
+
+- **数据库压力**：所有查询都带 `LIMIT` 和时间范围，并且走 ETM 的连接，跟转发共用一个连接池。慢查询的处理见 §3。
+- **file_id 失效**：Telegram 的 `file_id` 和发出它的 bot 绑定，所以用 `file_bot_id` 去取；取不到时返回“图片已不可取”，不报错。
+- **隐私**：Agent 能读到 `chats` 范围内的所有内容，包括私聊。需要的话把 `chats` 收窄到群。
+
+## 9. 测试
+
+- 单元测试：用 SQLite 版的 ETM 模型造数据，覆盖两个方向、`__self__`、合并消息展开、链接卡片、各种 `locate` 输入、
+  时区换算、`send_allowed_chats` 拒绝、限速、回显。
+- MCP 层：用 SDK 的内存客户端调用每个工具，检查返回格式和 `ImageContent`。
+- 线上：在 kr_arm 上先只开读取（`send_allowed_chats: []`），用 Claude Code 连上用几天，再给一个测试群开放发送。
