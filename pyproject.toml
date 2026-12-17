@@ -5,10 +5,22 @@ description = "Let an AI agent read bridged chats and send messages over MCP, fo
 requires-python = ">=3.10"
 # Also needs efb-telegram-master (the Ovler-Young fork); it is not on PyPI in that form.
 # Install with a constraint cffi==1.17.1 where cairocffi is present.
-dependencies = ["ehforwarderbot>=2.1.1", "mcp>=2.3,<3", "pillow", "ruamel.yaml", "starlette", "uvicorn"]
+dependencies = [
+    "ehforwarderbot>=2.1.1",
+    "mcp>=2.3,<3",
+    "pillow",
+    "ruamel.yaml",
+    "starlette",
+    "uvicorn",
+    "pyjwt[crypto]",
+    "anyio",
+    "httpx2",
+    "pydantic",
+    "peewee",
+]
 
 [project.optional-dependencies]
-tests = ["pytest"]
+tests = ["pytest", "httpx"]
 
 [project.scripts]
 efb-mcp-stdio = "efb_mcp_middleware.relay:main"
