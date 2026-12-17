@@ -2,7 +2,8 @@
 
 EFB middleware that lets an AI agent read your bridged chats and, where you allow it, send messages, over the Model
 Context Protocol (MCP). It runs an MCP server inside the EFB process, on `127.0.0.1` or a private unix socket, behind
-one bearer token.
+one bearer token. It listens only locally; the optional [Cloudflare Access section](#public-https-with-oauth-cloudflare-access)
+puts it on a public HTTPS name behind a login.
 
 - Reads the messages that [EFB Telegram Master](https://github.com/Ovler-Young/efb-telegram-master) (ETM) has
   already logged, through ETM's own database connection. It keeps no copy and creates no tables.
@@ -57,6 +58,10 @@ send_allowed_chats: []     # chats the agent may send to; empty is none, ["*"] i
 send_rate_per_minute: 5    # per chat
 echo_channels: []          # slave channels whose sent messages this plugin also posts to Telegram
 echo_prefix: "🤖 "         # put before the text of such a copy
+public_host: null          # a public name the bridge also accepts in Host, see "Public HTTPS" below
+access_team: null          # Cloudflare Access team domain and app AUD tag: both set turns that login on
+access_aud: null
+access_emails: []          # if not empty, only these Access users are let in
 ```
 
 Instead of `token` in the file you can set `EFB_MCP_TOKEN` in EFB's environment. Without a token the plugin logs an
@@ -112,7 +117,31 @@ Any other MCP client that can start a stdio server command connects the same way
 connection and sshd allows forwarding, the bridge also serves Streamable HTTP: run `ssh -N -L 8766:127.0.0.1:8766
 efb-host` (or `-L 8766:/path/to/efb-mcp.sock` for a unix socket) and point the client at `http://127.0.0.1:8766/mcp`
 with the header `Authorization: Bearer <token>`. Requests without the token get 401; requests whose `Host` is not
-`127.0.0.1`, `localhost` or `[::1]` with a port get 421.
+`127.0.0.1`, `localhost` or `[::1]` with a port (or `public_host`) get 421.
+
+## Public HTTPS with OAuth (Cloudflare Access)
+
+Off by default. It lets a client that only takes a URL (a claude.ai custom connector, `claude mcp add --transport http`)
+sign in with OAuth. Cloudflare Access is the OAuth server and your identity provider does the login; the bridge adds no
+OAuth server, token store or consent page of its own. It only checks the signed `Cf-Access-Jwt-Assertion` header that
+Access adds to each request it lets through: RS256 signature against the team's keys (`https://<team>/cdn-cgi/access/certs`,
+cached for five minutes, fetched off the event loop), `iss`, `aud` and `exp`. A request without a valid one still has to
+carry the static bearer token, so the ssh relay keeps working unchanged.
+
+1. In Cloudflare Zero Trust, add a self-hosted Access application for the public host (for example
+   `efb-mcp.example.com`) with a policy that admits only you, and turn on Managed OAuth for it. Keep its redirect
+   allow-list to `https://claude.ai/api/mcp/auth_callback` and, for Claude Code, localhost. Do not enable it on an
+   application that covers other hosts: one token would then be valid for all of them. Note the application's AUD tag.
+2. Add a tunnel route for that host to the bridge (`service: unix:<path of the socket>`, or `http://127.0.0.1:8766`),
+   and the DNS record for it. Create the Access application first, so the host is never reachable without it.
+3. In the bridge's `config.yaml` set `public_host`, `access_team` (for example `yourteam.cloudflareaccess.com`) and
+   `access_aud`, optionally `access_emails`, and restart EFB. Without `public_host` the bridge answers 421 to the
+   tunnel's `Host`; there is no need for `httpHostHeader` in the tunnel.
+4. Give the client `https://<public host>/mcp`.
+
+The static bearer token does not work on the public URL: Access stops any request without its own token before it
+reaches the bridge. To undo, delete the tunnel route, the DNS record and the Access application, and remove the four
+settings.
 
 ## Disable and undo
 

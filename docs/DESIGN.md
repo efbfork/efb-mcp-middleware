@@ -12,7 +12,7 @@ EFB 进程
  ├─ slave（QQ / 微信 / 任意）
  └─ mcp.bridge middleware
       ├─ process_message / process_status：原样放行，什么都不做
-      └─ MCP server 线程（asyncio，Streamable HTTP，127.0.0.1:<port>/mcp 或 unix socket，Bearer token）
+      └─ MCP server 线程（asyncio，Streamable HTTP，127.0.0.1:<port>/mcp 或 unix socket，Bearer token；可选再收 Cloudflare Access 的 JWT）
            ├─ 读：ETM 的模型和连接（`efb_telegram_master.db` 的 `database`），只做查询
            ├─ 看图：ETM 的 bot_manager.get_file
            └─ 发：coordinator.send_message → slave，再回显到 master
@@ -20,7 +20,7 @@ EFB 进程
 
 - 跟 `efb-chat-digest-middleware` 一样，用 ETM 自己的 peewee 模型和数据库连接，不单独连数据库，也不需要数据库密码。
 - MCP server 跑在 EFB 进程里：发消息要用进程内的 `coordinator`，看图要用 ETM 的 bot。
-- 只监听本机（127.0.0.1 或 unix socket）。远程接入用 `efb-mcp-stdio` 经 ssh 转发，不开端口。
+- 只监听本机（127.0.0.1 或 unix socket）。远程接入用 `efb-mcp-stdio` 经 ssh 转发，不开端口；要用 URL 接入的客户端，可以经隧道（如 cloudflared）发布到公网，见 §5 末。
 - 不建表，也不改 ETM 的表。
 
 ## 2. 读哪些表
@@ -142,6 +142,10 @@ send_allowed_chats: []
 send_rate_per_minute: 5
 echo_channels: []         # 本插件自己回显的 slave channel id 列表，如 ["blueset.wechat"]
 echo_prefix: "🤖 "
+public_host: null          # 隧道转发来的公网域名，Host 检查也放行它
+access_team: null          # Cloudflare Access 的 team 域名和应用的 AUD；两个都写才开启
+access_aud: null
+access_emails: []          # 非空时，只放行这些 Access 用户
 ```
 
 `listen` 写成 `unix:<路径>` 时，监听一个 unix socket，文件权限 600，只有运行 EFB 的账号能连；启动时删掉上次留下的
@@ -151,6 +155,12 @@ socket 文件（路径上若是别的文件则报错，不删）。token 和 Hos
 取出 token 和 `listen`，把 stdin/stdout 上的 MCP 消息转发给运行中的 bridge（unix socket 或 TCP 端口都行），stdin 关闭即退出。
 这样客户端一侧没有 token，也不用开端口。发往 socket 的请求用 `Host: 127.0.0.1:8766`（Host 检查要求带端口）。允许转发的主机
 仍可用 `ssh -L` 连 127.0.0.1 端口或 socket，作为备选。
+
+公网 HTTPS（可选，默认关）：Cloudflare Access 做 OAuth 服务器（Managed OAuth）和登录，桥不写 OAuth 服务器、不存 token、没有授权页，
+只验证 Access 随请求带来的 `Cf-Access-Jwt-Assertion`：用 team 域名下的 JWKS（`https://<team>/cdn-cgi/access/certs`，PyJWT 缓存 5 分钟，
+在线程里取，不堵事件循环）验 RS256 签名、`iss`、`aud`、`exp`；`access_emails` 非空时还要 `email` 在名单里。验不过就退回静态 token 检查，
+所以 ssh 中继不受影响。`public_host` 加进 Host 白名单（隧道转发时 Host 是公网域名，不必在隧道上改 Host）。Access 应用只管这一个域名，
+不要在管着别的域名的应用上开 Managed OAuth（一个 token 会对它管的所有域名有效）。设置步骤和撤销见 README “Public HTTPS with OAuth (Cloudflare Access)”。
 
 在 profile 的 `config.yaml` 里，把 `mcp.bridge` 加进 `middlewares`，位置不限。Agent 怎么接入见 README 的 “Connect an agent”：客户端的配置里只有 `ssh <主机> <路径>/efb-mcp-stdio`，不含 token。
 
@@ -168,7 +178,7 @@ socket 文件（路径上若是别的文件则报错，不删）。token 和 Hos
 
 - 不另存消息，也不另存媒体。ETM 没记下的消息（例如 ETM 上线前的），这里也查不到。
 - 不做语音转文字、OCR，也不调用任何模型。图片交给 Agent 自己看。
-- 只有一个 token，不分权限。
+- 只有一个 token（或一个 Access 登录），不分权限。
 
 ## 8. 风险
 

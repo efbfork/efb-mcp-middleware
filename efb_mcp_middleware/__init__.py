@@ -17,7 +17,7 @@ from ruamel.yaml import YAML
 from .media import Media
 from .read import Reader
 from .send import Sender
-from .server import build, http_app, serve
+from .server import access_verifier, build, http_app, serve
 
 __version__ = "0.1.0"
 
@@ -32,6 +32,10 @@ DEFAULTS = {
     "send_rate_per_minute": 5,
     "echo_channels": [],
     "echo_prefix": "🤖 ",
+    "public_host": None,
+    "access_team": None,
+    "access_aud": None,
+    "access_emails": [],
 }
 
 
@@ -58,5 +62,10 @@ class McpBridgeMiddleware(Middleware):
             config["send_allowed_chats"], config["send_rate_per_minute"], config["echo_channels"], config["echo_prefix"]
         )
         listen = str(config["listen"])
-        if serve(http_app(build(reader, sender, Media(reader)), str(token)), listen):
+        team, aud = config["access_team"], config["access_aud"]
+        if bool(team) != bool(aud):
+            log.error("MCP bridge: access_team and access_aud must both be set; Cloudflare Access tokens are not used")
+        verify = access_verifier(team, aud, config["access_emails"]) if team and aud else None
+        app = http_app(build(reader, sender, Media(reader)), str(token), config["public_host"], verify)
+        if serve(app, listen):
             log.info("MCP bridge: starting on %s", listen if listen.startswith("unix:") else f"http://{listen}/mcp")

@@ -19,7 +19,9 @@ from pathlib import Path
 import anyio
 import httpx
 import httpx2
+import jwt
 import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
 from efb_telegram_master.db import MsgLog, MsgLogMember, SlaveChatInfo, database
 from mcp import Client
 from mcp.client.stdio import StdioServerParameters, stdio_client
@@ -31,7 +33,7 @@ from efb_mcp_middleware import media
 from efb_mcp_middleware.media import Media
 from efb_mcp_middleware.read import Reader
 from efb_mcp_middleware.send import Sender
-from efb_mcp_middleware.server import build, http_app, serve
+from efb_mcp_middleware.server import access_verifier, build, http_app, serve
 
 QQ = "milkice.qq group_1"
 TOKEN = "s3cret-token"
@@ -246,6 +248,92 @@ def test_http_needs_the_token_and_a_local_host(bot):
         assert anyio.run(over_http) == TOOLS
     finally:
         running.should_exit = True
+
+
+TEAM, AUD, PUBLIC = "team.example.com", "aud-tag", "efb.example.org"
+
+
+@pytest.fixture
+def access(monkeypatch):
+    """Makes tokens as Cloudflare Access does; the team's JWKS is a stub that counts its fetches."""
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    fetched = []
+
+    def jwks(self):
+        fetched.append(self.uri)
+        return {"keys": [{**json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key())), "kid": "k1"}]}
+
+    monkeypatch.setattr(jwt.PyJWKClient, "fetch_data", jwks)
+
+    def make(signing=key, **claims):
+        claims = {"aud": [AUD], "iss": f"https://{TEAM}", "exp": time.time() + 60, **claims}
+        return jwt.encode({k: v for k, v in claims.items() if v is not None}, signing, "RS256", {"kid": "k1"})
+
+    make.fetched = fetched
+    return make
+
+
+def test_http_accepts_a_valid_access_token_besides_the_static_one(bot, access):
+    port = free_port()
+    app = http_app(server_for(bot), TOKEN, PUBLIC, access_verifier(TEAM, AUD, []))
+    running = serve(app, f"127.0.0.1:{port}")
+    url = f"http://127.0.0.1:{port}/mcp"
+    try:
+        wait_started(running)
+
+        hello = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "t", "version": "1"},
+            },
+        }
+
+        def status(**headers):
+            headers["Accept"] = "application/json, text/event-stream"
+            return httpx.post(url, json=hello, headers=headers).status_code
+
+        def sent(token):
+            return {"Host": PUBLIC, "Cf-Access-Jwt-Assertion": token}
+
+        assert status(**sent(access())) == 200
+        assert status(**sent(access(aud=["other"]))) == 401
+        assert status(**sent(access(iss="https://other.example.com"))) == 401
+        assert status(**sent(access(exp=time.time() - 10))) == 401
+        assert status(**sent(access(exp=None))) == 401
+        forged = access(signing=rsa.generate_private_key(public_exponent=65537, key_size=2048))
+        assert status(**sent(forged)) == 401
+        assert status(**sent("not a token")) == 401
+        assert status(Host=PUBLIC) == 401
+        assert status(Authorization=f"Bearer {TOKEN}", Host=PUBLIC) != 401
+        assert status(Authorization=f"Bearer {TOKEN}", **sent("not a token")) == 200
+        assert status(Authorization=f"Bearer {TOKEN}", Host="evil.example") == 421
+        assert len(access.fetched) == 1  # the key set is cached, not fetched per request
+    finally:
+        running.should_exit = True
+
+
+def test_access_tokens_are_ignored_unless_configured(bot, access):
+    port = free_port()
+    running = serve(http_app(server_for(bot), TOKEN), f"127.0.0.1:{port}")
+    try:
+        wait_started(running)
+        url = f"http://127.0.0.1:{port}/mcp"
+        headers = {"Cf-Access-Jwt-Assertion": access()}
+        assert httpx.post(url, json={"jsonrpc": "2.0", "id": 1, "method": "ping"}, headers=headers).status_code == 401
+        assert not access.fetched
+    finally:
+        running.should_exit = True
+
+
+def test_access_tokens_can_be_limited_to_listed_users(access):
+    verify = access_verifier(TEAM, AUD, ["Me@Example.com"])
+    assert verify(access(email="me@example.com"))
+    assert not verify(access(email="other@example.com"))
+    assert not verify(access())
 
 
 def test_unix_socket_is_private_and_needs_the_token(bot, tmp_path):

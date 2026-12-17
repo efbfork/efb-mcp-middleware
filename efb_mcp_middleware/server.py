@@ -1,4 +1,5 @@
-"""The MCP server: eight tools over Streamable HTTP on a local port, behind one bearer token."""
+"""The MCP server: eight tools over Streamable HTTP on a local port or unix socket, behind one bearer token or, if
+configured, a Cloudflare Access token."""
 
 from __future__ import annotations
 
@@ -11,6 +12,8 @@ import stat
 import threading
 from typing import Annotated
 
+import anyio.to_thread
+import jwt
 import uvicorn
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -144,16 +147,46 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
     return server
 
 
-def http_app(server: MCPServer, token: str):
-    """The server's ASGI app at /mcp; every HTTP request must carry ``Authorization: Bearer <token>``."""
-    security = TransportSecuritySettings(allowed_hosts=LOCAL, allowed_origins=[f"http://{host}" for host in LOCAL])
-    app = server.streamable_http_app(transport_security=security)
+def access_verifier(team: str, aud: str, emails: list[str]):
+    """A function telling whether a ``Cf-Access-Jwt-Assertion`` is a current Cloudflare Access token for the app ``aud``
+    of the team domain ``team`` (and, if ``emails`` is not empty, for one of those users). The signing keys come from
+    the team's JWKS, which PyJWT caches for five minutes; it fetches with blocking I/O, so call it in a thread."""
+    issuer = f"https://{team}"
+    keys = jwt.PyJWKClient(f"{issuer}/cdn-cgi/access/certs")
+    allowed = {email.lower() for email in emails}
+
+    def verify(assertion: str) -> bool:
+        try:
+            key = keys.get_signing_key_from_jwt(assertion)
+            claims = jwt.decode(
+                assertion, key, algorithms=["RS256"], audience=aud, issuer=issuer, options={"require": ["exp"]}
+            )
+        except jwt.PyJWTError:
+            return False
+        return not allowed or str(claims.get("email", "")).lower() in allowed
+
+    return verify
+
+
+def http_app(server: MCPServer, token: str, public_host: str | None = None, verify_access=None):
+    """The server's ASGI app at /mcp; every HTTP request must carry ``Authorization: Bearer <token>``, or, if
+    ``verify_access`` is given, a ``Cf-Access-Jwt-Assertion`` it accepts. ``public_host`` is a further Host (and, over
+    https, Origin) to allow, the name a reverse proxy or tunnel forwards."""
+    hosts = [*LOCAL, public_host] if public_host else LOCAL
+    origins = [f"http://{host}" for host in LOCAL] + ([f"https://{public_host}"] if public_host else [])
+    app = server.streamable_http_app(
+        transport_security=TransportSecuritySettings(allowed_hosts=hosts, allowed_origins=origins)
+    )
     expected = f"Bearer {token}".encode()
 
     async def guarded(scope, receive, send):
         if scope["type"] == "http":
-            given = dict(scope["headers"]).get(b"authorization", b"")
-            if not hmac.compare_digest(given, expected):
+            headers = dict(scope["headers"])
+            assertion = headers.get(b"cf-access-jwt-assertion", b"").decode("latin-1")
+            allowed = hmac.compare_digest(headers.get(b"authorization", b""), expected)
+            if not allowed and verify_access and assertion:
+                allowed = await anyio.to_thread.run_sync(verify_access, assertion)
+            if not allowed:
                 deny = PlainTextResponse("Unauthorized", 401, headers={"WWW-Authenticate": "Bearer"})
                 return await deny(scope, receive, send)
         await app(scope, receive, send)
