@@ -361,3 +361,60 @@ def test_stdio_relay_exits_when_stdin_closes(bot, tmp_path):
         assert relay.wait(timeout=30) == 0
     finally:
         running.should_exit = True
+
+
+def start_relay(params):
+    """The relay with its stdin left open, as an agent that is still connected keeps it."""
+    env = {**params.env, "PYTHONWARNINGS": "ignore:pkg_resources is deprecated"}  # ehforwarderbot's, on import
+    pipes = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
+    return subprocess.Popen([params.command, *params.args], env=env, cwd=params.cwd, **pipes)
+
+
+def send(relay, id, method, params=None):
+    message = {
+        "jsonrpc": "2.0",
+        "method": method,
+        **({"id": id} if id else {}),
+        **({"params": params} if params else {}),
+    }
+    relay.stdin.write(json.dumps(message).encode() + b"\n")
+    relay.stdin.flush()
+
+
+HELLO = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}
+
+
+def test_stdio_relay_says_why_and_exits_when_there_is_no_bridge(tmp_path):
+    path = tmp_path / "mcp.sock"
+    relay = start_relay(relay_params(tmp_path, f"unix:{path}", TOKEN))
+    try:
+        send(relay, 1, "initialize", HELLO)
+        assert relay.wait(timeout=10) != 0
+        error = relay.stderr.read().decode()
+        assert error == f"efb-mcp-stdio: cannot reach the bridge at unix:{path}: [Errno 2] No such file or directory\n"
+    finally:
+        relay.kill()
+
+
+def test_stdio_relay_exits_when_the_bridge_stops(bot, tmp_path):
+    path = tmp_path / "mcp.sock"
+    running = serve(http_app(server_for(bot), TOKEN), f"unix:{path}")
+    try:
+        wait_started(running)
+        relay = start_relay(relay_params(tmp_path, f"unix:{path}", TOKEN))
+        send(relay, 1, "initialize", HELLO)
+        assert json.loads(relay.stdout.readline())["id"] == 1
+        send(relay, None, "notifications/initialized")
+        send(relay, 2, "tools/call", {"name": "list_chats", "arguments": {}})
+        assert json.loads(relay.stdout.readline())["id"] == 2
+        running.should_exit = True
+        for _ in range(100):
+            if not running.started:
+                break
+            time.sleep(0.05)
+        send(relay, 3, "tools/call", {"name": "list_chats", "arguments": {}})
+        assert relay.wait(timeout=10) != 0
+        assert relay.stderr.read().decode().startswith(f"efb-mcp-stdio: cannot reach the bridge at unix:{path}: ")
+    finally:
+        running.should_exit = True
+        relay.kill()

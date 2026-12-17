@@ -7,6 +7,8 @@ config, so the agent's machine holds no token and needs no port or forwarding.
 from __future__ import annotations
 
 import argparse
+import asyncio
+import os
 import sys
 
 import anyio
@@ -42,14 +44,35 @@ async def relay(listen: str, token: str) -> None:
     http = httpx2.AsyncClient(
         transport=transport, headers={"Authorization": f"Bearer {token}"}, timeout=httpx2.Timeout(30.0, read=300.0)
     )
-    async with (
-        http,
-        streamable_http_client(url, http_client=http) as (bridge_read, bridge_write),
-        stdio_server() as (agent_read, agent_write),
-        anyio.create_task_group() as group,
+    asyncio.get_running_loop().set_exception_handler(quiet_shutdown_race)
+    async with http, stdio_server() as (agent_read, agent_write):
+        try:
+            async with (
+                streamable_http_client(url, http_client=http) as (bridge_read, bridge_write),
+                anyio.create_task_group() as group,
+            ):
+                group.start_soon(pump, agent_read, bridge_write, group.cancel_scope)
+                group.start_soon(pump, bridge_read, agent_write, group.cancel_scope)
+        except Exception as error:
+            unreachable = error.split(httpx2.TransportError)[0] if hasattr(error, "split") else None
+            if unreachable is None:
+                raise
+            while hasattr(unreachable, "exceptions"):
+                unreachable = unreachable.exceptions[0]
+            print(f"efb-mcp-stdio: cannot reach the bridge at {listen}: {unreachable}", file=sys.stderr, flush=True)
+            # Leaving stdio_server would wait for the agent's next line: stdin is read in a thread that cannot be
+            # cancelled. Every message so far has been written and flushed.
+            os._exit(1)
+
+
+def quiet_shutdown_race(loop: asyncio.AbstractEventLoop, context: dict) -> None:
+    """Drop the one error anyio can leave at shutdown: a socket wait cancelled in the same loop pass in which the
+    socket turned readable, so asyncio's reader callback finds the future done. Pass everything else on."""
+    if isinstance(context.get("exception"), asyncio.InvalidStateError) and context.get("message", "").startswith(
+        "Exception in callback Future.set_result("
     ):
-        group.start_soon(pump, agent_read, bridge_write, group.cancel_scope)
-        group.start_soon(pump, bridge_read, agent_write, group.cancel_scope)
+        return
+    loop.default_exception_handler(context)
 
 
 def main() -> None:
