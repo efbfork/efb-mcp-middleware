@@ -152,9 +152,9 @@ def add_row(master_msg_id, origin=QQ, member="milkice.qq 555 group_1", misc=None
 def test_reply_to_plain_row(world):
     _, qq, _ = world
     add_row("-100.1")
-    add_row("-100.2", member="milkice.qq __self__ group_1", master_msg_id_alt="-100.2alt")
+    add_row("-100.2", member="milkice.qq __self__ group_1", master_msg_id_alt="-100.20")
     sender().send(QQ, text="re", reply_to="-100.1")
-    sender().send(QQ, text="re", reply_to="-100.2alt")
+    sender().send(QQ, text="re", reply_to="-100.20")
     first, second = qq.got[0][0].target, qq.got[1][0].target
     assert (first.uid, first.text, first.author.uid) == ("q-77", "the quoted words", "555")
     assert isinstance(second.author, SelfChatMember)
@@ -174,17 +174,17 @@ def test_reply_to_part_of_merged_message(world):
     }
     removed = dict(child, source_id="q-8", status="removed")
     add_row("-100.3", misc={"aggregate": {"format_version": 1, "children": [removed, child]}})
-    sender().send(QQ, text="re", reply_to="-100.3#1")
+    sender().send(QQ, text="re", reply_to="-100.3#2")  # numbered as message ids are: the removed part is #1
     target = qq.got[0][0].target
     assert (target.uid, target.text, target.author.uid, target.author.name) == ("q-9", "part two", "777", "Carol")
-    for bad in ("-100.3", "-100.3#2"):
+    for bad in ("-100.3", "-100.3#1", "-100.3#3"):
         with pytest.raises(SendError, match="merged message"):
             sender().send(QQ, text="re", reply_to=bad)
 
 
 def test_reply_to_unknown_or_other_chat(world):
     add_row("-100.1", origin="milkice.qq group_2")
-    for reply_to in ("-100.404", "-100.1"):
+    for reply_to in ("-100.404", "-100.1", "q-77"):
         with pytest.raises(SendError, match="reply_to"):
             sender().send(QQ, text="re", reply_to=reply_to)
     assert world[1].got == []

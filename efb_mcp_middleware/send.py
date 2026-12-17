@@ -21,6 +21,8 @@ from ehforwarderbot.chat import Chat, ChatMember
 from ehforwarderbot.types import MessageID
 from PIL import Image, UnidentifiedImageError
 
+from .read import parse_message_id
+
 log = logging.getLogger(__name__)
 
 SELF = "__self__"
@@ -140,8 +142,12 @@ def _read_image(image: str) -> tuple[bytes, str]:
 
 
 def _reply_target(chat: Chat, chat_id: str, reply_to: str) -> Message:
-    """The quoted message from msglog; ``<master_msg_id>#<n>`` picks the n-th (from 1) active part of a merged one."""
-    master_msg_id, _, number = reply_to.partition("#")
+    """The quoted message from msglog; ``<master_msg_id>#<n>`` picks part n of a merged one, numbered as message ids
+    are (from 1, removed parts included)."""
+    try:
+        master_msg_id, number = parse_message_id(reply_to)
+    except ValueError:
+        raise SendError(f"reply_to {reply_to!r} is not a message id") from None
     with connection_scope(database):
         row = MsgLog.get_or_none(MsgLog.master_msg_id == master_msg_id)
         if row is None:
@@ -150,15 +156,13 @@ def _reply_target(chat: Chat, chat_id: str, reply_to: str) -> Message:
             raise SendError(f"reply_to {reply_to!r} not found")
         aggregate = row.aggregate
     if aggregate is None:
-        if number or row.slave_origin_uid != chat_id:
+        if number is not None or row.slave_origin_uid != chat_id:
             raise SendError(f"reply_to {reply_to!r} is not a message of {chat_id!r}")
         return _target(chat, row.slave_message_id, row.text, MsgType(row.msg_type), row.slave_member_uid, None)
-    active = [c for c in aggregate["children"] if c["status"] == MemberStatus.ACTIVE]
-    if not number.isdigit() or not 1 <= int(number) <= len(active):
-        raise SendError(
-            f"{master_msg_id!r} is a merged message; reply to one part as {master_msg_id}#1 to #{len(active)}"
-        )
-    child = active[int(number) - 1]
+    children = aggregate["children"]
+    if number is None or not 1 <= number <= len(children) or children[number - 1]["status"] != MemberStatus.ACTIVE:
+        raise SendError(f"{master_msg_id!r} is a merged message; reply to one of its parts by that part's id (#n)")
+    child = children[number - 1]
     if child["origin_uid"] != chat_id:
         raise SendError(f"reply_to {reply_to!r} is not a message of {chat_id!r}")
     quoted = member_message(child)

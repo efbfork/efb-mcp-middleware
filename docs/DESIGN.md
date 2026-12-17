@@ -104,6 +104,8 @@ ID 约定：
 
 `get_updates` 的游标是子消息级的时间：每次调用按 `time > 游标 − ETM 合并消息的空闲窗口（有上限）` 重读行，
 只返回接收时间晚于游标的消息和子消息，再返回新的游标。这样合并消息后来追加的子消息不会漏掉。
+实际取值是往回重读 2 小时（实测合并消息最长约 1.8 小时），并且只返回至少 60 秒前收到的消息（ETM 在 Telegram 确认后才写入一行，
+行上的时间却是第一条源消息的到达时间，所以较早的行可能晚于较新的行出现）。
 
 ## 4. 发消息
 
@@ -169,4 +171,4 @@ claude mcp add --transport http efb http://127.0.0.1:8766/mcp --header "Authoriz
 - 单元测试：用 SQLite 版的 ETM 模型造数据，覆盖两个方向、`__self__`、合并消息展开、链接卡片、各种 `locate` 输入、
   时区换算、`send_allowed_chats` 拒绝、限速、回显。
 - MCP 层：用 SDK 的内存客户端调用每个工具，检查返回格式和 `ImageContent`。
-- 线上：在 kr_arm 上先只开读取（`send_allowed_chats: []`），用 Claude Code 连上用几天，再给一个测试群开放发送。
+- 线上：在生产环境先只开读取（`send_allowed_chats: []`），用 Claude Code 连上用几天，再给一个测试群开放发送。

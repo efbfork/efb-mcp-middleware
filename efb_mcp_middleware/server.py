@@ -1,0 +1,159 @@
+"""The MCP server: eight tools over Streamable HTTP on a local port, behind one bearer token."""
+
+from __future__ import annotations
+
+import functools
+import hmac
+import threading
+from typing import Annotated
+
+import uvicorn
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.transport_security import TransportSecuritySettings
+from pydantic import Field
+from starlette.responses import PlainTextResponse
+
+from .media import Media
+from .read import Reader
+from .send import Sender, SendError
+
+# Requests must name this machine in Host (and Origin, if any), so that a web page cannot reach the port through a
+# DNS name it controls. An SSH tunnel's local end is one of these too.
+LOCAL = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
+
+Chat = Annotated[str, Field(description='A chat id as tools return it, e.g. "milkice.qq group_12345"')]
+Time = Annotated[str, Field(description='ISO 8601, "2026-12-16 21:30", "昨天 21:30" or "21:30"; local time')]
+Limit = Annotated[int, Field(ge=1, le=200)]
+From = Annotated[str | None, Field(alias="from", description='"me", "others" or a member uid')]
+# Tool calls running at once. Each holds one of ETM's database connections (8 by default) while it reads, and
+# forwarding needs the rest.
+CONCURRENT_CALLS = 3
+
+
+def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
+    server = MCPServer(
+        "efb",
+        instructions="Chats bridged by EH Forwarder Bot (QQ, WeChat) into Telegram. Message ids are "
+        "<telegram chat>.<telegram message>, with #n for one part of a merged message; pass ids and cursors "
+        "back as given.",
+    )
+
+    calls = threading.BoundedSemaphore(CONCURRENT_CALLS)
+
+    def tool(fn):
+        """Register ``fn``; the SDK runs it in a worker thread. A refusal becomes an error result for the agent."""
+
+        @functools.wraps(fn)
+        def run(**kwargs):
+            if "from" in kwargs:  # a Python keyword, so the function takes it as from_
+                kwargs["from_"] = kwargs.pop("from")
+            try:
+                with calls:
+                    return fn(**kwargs)
+            except (ValueError, SendError) as error:
+                raise ToolError(str(error)) from None
+
+        server.add_tool(run, structured_output=False)
+
+    @tool
+    def list_chats(
+        query: str | None = None, type: str | None = None, active_since: Time | None = None, limit: Limit = 50
+    ) -> dict:
+        """Chats, most recently active first, with the last message time and the number of messages since
+        active_since (default: the last 7 days). query matches name, alias or chat id; type is group or private.
+        With active_since only chats active since then."""
+        return reader.list_chats(query, type, active_since, limit)
+
+    @tool
+    def get_chat(chat: Chat) -> dict:
+        """A chat and the members seen in its messages of the last 7 days."""
+        return reader.get_chat(chat)
+
+    @tool
+    def get_messages(
+        chat: Chat,
+        before: str | None = None,
+        after: str | None = None,
+        from_: From = None,
+        limit: Limit = 50,
+    ) -> dict:
+        """Messages of a chat in time order: the newest, or those before/after a time or message id. While
+        has_more, pass cursor as before (or as after, if this call had after) for the next page."""
+        return reader.get_messages(chat, before, after, from_, limit)
+
+    @tool
+    def search_messages(
+        query: str,
+        chat: Chat | None = None,
+        from_: From = None,
+        since: Time | None = None,
+        until: Time | None = None,
+        limit: Limit = 30,
+    ) -> dict:
+        """Messages containing query (case ignored), newest first, between since and until: by default the last 7
+        days, at most 30 days per call."""
+        return reader.search_messages(query, chat, from_, since, until, limit)
+
+    @tool
+    def locate(
+        ref: Annotated[str, Field(description="A t.me/c link, a message id, a slave message id or a time")],
+        chat: Chat | None = None,
+        context: Annotated[int, Field(ge=0, le=50)] = 10,
+    ) -> dict:
+        """Find one message and return it with context messages either side. Matches in several chats come back
+        as candidates to choose from."""
+        return reader.locate(ref, chat, context)
+
+    @tool
+    def get_updates(
+        since: Annotated[str, Field(description="The cursor of the last call, or a time")],
+        chats: list[str] | None = None,
+    ) -> dict:
+        """Messages that arrived after since, including parts added later to a merged message, in arrival order,
+        and the cursor for the next call. A message shows up here a minute after it arrives."""
+        return reader.get_updates(since, chats)
+
+    @tool
+    def get_media(message: str, max_side: Annotated[int, Field(ge=64, le=2048)] = 1024) -> list:
+        """The picture of a photo, sticker or animation message (its first frame), shrunk to fit max_side; for
+        other kinds only a description."""
+        return media.get(message, max_side)
+
+    @tool
+    def send_message(
+        chat: Chat,
+        text: str | None = None,
+        image: Annotated[str | None, Field(description="base64, or a file path on the EFB host")] = None,
+        reply_to: Annotated[str | None, Field(description="A message id of the same chat")] = None,
+    ) -> dict:
+        """Send text, an image or both to a chat as yourself, only where the configuration allows it."""
+        return sender.send(chat, text, image, reply_to)
+
+    return server
+
+
+def http_app(server: MCPServer, token: str):
+    """The server's ASGI app at /mcp; every HTTP request must carry ``Authorization: Bearer <token>``."""
+    security = TransportSecuritySettings(allowed_hosts=LOCAL, allowed_origins=[f"http://{host}" for host in LOCAL])
+    app = server.streamable_http_app(transport_security=security)
+    expected = f"Bearer {token}".encode()
+
+    async def guarded(scope, receive, send):
+        if scope["type"] == "http":
+            given = dict(scope["headers"]).get(b"authorization", b"")
+            if not hmac.compare_digest(given, expected):
+                deny = PlainTextResponse("Unauthorized", 401, headers={"WWW-Authenticate": "Bearer"})
+                return await deny(scope, receive, send)
+        await app(scope, receive, send)
+
+    return guarded
+
+
+def serve(app, host: str, port: int) -> uvicorn.Server:
+    """Run ``app`` in a daemon thread, off EFB's main thread (uvicorn then installs no signal handlers). If the port
+    is taken, uvicorn logs it and the thread ends; EFB keeps running."""
+    # log_config=None: leave EFB's logging as it is.
+    server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_config=None, access_log=False))
+    threading.Thread(target=server.run, name="mcp bridge", daemon=True).start()
+    return server

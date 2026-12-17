@@ -1,0 +1,239 @@
+"""The MCP tools through the SDK's own client, against ETM's models on SQLite and a fake Telegram bot."""
+
+import base64
+import datetime
+import io
+import json
+import logging
+import pickle
+import shutil
+import socket
+import subprocess
+import time
+import types
+
+import anyio
+import httpx
+import httpx2
+import pytest
+from efb_telegram_master.db import MsgLog, MsgLogMember, SlaveChatInfo, database
+from mcp import Client
+from mcp.client.streamable_http import streamable_http_client
+from peewee import SqliteDatabase
+from PIL import Image
+
+from efb_mcp_middleware import media
+from efb_mcp_middleware.media import Media
+from efb_mcp_middleware.read import Reader
+from efb_mcp_middleware.send import Sender
+from efb_mcp_middleware.server import build, http_app, serve
+
+QQ = "milkice.qq group_1"
+TOKEN = "s3cret-token"
+TOOLS = {
+    "list_chats",
+    "get_chat",
+    "get_messages",
+    "search_messages",
+    "locate",
+    "get_updates",
+    "get_media",
+    "send_message",
+}
+
+
+class FakeBotManager:
+    """Serves each file id from a local file, as a local Bot API server does, or fails for unknown ids."""
+
+    def __init__(self, files):
+        self.files, self.asked = files, []
+
+    def get_file(self, file_id, *, sender_bot_id=None):
+        self.asked.append((file_id, sender_bot_id))
+        if file_id not in self.files:
+            raise RuntimeError("Bad Request: wrong file_id")
+        return types.SimpleNamespace(file_path=str(self.files[file_id]))
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+
+
+def add(master_id, text, minutes_ago, media_type="Text", file_id=None, mime=None, misc=None, who="10001"):
+    MsgLog.create(
+        master_msg_id=master_id,
+        slave_message_id=f"s{master_id}",
+        text=text,
+        slave_origin_uid=QQ,
+        slave_member_uid=f"milkice.qq {who} group_1",
+        media_type=media_type,
+        mime=mime,
+        file_id=file_id,
+        msg_type="Image" if file_id else "Text",
+        pickle=misc and pickle.dumps(misc),
+        sent_to="blueset.telegram",
+        time=now() - datetime.timedelta(minutes=minutes_ago),
+    )
+
+
+def picture(path, size, color, fmt="PNG", **save):
+    Image.new("RGB", size, color).save(path, fmt, **save)
+    return path
+
+
+@pytest.fixture
+def bot(tmp_path):
+    database.initialize(SqliteDatabase(str(tmp_path / "tgdata.db")))
+    database.create_tables([MsgLog, MsgLogMember, SlaveChatInfo])
+    SlaveChatInfo.create(
+        slave_channel_id="milkice.qq",
+        slave_channel_emoji="Q",
+        slave_chat_uid="group_1",
+        slave_chat_name="爬山群",
+        slave_chat_type="Group",
+    )
+    add("-1001.1", "hello world", 30)
+    add("-1001.2", "a photo", 20, "Photo", "photo-id", "image/jpeg", {"file_bot_id": "777"})
+    add("-1001.3", "", 10, "Document", "doc-id", "application/pdf")
+    gif = tmp_path / "anim.gif"
+    red, blue = Image.new("RGB", (40, 20), "red"), Image.new("RGB", (40, 20), "blue")
+    red.save(gif, "GIF", save_all=True, append_images=[blue])
+    add("-1001.4", "", 5, "Animation", "gif-id", "image/gif")
+    add("-1001.5", "", 4, "Photo", "expired-id", "image/jpeg")
+    yield FakeBotManager({"photo-id": picture(tmp_path / "big.png", (2000, 1000), "green"), "gif-id": gif})
+    database.close()
+
+
+def server_for(bot_manager):
+    reader = Reader()
+    return build(reader, Sender(), Media(reader, bot_manager))
+
+
+def call(server, name, arguments):
+    async def run():
+        async with Client(server) as client:
+            return await client.call_tool(name, arguments)
+
+    return anyio.run(run)
+
+
+def answer(result):
+    assert not result.is_error, result.content
+    return json.loads(result.content[-1].text)
+
+
+def test_each_tool_answers_in_its_shape(bot):
+    server = server_for(bot)
+
+    async def tool_names():
+        async with Client(server) as client:
+            return {tool.name for tool in (await client.list_tools()).tools}
+
+    assert anyio.run(tool_names) == TOOLS
+    chats = answer(call(server, "list_chats", {}))
+    assert [c["chat"] for c in chats["chats"]] == [QQ] and chats["chats"][0]["messages_since"] == 5
+    assert [m["uid"] for m in answer(call(server, "get_chat", {"chat": QQ}))["members"]] == ["10001"]
+    page = answer(call(server, "get_messages", {"chat": QQ, "from": "others", "limit": 2}))
+    assert [m["id"] for m in page["messages"]] == ["-1001.4", "-1001.5"] and page["has_more"]
+    assert answer(call(server, "get_messages", {"chat": QQ, "from": "me"}))["messages"] == []
+    found = answer(call(server, "search_messages", {"query": "WORLD"}))
+    assert [m["id"] for m in found["messages"]] == ["-1001.1"]
+    located = answer(call(server, "locate", {"ref": "t.me/c/1/2", "context": 1}))
+    assert (located["message"]["id"], located["before"][0]["id"], located["after"][0]["id"]) == (
+        "-1001.2",
+        "-1001.1",
+        "-1001.3",
+    )
+    since = (now() - datetime.timedelta(minutes=25)).isoformat() + "Z"
+    updates = answer(call(server, "get_updates", {"since": since, "chats": [QQ]}))
+    assert [m["id"] for m in updates["messages"]] == ["-1001.2", "-1001.3", "-1001.4", "-1001.5"]
+    assert answer(call(server, "get_media", {"message": "-1001.3"})) == {
+        "id": "-1001.3",
+        "type": "Document",
+        "mime": "application/pdf",
+    }
+
+
+def test_refusals_come_back_as_error_results(bot):
+    server = server_for(bot)
+    refused = call(server, "send_message", {"chat": QQ, "text": "hi"})
+    assert refused.is_error and "not allowed" in refused.content[0].text
+    wrong = call(server, "get_media", {"message": "not-an-id"})
+    assert wrong.is_error and "Not a message id" in wrong.content[0].text
+    too_long = call(server, "search_messages", {"query": "x", "since": "2020-01-01"})
+    assert too_long.is_error and "30 days" in too_long.content[0].text
+
+
+def test_get_media_shrinks_a_photo_fetched_by_its_owner_bot(bot):
+    result = call(server_for(bot), "get_media", {"message": "-1001.2", "max_side": 512})
+    image, about = result.content
+    assert (image.type, image.mime_type) == ("image", "image/jpeg")
+    shown = Image.open(io.BytesIO(base64.b64decode(image.data)))
+    assert shown.size == (512, 256) and shown.getpixel((10, 10))[1] > 100  # green
+    assert json.loads(about.text)["type"] == "Photo"
+    assert bot.asked == [("photo-id", "777")]
+
+
+def test_get_media_gives_an_animations_first_frame(bot):
+    image = call(server_for(bot), "get_media", {"message": "-1001.4"}).content[0]
+    red, _, blue = Image.open(io.BytesIO(base64.b64decode(image.data))).getpixel((20, 10))
+    assert red > 200 and blue < 50
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg")
+def test_get_media_takes_a_frame_of_an_animation_sent_as_video(bot, tmp_path):
+    video = tmp_path / "anim.mp4"
+    color = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=64x32:d=1", "-c:v", "mpeg4", str(video)]
+    subprocess.run(color, check=True)
+    bot.files["gif-id"] = video
+    image = call(server_for(bot), "get_media", {"message": "-1001.4"}).content[0]
+    red, _, blue = Image.open(io.BytesIO(base64.b64decode(image.data))).getpixel((32, 16))
+    assert blue > 200 and red < 50
+
+
+def test_an_unavailable_file_is_described_and_its_url_never_shown(bot, monkeypatch, caplog):
+    caplog.set_level(logging.DEBUG)
+    url = f"https://api.telegram.org/file/bot{TOKEN}/photos/file_1.jpg"
+    bot.files["photo-id"] = url
+
+    def fail(address, timeout):
+        raise OSError(f"cannot reach {address}")
+
+    monkeypatch.setattr(media.urllib.request, "urlopen", fail)
+    server = server_for(bot)
+    for message in ("-1001.2", "-1001.5"):  # a failed download; a file id Telegram no longer knows
+        result = call(server, "get_media", {"message": message})
+        assert "can no longer be fetched" in answer(result)["error"]
+        assert TOKEN not in result.content[0].text
+    assert TOKEN not in caplog.text
+
+
+def free_port():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def test_http_needs_the_token_and_a_local_host(bot):
+    port = free_port()
+    running = serve(http_app(server_for(bot), TOKEN), "127.0.0.1", port)
+    url = f"http://127.0.0.1:{port}/mcp"
+    try:
+        for _ in range(100):
+            if running.started:
+                break
+            time.sleep(0.05)
+        hello = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+        assert httpx.post(url, json=hello).status_code == 401
+        assert httpx.post(url, json=hello, headers={"Authorization": "Bearer wrong"}).status_code == 401
+        headers = {"Authorization": f"Bearer {TOKEN}", "Host": "evil.example"}
+        assert httpx.post(url, json=hello, headers=headers).status_code == 421
+
+        async def over_http():
+            http = httpx2.AsyncClient(headers={"Authorization": f"Bearer {TOKEN}"})
+            async with http, Client(streamable_http_client(url, http_client=http)) as client:
+                return {tool.name for tool in (await client.list_tools()).tools}
+
+        assert anyio.run(over_http) == TOOLS
+    finally:
+        running.should_exit = True
