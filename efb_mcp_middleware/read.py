@@ -200,7 +200,11 @@ class Reader:
                 if len(batch) < BATCH:
                     exhausted = True
                     break
-            if exhausted and len(found) <= limit and end and end[2] and (not start or end[1] != start[1]):
+            # An end anchor (there is one only when paging forward) gives its children before #n last, and only once
+            # the 30 days reach its row; until then the next page starts from the window's edge.
+            end_children = end and end[2] and (not start or end[1] != start[1])
+            end_beyond = end_children and end[0] > boundary
+            if exhausted and len(found) <= limit and end_children and not end_beyond:
                 take(self._row(end[1]), (end, False))
             cursor = None
             if len(found) > limit:
@@ -211,7 +215,7 @@ class Reader:
                 # The 30 days ran out short of a page: point past them if the chat has older (newer) rows.
                 past = MsgLog.time < boundary if descending else MsgLog.time > boundary
                 rest = MsgLog.select(MsgLog.master_msg_id).where(*clauses, past).limit(1)
-                if (descending or boundary < _now()) and rest.exists():
+                if (descending or boundary < _now()) and ((end_beyond and end[2] > 1) or rest.exists()):
                     cursor = _cursor(boundary)
         page = found[:limit]
         self._name(page, names)
@@ -254,7 +258,7 @@ class Reader:
 
     def locate(self, ref: str, chat=None, context=10) -> dict:
         """Find a message by Telegram link, master_msg_id (or its alt, optionally with #n), time, or slave message
-        id, and return it with ``context`` messages either side. Several matches in different chats come back as
+        id (without ``chat``: of the last 30 days), and return it with ``context`` messages either side. Several matches in different chats come back as
         ``candidates`` for the agent to choose from; nothing found is an empty ``candidates``."""
         if chat:
             self._readable(chat)
@@ -421,12 +425,17 @@ class Reader:
         return self._utc(ref), None, None
 
     def _by_slave_id(self, slave_id: str, chat) -> list[tuple[MsgLog, int | None]]:
-        """Rows holding a slave message id: as a single row, or as an aggregate child (in msglogmember)."""
+        """Rows holding a slave message id: as a single row, or as an aggregate child (in msglogmember). With a chat
+        both lookups use ETM's (chat, slave message id) indexes; without one, no index starts with the slave message
+        id, so only rows of the last 30 days are read, each checked against msglogmember by its master_msg_id."""
         member = MsgLogMember.select(MsgLogMember.master_msg_id).where(MsgLogMember.slave_message_id == slave_id)
         if chat:
-            member = member.where(MsgLogMember.slave_origin_uid == chat)
-        where = (MsgLog.slave_message_id == slave_id) | MsgLog.master_msg_id.in_(member.limit(20))
-        rows = MsgLog.select().where(where, _not_echo(), MsgLog.slave_origin_uid == chat if chat else self._scope())
+            child = MsgLog.master_msg_id.in_(member.where(MsgLogMember.slave_origin_uid == chat).limit(20))
+            bound = MsgLog.slave_origin_uid == chat
+        else:
+            child = fn.EXISTS(member.where(MsgLogMember.master_msg_id == MsgLog.master_msg_id))
+            bound = self._scope() & (MsgLog.time >= _now() - WINDOW)
+        rows = MsgLog.select().where((MsgLog.slave_message_id == slave_id) | child, bound, _not_echo())
         hits = []
         for row in rows.limit(20):
             children = (row.aggregate or {}).get("children", [])

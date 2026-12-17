@@ -255,3 +255,39 @@ def test_chats_and_members(reader, chat_with_aggregate):
     assert narrow.search_messages("second")["messages"] == []
     with pytest.raises(ValueError, match="not readable"):
         narrow.get_messages(QQ)
+
+
+def test_messages_between_a_time_and_a_child_further_than_30_days(reader):
+    very_old = add(QQ, now() - datetime.timedelta(days=50), "very old")
+    middle = add(QQ, now() - datetime.timedelta(days=10), "middle")
+    start = now() - datetime.timedelta(days=1)
+    minute = datetime.timedelta(minutes=1)
+    master_id = aggregate(
+        QQ, [child(QQ, "10001", "张三", body, start + i * minute, f"b{i}") for i, body in enumerate("xyz")]
+    )
+    since = (now() - datetime.timedelta(days=60)).isoformat() + "Z"
+    page = reader.get_messages(QQ, after=since, before=f"{master_id}#3")
+    assert [m["id"] for m in page["messages"]] == [very_old] and page["has_more"]
+    page = reader.get_messages(QQ, after=page["cursor"], before=f"{master_id}#3")
+    assert [m["id"] for m in page["messages"]] == [middle, f"{master_id}#1", f"{master_id}#2"]
+    assert not page["has_more"]
+
+    # With nothing but the anchor's own earlier children past the 30 days, the next page still brings them.
+    MsgLog.delete().where(MsgLog.master_msg_id == middle).execute()
+    page = reader.get_messages(QQ, after=since, before=f"{master_id}#3")
+    assert [m["id"] for m in page["messages"]] == [very_old] and page["has_more"]
+    page = reader.get_messages(QQ, after=page["cursor"], before=f"{master_id}#3")
+    assert [m["id"] for m in page["messages"]] == [f"{master_id}#1", f"{master_id}#2"]
+
+
+def test_locate_by_slave_id_without_chat_reads_30_days(reader):
+    long_ago = now() - datetime.timedelta(days=40)
+    row = add(QQ, long_ago, "old single row", slave_id="old-1")
+    master_id = aggregate(QQ, [child(QQ, "10001", "张三", "old child", long_ago, "old-2")])
+    recent = add(QQ, now() - datetime.timedelta(days=20), "recent", slave_id="new-1")
+
+    assert reader.locate("old-1")["candidates"] == []
+    assert reader.locate("old-2")["candidates"] == []
+    assert reader.locate("new-1")["message"]["id"] == recent
+    assert reader.locate("old-1", chat=QQ)["message"]["id"] == row
+    assert reader.locate("old-2", chat=QQ)["message"]["id"] == f"{master_id}#1"
