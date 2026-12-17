@@ -14,18 +14,16 @@ from collections import defaultdict, deque
 from pathlib import Path
 
 from efb_telegram_master.aggregate import MemberStatus, member_message
-from efb_telegram_master.db import MsgLog, database
+from efb_telegram_master.db import database
 from efb_telegram_master.db_runtime import connection_scope
 from ehforwarderbot import Message, MsgType, coordinator
 from ehforwarderbot.chat import Chat, ChatMember
 from ehforwarderbot.types import MessageID
 from PIL import Image, UnidentifiedImageError
 
-from .read import parse_message_id
+from .read import SELF, find_row, member_uid, parse_message_id
 
 log = logging.getLogger(__name__)
-
-SELF = "__self__"
 
 
 class SendError(Exception):
@@ -149,9 +147,7 @@ def _reply_target(chat: Chat, chat_id: str, reply_to: str) -> Message:
     except ValueError:
         raise SendError(f"reply_to {reply_to!r} is not a message id") from None
     with connection_scope(database):
-        row = MsgLog.get_or_none(MsgLog.master_msg_id == master_msg_id)
-        if row is None:
-            row = MsgLog.get_or_none(MsgLog.master_msg_id_alt == master_msg_id)
+        row = find_row(master_msg_id)
         if row is None:
             raise SendError(f"reply_to {reply_to!r} not found")
         aggregate = row.aggregate
@@ -170,11 +166,10 @@ def _reply_target(chat: Chat, chat_id: str, reply_to: str) -> Message:
 
 
 def _target(chat: Chat, uid: str, text: str, msg_type: MsgType, author_uid: str | None, author_name: str | None):
-    """A minimum message for the slave to quote; the author uid is the second token of ``<channel> <uid> ...``."""
-    parts = (author_uid or "").split(" ")
-    member_uid = parts[1] if len(parts) > 1 else ""
-    if member_uid == SELF:
+    """A minimum message for the slave to quote."""
+    member = member_uid(author_uid) or ""
+    if member == SELF:
         author = chat.self
     else:
-        author = ChatMember(chat, name=author_name or member_uid, uid=member_uid)
+        author = ChatMember(chat, name=author_name or member, uid=member)
     return Message(chat=chat, author=author, text=text, type=msg_type, uid=MessageID(uid))

@@ -55,9 +55,16 @@ def _cursor(time: datetime.datetime) -> str:
     return time.replace(tzinfo=datetime.timezone.utc).isoformat()
 
 
-def _uid(member: str | None) -> str | None:
+def member_uid(member: str | None) -> str | None:
     """The member's own id: the second of ``<channel> <uid> <chat_uid>``."""
     return member.split(" ")[1] if member and " " in member else member
+
+
+def find_row(row_id: str, scope=None) -> MsgLog | None:
+    """The row whose master_msg_id or master_msg_id_alt is ``row_id``, within ``scope`` (a where clause) if given."""
+    where = (MsgLog.master_msg_id == row_id) | (MsgLog.master_msg_id_alt == row_id)
+    query = MsgLog.select().where(where)
+    return (query if scope is None else query.where(scope)).limit(1).first()
 
 
 def _not_echo():
@@ -186,7 +193,7 @@ class Reader:
                         found.append(message)
 
             if start and start[2]:
-                take(self._row(start[1]), (start, True), (end, False))
+                take(self.row(start[1]), (start, True), (end, False))
             scanned, last, exhausted = 0, None, False
             while len(found) <= limit and scanned < MAX_SCAN:
                 query = MsgLog.select().where(*clauses, window)
@@ -206,7 +213,7 @@ class Reader:
             end_children = end and end[2] and (not start or end[1] != start[1])
             end_beyond = end_children and end[0] > boundary
             if exhausted and len(found) <= limit and end_children and not end_beyond:
-                take(self._row(end[1]), (end, False))
+                take(self.row(end[1]), (end, False))
             cursor = None
             if len(found) > limit:
                 cursor = found[limit - 1]["id"]
@@ -270,7 +277,7 @@ class Reader:
         with connection_scope(database):
             if MESSAGE_ID.fullmatch(ref):
                 row_id, n = parse_message_id(ref)
-                row = self._row(row_id)
+                row = self.row(row_id)
                 hits = [(row, n)] if row else []
             else:
                 try:
@@ -359,7 +366,7 @@ class Reader:
         aggregate = misc.get("aggregate")
         chat = row.slave_origin_uid
         if not aggregate:
-            uid = _uid(row.slave_member_uid)
+            uid = member_uid(row.slave_member_uid)
             sender = {"uid": uid, "name": "我" if uid == SELF else None, "me": uid == SELF}
             if misc.get("telegram_sender_name"):
                 sender["telegram_sender_name"] = misc["telegram_sender_name"]
@@ -373,7 +380,7 @@ class Reader:
         spans = {(r["origin_uid"], r["source_id"]): r for r in aggregate["confirmed_ranges"]}
         items = []
         for n, child in enumerate(aggregate["children"], 1):
-            uid = _uid(child["author_uid"])
+            uid = member_uid(child["author_uid"])
             if child.get("author_name"):
                 names[chat, uid] = child["author_name"]
             span = spans.get((child["origin_uid"], child["source_id"]))
@@ -412,13 +419,8 @@ class Reader:
 
     # ---- lookups
 
-    def _row(self, row_id: str) -> MsgLog | None:
-        return (
-            MsgLog.select()
-            .where((MsgLog.master_msg_id == row_id) | (MsgLog.master_msg_id_alt == row_id), self._scope())
-            .limit(1)
-            .first()
-        )
+    def row(self, row_id: str) -> MsgLog | None:
+        return find_row(row_id, self._scope())
 
     def _position(self, chat: str, ref):
         """A before/after value as (time, master_msg_id or None, n or None), or None."""
@@ -426,7 +428,7 @@ class Reader:
             return None
         if MESSAGE_ID.fullmatch(ref.strip()):
             row_id, n = parse_message_id(ref)
-            row = self._row(row_id)
+            row = self.row(row_id)
             if row is None or row.slave_origin_uid != chat:
                 raise ValueError(f"No message {ref} in {chat}")
             return row.time, row.master_msg_id, n

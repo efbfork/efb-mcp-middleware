@@ -38,7 +38,7 @@ class Media:
         """The message's picture shrunk to fit ``max_side`` and a description, or only the description."""
         row_id, n = parse_message_id(message)
         with connection_scope(database):
-            row = self.reader._row(row_id)
+            row = self.reader.row(row_id)
             if row is None:
                 raise ValueError(f"No message {message}")
             owner = row.file_bot_id
