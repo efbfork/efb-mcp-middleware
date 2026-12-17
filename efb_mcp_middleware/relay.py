@@ -38,7 +38,10 @@ async def relay(listen: str, token: str) -> None:
         url, transport = SOCKET_URL, httpx2.AsyncHTTPTransport(uds=listen[len("unix:") :])
     else:
         url, transport = f"http://{listen}/mcp", None
-    http = httpx2.AsyncClient(transport=transport, headers={"Authorization": f"Bearer {token}"})
+    # The SDK sets these timeouts only on a client it makes itself; httpx2's own default would end any call over 5 s.
+    http = httpx2.AsyncClient(
+        transport=transport, headers={"Authorization": f"Bearer {token}"}, timeout=httpx2.Timeout(30.0, read=300.0)
+    )
     async with (
         http,
         streamable_http_client(url, http_client=http) as (bridge_read, bridge_write),

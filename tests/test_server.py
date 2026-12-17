@@ -320,6 +320,30 @@ def test_stdio_relay_reaches_the_bridge_on_its_unix_socket(bot, tmp_path):
         running.should_exit = True
 
 
+def test_stdio_relay_waits_for_a_call_longer_than_five_seconds(bot, tmp_path):
+    path = tmp_path / "mcp.sock"
+    server = server_for(bot)
+
+    def slow() -> str:
+        """Answers after six seconds."""
+        time.sleep(6)
+        return "done"
+
+    server.add_tool(slow, structured_output=False)
+    running = serve(http_app(server, TOKEN), f"unix:{path}")
+
+    async def through_relay(params):
+        async with Client(stdio_client(params)) as client:
+            return await client.call_tool("slow", {})
+
+    try:
+        wait_started(running)
+        result = anyio.run(through_relay, relay_params(tmp_path, f"unix:{path}", TOKEN))
+        assert result.content[-1].text == "done"
+    finally:
+        running.should_exit = True
+
+
 def test_stdio_relay_exits_when_stdin_closes(bot, tmp_path):
     path = tmp_path / "mcp.sock"
     running = serve(http_app(server_for(bot), TOKEN), f"unix:{path}")
