@@ -8,6 +8,7 @@ import logging
 import pickle
 import shutil
 import socket
+import stat
 import subprocess
 import time
 import types
@@ -214,15 +215,19 @@ def free_port():
         return probe.getsockname()[1]
 
 
+def wait_started(running):
+    for _ in range(100):
+        if running.started:
+            return
+        time.sleep(0.05)
+
+
 def test_http_needs_the_token_and_a_local_host(bot):
     port = free_port()
-    running = serve(http_app(server_for(bot), TOKEN), "127.0.0.1", port)
+    running = serve(http_app(server_for(bot), TOKEN), f"127.0.0.1:{port}")
     url = f"http://127.0.0.1:{port}/mcp"
     try:
-        for _ in range(100):
-            if running.started:
-                break
-            time.sleep(0.05)
+        wait_started(running)
         hello = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
         assert httpx.post(url, json=hello).status_code == 401
         assert httpx.post(url, json=hello, headers={"Authorization": "Bearer wrong"}).status_code == 401
@@ -237,3 +242,43 @@ def test_http_needs_the_token_and_a_local_host(bot):
         assert anyio.run(over_http) == TOOLS
     finally:
         running.should_exit = True
+
+
+def test_unix_socket_is_private_and_needs_the_token(bot, tmp_path):
+    path = tmp_path / "mcp.sock"
+    stale = socket.socket(socket.AF_UNIX)  # what a killed run leaves behind
+    stale.bind(str(path))
+    stale.close()
+    running = serve(http_app(server_for(bot), TOKEN), f"unix:{path}")
+    try:
+        wait_started(running)
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        url = "http://127.0.0.1:8766/mcp"  # what an `ssh -L 8766:<socket>` tunnel presents
+        hello = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+        with httpx.Client(transport=httpx.HTTPTransport(uds=str(path))) as http:
+            assert http.post(url, json=hello).status_code == 401
+            headers = {"Authorization": f"Bearer {TOKEN}", "Host": "evil.example"}
+            assert http.post(url, json=hello, headers=headers).status_code == 421
+
+        async def over_socket():
+            http = httpx2.AsyncClient(
+                transport=httpx2.AsyncHTTPTransport(uds=str(path)), headers={"Authorization": f"Bearer {TOKEN}"}
+            )
+            async with http, Client(streamable_http_client(url, http_client=http)) as client:
+                tools = {tool.name for tool in (await client.list_tools()).tools}
+                chats = await client.call_tool("list_chats", {})
+                return tools, chats
+
+        tools, chats = anyio.run(over_socket)
+        assert tools == TOOLS
+        assert not chats.is_error
+    finally:
+        running.should_exit = True
+
+
+def test_unix_socket_does_not_replace_a_regular_file(bot, tmp_path, caplog):
+    path = tmp_path / "mcp.sock"
+    path.write_text("not a socket")
+    assert serve(http_app(server_for(bot), TOKEN), f"unix:{path}") is None
+    assert path.read_text() == "not a socket"
+    assert "cannot listen" in caplog.text

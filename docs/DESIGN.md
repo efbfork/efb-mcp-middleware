@@ -12,7 +12,7 @@ EFB 进程
  ├─ slave（QQ / 微信 / 任意）
  └─ mcp.bridge middleware
       ├─ process_message / process_status：原样放行，什么都不做
-      └─ MCP server 线程（asyncio，Streamable HTTP，127.0.0.1:<port>/mcp，Bearer token）
+      └─ MCP server 线程（asyncio，Streamable HTTP，127.0.0.1:<port>/mcp 或 unix socket，Bearer token）
            ├─ 读：ETM 的模型和连接（`efb_telegram_master.db` 的 `database`），只做查询
            ├─ 看图：ETM 的 bot_manager.get_file
            └─ 发：coordinator.send_message → slave，再回显到 master
@@ -132,7 +132,7 @@ ID 约定：
 `<profile>/mcp.bridge/config.yaml`：
 
 ```yaml
-listen: 127.0.0.1:8766     # 8765 已被 digest 插件的网页占用
+listen: 127.0.0.1:8766     # 8765 已被 digest 插件的网页占用；也可以写 unix:/绝对路径.sock
 token: ...                 # 或用环境变量 EFB_MCP_TOKEN
 timezone: Asia/Shanghai
 chats: ["*"]               # 允许读哪些聊天（slave_origin_uid）
@@ -141,6 +141,11 @@ send_rate_per_minute: 5
 echo_channels: []         # 本插件自己回显的 slave channel id 列表，如 ["blueset.wechat"]
 echo_prefix: "🤖 "
 ```
+
+`listen` 写成 `unix:<路径>` 时，监听一个 unix socket，文件权限 600，只有运行 EFB 的账号能连；启动时删掉上次留下的
+socket 文件（路径上若是别的文件则报错，不删）。token 和 Host 检查与 TCP 相同。sshd 禁用 TCP 转发（`AllowTcpForwarding no`）
+的主机上用它：`ssh -L <本地端口>:<socket 路径> <主机>`（只需要 `AllowStreamLocalForwarding`，默认开启），客户端仍然连
+`http://127.0.0.1:<本地端口>/mcp`。允许 TCP 转发的主机也可以继续用 127.0.0.1 端口。
 
 在 profile 的 `config.yaml` 里，把 `mcp.bridge` 加进 `middlewares`，位置不限。Agent 怎么接入见 README 的 “Connect an agent”：token 只放在客户端的环境变量里，不写进客户端的配置文件
 （`claude mcp add --header` 会让 shell 展开 token，并把它存进配置）。

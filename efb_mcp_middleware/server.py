@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import functools
 import hmac
+import logging
+import os
+import socket
+import stat
 import threading
 from typing import Annotated
 
@@ -17,6 +21,8 @@ from starlette.responses import PlainTextResponse
 from .media import Media
 from .read import Reader
 from .send import Sender, SendError
+
+log = logging.getLogger(__name__)
 
 # Requests must name this machine in Host (and Origin, if any), so that a web page cannot reach the port through a
 # DNS name it controls. An SSH tunnel's local end is one of these too.
@@ -154,10 +160,44 @@ def http_app(server: MCPServer, token: str):
     return guarded
 
 
-def serve(app, host: str, port: int) -> uvicorn.Server:
-    """Run ``app`` in a daemon thread, off EFB's main thread (uvicorn then installs no signal handlers). If the port
-    is taken, uvicorn logs it and the thread ends; EFB keeps running."""
+def bind_unix(path: str) -> socket.socket:
+    """A listening unix socket at ``path`` that only its owner can connect to. A socket file left by an earlier run is
+    removed first; any other file there is an error."""
+    try:
+        if stat.S_ISSOCK(os.lstat(path).st_mode):
+            os.unlink(path)
+    except FileNotFoundError:
+        pass
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    previous = os.umask(0o177)  # the file is never visible with wider permissions
+    try:
+        sock.bind(path)
+        os.chmod(path, 0o600)
+        sock.listen()
+    except OSError:
+        sock.close()
+        raise
+    finally:
+        os.umask(previous)
+    return sock
+
+
+def serve(app, listen: str) -> uvicorn.Server | None:
+    """Run ``app`` in a daemon thread, off EFB's main thread (uvicorn then installs no signal handlers), on
+    ``host:port`` or ``unix:<path>``. If the address is taken, the error is logged and the thread ends (or, for a
+    socket that cannot be created, nothing starts); EFB keeps running."""
     # log_config=None: leave EFB's logging as it is.
-    server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_config=None, access_log=False))
-    threading.Thread(target=server.run, name="mcp bridge", daemon=True).start()
+    if listen.startswith("unix:"):
+        config = uvicorn.Config(app, log_config=None, access_log=False)
+        try:
+            sockets = [bind_unix(listen[len("unix:") :])]
+        except OSError as error:
+            log.error("MCP bridge: cannot listen on %s: %s", listen, error)
+            return None
+    else:
+        host, _, port = listen.rpartition(":")
+        config = uvicorn.Config(app, host=host.strip("[]"), port=int(port), log_config=None, access_log=False)
+        sockets = None
+    server = uvicorn.Server(config)
+    threading.Thread(target=server.run, args=(sockets,), name="mcp bridge", daemon=True).start()
     return server

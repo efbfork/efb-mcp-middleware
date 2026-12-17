@@ -48,10 +48,10 @@ class McpBridgeMiddleware(Middleware):
         if not token:
             log.error("MCP bridge: no token in %s and no EFB_MCP_TOKEN; not serving", path)
             return
-        host, _, port = str(config["listen"]).rpartition(":")
         reader = Reader(config["timezone"], config["chats"])
         sender = Sender(
             config["send_allowed_chats"], config["send_rate_per_minute"], config["echo_channels"], config["echo_prefix"]
         )
-        serve(http_app(build(reader, sender, Media(reader)), str(token)), host.strip("[]"), int(port))
-        log.info("MCP bridge: starting on http://%s/mcp", config["listen"])
+        listen = str(config["listen"])
+        if serve(http_app(build(reader, sender, Media(reader)), str(token)), listen):
+            log.info("MCP bridge: starting on %s", listen if listen.startswith("unix:") else f"http://{listen}/mcp")

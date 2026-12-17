@@ -1,7 +1,8 @@
 # efb-mcp-middleware
 
 EFB middleware that lets an AI agent read your bridged chats and, where you allow it, send messages, over the Model
-Context Protocol (MCP). It runs an MCP server inside the EFB process, on `127.0.0.1` only, behind one bearer token.
+Context Protocol (MCP). It runs an MCP server inside the EFB process, on `127.0.0.1` or a private unix socket, behind
+one bearer token.
 
 - Reads the messages that [EFB Telegram Master](https://github.com/Ovler-Young/efb-telegram-master) (ETM) has
   already logged, through ETM's own database connection. It keeps no copy and creates no tables.
@@ -49,7 +50,7 @@ python3 -c 'import secrets; print("token:", secrets.token_urlsafe(32))' > mcp.br
 Every other setting is optional; these are the defaults:
 
 ```yaml
-listen: 127.0.0.1:8766     # keep it on the loopback address; connect through an SSH tunnel
+listen: 127.0.0.1:8766     # loopback only; or unix:/path/to/efb-mcp.sock (an absolute path, file mode 600)
 timezone: Asia/Shanghai    # times are read and returned in this zone
 chats: ["*"]               # chats the agent may read, as chat ids ("<channel id> <chat uid>"); "*" is all
 send_allowed_chats: []     # chats the agent may send to; empty is none, ["*"] is all
@@ -74,13 +75,15 @@ middlewares:
   - mcp.bridge
 ```
 
-At INFO level the EFB log then shows `MCP bridge: starting on http://127.0.0.1:8766/mcp`; at a higher level, check
-that the port is listening instead (`ss -ltn | grep 8766`). If the port is taken, uvicorn logs
-`address already in use` and EFB keeps running without the server.
+At INFO level the EFB log then shows `MCP bridge: starting on http://127.0.0.1:8766/mcp` (or `starting on
+unix:<path>`); at a higher level, check that the port is listening instead (`ss -ltn | grep 8766`, or `ls -l` on the
+socket). If the port is taken, uvicorn logs `address already in use` and EFB keeps running without the server. A
+socket file left by an earlier run is replaced at start; any other file at that path is left alone and logged as an
+error.
 
 ## Connect an agent
 
-Open a tunnel from your computer to the EFB host, and give the agent the token in its environment only, read over
+Open an SSH tunnel from your computer to the EFB host, and give the agent the token in its environment only, read over
 SSH, so that it is never written to your computer's disk. For Claude Code, put this `.mcp.json` in the project you
 start it from (Claude Code fills in `${EFB_MCP_TOKEN}` when it connects):
 
@@ -97,9 +100,14 @@ start it from (Claude Code fills in `${EFB_MCP_TOKEN}` when it connects):
 ```
 
 ```bash
-ssh -N -L 8766:127.0.0.1:8766 efb-host &
+ssh -N -L 8766:/path/to/efb-mcp.sock efb-host &
 EFB_MCP_TOKEN="$(ssh efb-host "sed -n 's/^token: *//p' ~/.ehforwarderbot/profiles/default/mcp.bridge/config.yaml")" claude
 ```
+
+That tunnel needs `listen: unix:/path/to/efb-mcp.sock` in the config and an sshd that allows stream-local
+forwarding (`AllowStreamLocalForwarding`, on by default). The socket has file mode 600, so ssh has to log in as the
+account that runs EFB. The token and the `Host` check apply as on TCP. Where sshd allows TCP forwarding
+(`AllowTcpForwarding`), the default `listen: 127.0.0.1:8766` works too, with `ssh -N -L 8766:127.0.0.1:8766 efb-host`.
 
 Any MCP client that speaks Streamable HTTP and can send an `Authorization` header connects the same way. Requests
 without the token get 401; requests whose `Host` is not `127.0.0.1`, `localhost` or `[::1]` get 421.
