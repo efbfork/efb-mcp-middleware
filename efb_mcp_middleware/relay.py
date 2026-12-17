@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
 import os
 import sys
+from typing import NoReturn
 
 import anyio
 import httpx2
@@ -45,6 +47,16 @@ async def relay(listen: str, token: str) -> None:
         transport=transport, headers={"Authorization": f"Bearer {token}"}, timeout=httpx2.Timeout(30.0, read=300.0)
     )
     asyncio.get_running_loop().set_exception_handler(quiet_shutdown_race)
+
+    def notification_failed(record: logging.LogRecord) -> bool:
+        """The SDK sends a notification itself and only logs it when that fails; then it stops reading from the
+        bridge, and the relay would wait for the agent's next line. Exit as for a request instead."""
+        error = transport_error(record.exc_info[1]) if record.exc_info and record.levelno >= logging.ERROR else None
+        if error is not None:
+            exit_unreachable(listen, error)
+        return True
+
+    logging.getLogger("mcp.client.streamable_http").addFilter(notification_failed)
     async with http, stdio_server() as (agent_read, agent_write):
         try:
             async with (
@@ -54,15 +66,25 @@ async def relay(listen: str, token: str) -> None:
                 group.start_soon(pump, agent_read, bridge_write, group.cancel_scope)
                 group.start_soon(pump, bridge_read, agent_write, group.cancel_scope)
         except Exception as error:
-            unreachable = error.split(httpx2.TransportError)[0] if hasattr(error, "split") else None
+            unreachable = transport_error(error)
             if unreachable is None:
                 raise
-            while hasattr(unreachable, "exceptions"):
-                unreachable = unreachable.exceptions[0]
-            print(f"efb-mcp-stdio: cannot reach the bridge at {listen}: {unreachable}", file=sys.stderr, flush=True)
-            # Leaving stdio_server would wait for the agent's next line: stdin is read in a thread that cannot be
-            # cancelled. Every message so far has been written and flushed.
-            os._exit(1)
+            exit_unreachable(listen, unreachable)
+
+
+def transport_error(error: BaseException) -> BaseException | None:
+    """The first httpx2 transport error in a task group's ``error``, or None."""
+    found = error.split(httpx2.TransportError)[0] if hasattr(error, "split") else None
+    while hasattr(found, "exceptions"):
+        found = found.exceptions[0]
+    return found
+
+
+def exit_unreachable(listen: str, error: BaseException) -> NoReturn:
+    print(f"efb-mcp-stdio: cannot reach the bridge at {listen}: {error}", file=sys.stderr, flush=True)
+    # Leaving stdio_server would wait for the agent's next line: stdin is read in a thread that cannot be cancelled.
+    # Every message so far has been written and flushed.
+    os._exit(1)
 
 
 def quiet_shutdown_race(loop: asyncio.AbstractEventLoop, context: dict) -> None:

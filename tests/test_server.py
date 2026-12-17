@@ -418,3 +418,30 @@ def test_stdio_relay_exits_when_the_bridge_stops(bot, tmp_path):
     finally:
         running.should_exit = True
         relay.kill()
+
+
+def test_stdio_relay_exits_when_the_bridge_stops_and_the_next_message_is_a_notification(bot, tmp_path):
+    path = tmp_path / "mcp.sock"
+    running = serve(http_app(server_for(bot), TOKEN), f"unix:{path}")
+    try:
+        wait_started(running)
+        relay = start_relay(relay_params(tmp_path, f"unix:{path}", TOKEN))
+        send(relay, 1, "initialize", HELLO)
+        assert json.loads(relay.stdout.readline())["id"] == 1
+        send(relay, None, "notifications/initialized")
+        send(relay, 2, "tools/call", {"name": "list_chats", "arguments": {}})
+        assert json.loads(relay.stdout.readline())["id"] == 2
+        running.should_exit = True
+        for _ in range(100):
+            with socket.socket(socket.AF_UNIX) as probe:
+                if probe.connect_ex(str(path)) != 0:
+                    break
+            time.sleep(0.05)
+        send(relay, None, "notifications/cancelled", {"requestId": 1})
+        assert relay.wait(timeout=10) != 0
+        error = relay.stderr.read().decode()
+        assert error.startswith(f"efb-mcp-stdio: cannot reach the bridge at unix:{path}: ")
+        assert error.count("\n") == 1
+    finally:
+        running.should_exit = True
+        relay.kill()
