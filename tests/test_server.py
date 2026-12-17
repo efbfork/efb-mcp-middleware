@@ -497,8 +497,9 @@ def test_stdio_relay_exits_when_the_bridge_stops(bot, tmp_path):
         assert json.loads(relay.stdout.readline())["id"] == 2
         running.should_exit = True
         for _ in range(100):
-            if not running.started:
-                break
+            with socket.socket(socket.AF_UNIX) as probe:
+                if probe.connect_ex(str(path)) != 0:
+                    break
             time.sleep(0.05)
         send(relay, 3, "tools/call", {"name": "list_chats", "arguments": {}})
         assert relay.wait(timeout=10) != 0
