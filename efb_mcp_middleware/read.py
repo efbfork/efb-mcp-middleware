@@ -425,23 +425,22 @@ class Reader:
         return self._utc(ref), None, None
 
     def _by_slave_id(self, slave_id: str, chat) -> list[tuple[MsgLog, int | None]]:
-        """Rows holding a slave message id: as a single row, or as an aggregate child (in msglogmember). With a chat
-        both lookups use ETM's (chat, slave message id) indexes; without one, no index starts with the slave message
-        id, so only rows of the last 30 days are read, each checked against msglogmember by its master_msg_id."""
+        """Rows holding a slave message id: as a single row, or as an aggregate child (in msglogmember). The two are
+        separate queries, each on ETM's (chat, slave message id) index of its table; joined by OR, PostgreSQL scans
+        the whole msglog. Without a chat only rows of the last 30 days are read."""
         member = MsgLogMember.select(MsgLogMember.master_msg_id).where(MsgLogMember.slave_message_id == slave_id)
         if chat:
-            child = MsgLog.master_msg_id.in_(member.where(MsgLogMember.slave_origin_uid == chat).limit(20))
+            member = member.where(MsgLogMember.slave_origin_uid == chat)
             bound = MsgLog.slave_origin_uid == chat
         else:
-            child = fn.EXISTS(member.where(MsgLogMember.master_msg_id == MsgLog.master_msg_id))
             bound = self._scope() & (MsgLog.time >= _now() - WINDOW)
-        rows = MsgLog.select().where((MsgLog.slave_message_id == slave_id) | child, bound, _not_echo())
-        hits = []
-        for row in rows.limit(20):
-            children = (row.aggregate or {}).get("children", [])
-            n = next((i for i, c in enumerate(children, 1) if c["source_id"] == slave_id), None)
-            hits.append((row, n))
-        return hits
+        hits: dict[str, tuple[MsgLog, int | None]] = {}
+        for found in (MsgLog.slave_message_id == slave_id, MsgLog.master_msg_id.in_(member.limit(20))):
+            for row in MsgLog.select().where(found, bound, _not_echo()).limit(20):
+                children = (row.aggregate or {}).get("children", [])
+                n = next((i for i, c in enumerate(children, 1) if c["source_id"] == slave_id), None)
+                hits.setdefault(row.master_msg_id, (row, n))
+        return list(hits.values())[:20]
 
     def _by_time(self, moment: datetime.datetime, chat) -> list[tuple[MsgLog, datetime.datetime]]:
         """The row nearest to a time in ``chat`` (within a day), or without a chat the nearest row of each chat with a

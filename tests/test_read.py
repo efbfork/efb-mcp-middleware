@@ -291,3 +291,20 @@ def test_locate_by_slave_id_without_chat_reads_30_days(reader):
     assert reader.locate("new-1")["message"]["id"] == recent
     assert reader.locate("old-1", chat=QQ)["message"]["id"] == row
     assert reader.locate("old-2", chat=QQ)["message"]["id"] == f"{master_id}#1"
+
+
+def test_locate_by_slave_id_runs_two_indexed_queries(reader, chat_with_aggregate, monkeypatch):
+    master_id, _ = chat_with_aggregate
+    queries = []
+    execute = database.obj.execute_sql
+    monkeypatch.setattr(database.obj, "execute_sql", lambda sql, *a, **k: queries.append(sql) or execute(sql, *a, **k))
+
+    # The aggregate row carries its first child's slave id too, so both queries find it; it comes back once.
+    assert reader.locate("a1")["message"]["id"] == f"{master_id}#1"
+    assert reader.locate("a1", chat=QQ)["message"]["id"] == f"{master_id}#1"
+    lookups = [
+        sql for sql in queries if '"slave_message_id" = ?' in sql and "msglogmember" not in sql.split("WHERE")[0]
+    ]
+    assert len(lookups) == 4
+    assert all(" OR " not in sql and "LIMIT" in sql for sql in lookups)  # an OR makes PostgreSQL scan all of msglog
+    assert all('"time" >=' in sql for sql in lookups[:2])
