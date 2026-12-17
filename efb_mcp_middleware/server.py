@@ -23,7 +23,10 @@ from .send import Sender, SendError
 LOCAL = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
 
 Chat = Annotated[str, Field(description='A chat id as tools return it, e.g. "milkice.qq group_12345"')]
-Time = Annotated[str, Field(description='ISO 8601, "2026-12-16 21:30", "昨天 21:30" or "21:30"; local time')]
+Time = Annotated[
+    str,
+    Field(description='ISO 8601, "2026-12-16 21:30", "昨天 21:30" or "21:30"; no offset means the server\'s time zone'),
+]
 Limit = Annotated[int, Field(ge=1, le=200)]
 From = Annotated[str | None, Field(alias="from", description='"me", "others" or a member uid')]
 # Tool calls running at once. Each holds one of ETM's database connections (8 by default) while it reads, and
@@ -36,7 +39,7 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         "efb",
         instructions="Chats bridged by EH Forwarder Bot (QQ, WeChat) into Telegram. Message ids are "
         "<telegram chat>.<telegram message>, with #n for one part of a merged message; pass ids and cursors "
-        "back as given.",
+        f"back as given. Times without an offset are read in {reader.tz.key}, the zone of the times in results.",
     )
 
     calls = threading.BoundedSemaphore(CONCURRENT_CALLS)
@@ -111,7 +114,8 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         chats: list[str] | None = None,
     ) -> dict:
         """Messages that arrived after since, including parts added later to a merged message, in arrival order,
-        and the cursor for the next call. A message shows up here a minute after it arrives."""
+        and the cursor for the next call. At most about 100 messages per call: while has_more, call again with the
+        cursor. A message shows up here a minute after it arrives."""
         return reader.get_updates(since, chats)
 
     @tool

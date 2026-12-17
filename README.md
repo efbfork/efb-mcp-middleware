@@ -74,7 +74,8 @@ middlewares:
   - mcp.bridge
 ```
 
-The EFB log then shows `MCP bridge: starting on http://127.0.0.1:8766/mcp`. If the port is taken, uvicorn logs
+At INFO level the EFB log then shows `MCP bridge: starting on http://127.0.0.1:8766/mcp`; at a higher level, check
+that the port is listening instead (`ss -ltn | grep 8766`). If the port is taken, uvicorn logs
 `address already in use` and EFB keeps running without the server.
 
 ## Connect an agent

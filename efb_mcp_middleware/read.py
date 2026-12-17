@@ -30,6 +30,7 @@ AGGREGATE_SPAN = datetime.timedelta(hours=2)
 # after newer rows; get_updates returns only what arrived at least this long ago.
 SETTLE = datetime.timedelta(seconds=60)
 UPDATES_MAX = 1000  # new rows per get_updates call
+UPDATES_PAGE = 100  # messages one get_updates call returns, more only for messages that share the last one's time
 LOOKBACK_MAX = 5000  # rows re-read behind the cursor per get_updates call
 MESSAGE_ID = re.compile(r"(-?\d+\.\d+)(?:#(\d+))?")
 TME_LINK = re.compile(r"(?:https?://)?t\.me/c/(\d+)/(?:\d+/)?(\d+)")
@@ -300,8 +301,9 @@ class Reader:
 
     def get_updates(self, since: str, chats=None) -> dict:
         """Messages that arrived after ``since`` (a cursor from an earlier call, or a time), including children
-        appended later to an aggregate, in arrival order, with the cursor for the next call. Messages show up here
-        60 s after they arrive."""
+        appended later to an aggregate, in arrival order, with the cursor for the next call. A call returns about
+        UPDATES_PAGE messages; while has_more, call again with the cursor. Messages show up here 60 s after they
+        arrive."""
         cursor = self._utc(since)
         now = _now()
         if cursor < now - WINDOW:
@@ -334,12 +336,18 @@ class Reader:
             if cursor < received <= until
         ]
         found.sort(key=lambda item: item[0])
+        if len(found) > UPDATES_PAGE:
+            # A page ends at the arrival time of its last message and keeps every message with that time, so the
+            # next call, which starts after that time, repeats none and misses none.
+            until = found[UPDATES_PAGE - 1][0]
+            found = [item for item in found if item[0] <= until]
+            more = True
         self._name([message for _, message in found], names)
         last = until if more else found[-1][0] if found else cursor
         return {
-            "messages": [message for _, message in found],
             "cursor": _cursor(last),
             "has_more": more,
+            "messages": [message for _, message in found],
         }
 
     # ---- rows to messages

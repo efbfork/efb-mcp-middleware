@@ -240,6 +240,23 @@ def test_get_updates_catches_children_appended_to_an_open_aggregate(reader):
     assert reader.get_updates(updates["cursor"])["messages"] == []
 
 
+def test_get_updates_pages_through_a_backlog_once_each(reader):
+    start = now() - datetime.timedelta(hours=3)
+    # 250 messages a second apart; the 100th and 101st arrive at the same moment, so the first page keeps both.
+    sent = [add(QQ, start + datetime.timedelta(seconds=i - (i > 99)), f"m{i}") for i in range(250)]
+    cursor, seen, sizes = (start - datetime.timedelta(seconds=1)).isoformat() + "Z", [], []
+    while True:
+        page = reader.get_updates(cursor)
+        assert list(page)[:2] == ["cursor", "has_more"]
+        seen += [m["id"] for m in page["messages"]]
+        sizes.append(len(page["messages"]))
+        cursor = page["cursor"]
+        if not page["has_more"]:
+            break
+    assert sorted(seen) == sorted(sent) and len(seen) == len(set(seen))
+    assert sizes == [101, 100, 49]  # the first page ends with the whole tie at the cap
+
+
 def test_chats_and_members(reader, chat_with_aggregate):
     assert [c["chat"] for c in reader.list_chats()["chats"]] == [QQ, WX]
     assert [c["chat"] for c in reader.list_chats(type="private")["chats"]] == [WX]

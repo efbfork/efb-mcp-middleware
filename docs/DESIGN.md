@@ -13,7 +13,7 @@ EFB 进程
  └─ mcp.bridge middleware
       ├─ process_message / process_status：原样放行，什么都不做
       └─ MCP server 线程（asyncio，Streamable HTTP，127.0.0.1:<port>/mcp，Bearer token）
-           ├─ 读：ETM 的模型和连接（coordinator.master.db），只做查询
+           ├─ 读：ETM 的模型和连接（`efb_telegram_master.db` 的 `database`），只做查询
            ├─ 看图：ETM 的 bot_manager.get_file
            └─ 发：coordinator.send_message → slave，再回显到 master
 ```
@@ -30,7 +30,8 @@ EFB 进程
 | `slavechatinfo` | 聊天列表：`slave_channel_id`、`slave_chat_uid`、名称、备注名、类型（group/private）。生产库里这张表没有群成员行（`slave_chat_group_id` 非空的行数为 0），所以不从这里取成员 |
 | `msglog` | 消息：`master_msg_id`（`<tg_chat_id>.<tg_msg_id>`）、`master_msg_id_alt`、`slave_origin_uid`、`slave_member_uid`、`slave_message_id`、`text`、`msg_type`、`media_type`、`file_id`、`sent_to`、`master_message_thread_id`、`time`、`pickle` |
 | `msglogmember` | 合并消息里每条子消息的 `master_msg_id`、`slave_origin_uid`、`slave_message_id`，用来按 slave 消息 ID 反查 |
-| `topicassoc` | Telegram Topic 和 slave 聊天的对应关系，用来把 Telegram 链接换算成聊天 |
+
+不读 `topicassoc`：Telegram 链接直接换算成 `master_msg_id`，再由 `msglog` 查到聊天。
 
 以下规则沿用 digest 插件在生产库上已经核实过的结论：
 
@@ -70,7 +71,7 @@ ID 约定：
 | `get_messages` | `chat`、`before?`/`after?`（时间或消息 ID）、`from?`（`me`、`others` 或成员 uid，即 `slave_member_uid` 的第二段）、`limit=50` | 按时间排序的消息，带 `has_more` 和翻页游标 |
 | `search_messages` | `query`、`chat?`、`from?`、`since?`、`until?`、`limit=30` | 命中的消息；不给时间范围时只搜最近 7 天 |
 | `locate` | `ref`、`chat?`、`context=10` | 定位到的消息，加上前后各 `context` 条 |
-| `get_updates` | `since`（游标或时间）、`chats?` | 各聊天从 `since` 起的新消息（含合并消息后来追加的子消息），以及新的游标 |
+| `get_updates` | `since`（游标或时间）、`chats?` | 各聊天从 `since` 起的新消息（含合并消息后来追加的子消息），以及新的游标。一次最多约 100 条，`has_more` 为真就用返回的游标再调一次 |
 | `get_media` | `message`、`max_side=1024` | 图片或贴纸：MCP `ImageContent`，按 `max_side` 缩放，GIF 取第一帧；其他类型只给元数据 |
 | `send_message` | `chat`、`text?`、`image?`（base64 或本机路径）、`reply_to?` | 发送结果、新消息 ID |
 
@@ -94,7 +95,7 @@ ID 约定：
 
 | 查询 | 耗时 |
 |---|---:|
-| 全部聊天、30 天 | 1–2 秒，要读约 700 MB |
+| 全部聊天、30 天 | 1–2 秒，要读约 700 MB；验收时实测热缓存约 1.7 秒，冷缓存 5.8–8.7 秒 |
 | 全部聊天、7 天、无命中 | 0.24 秒 |
 | 单个聊天、30 天 | 0.06 秒 |
 
@@ -106,6 +107,9 @@ ID 约定：
 只返回接收时间晚于游标的消息和子消息，再返回新的游标。这样合并消息后来追加的子消息不会漏掉。
 实际取值是往回重读 2 小时（实测合并消息最长约 1.8 小时），并且只返回至少 60 秒前收到的消息（ETM 在 Telegram 确认后才写入一行，
 行上的时间却是第一条源消息的到达时间，所以较早的行可能晚于较新的行出现）。
+一次调用最多返回约 100 条消息：按接收时间排序，截在第 100 条的接收时间，同一时间的消息一并返回，游标就是这个时间，`has_more` 为真。
+下一次调用从这个时间之后继续，所以积压的消息每条恰好返回一次。结果里 `cursor` 和 `has_more` 排在 `messages` 前面，输出被客户端截断时游标也不会丢。
+没有偏移的时间按配置的时区（默认 `Asia/Shanghai`）解读，服务器说明里写明了这个时区，因为客户端所在的时区可能不同。
 
 ## 4. 发消息
 
@@ -138,11 +142,8 @@ echo_channels: []         # 本插件自己回显的 slave channel id 列表，�
 echo_prefix: "🤖 "
 ```
 
-在 profile 的 `config.yaml` 里，把 `mcp.bridge` 加进 `middlewares`，位置不限。Agent 这样接入：
-
-```bash
-claude mcp add --transport http efb http://127.0.0.1:8766/mcp --header "Authorization: Bearer $EFB_MCP_TOKEN"
-```
+在 profile 的 `config.yaml` 里，把 `mcp.bridge` 加进 `middlewares`，位置不限。Agent 怎么接入见 README 的 “Connect an agent”：token 只放在客户端的环境变量里，不写进客户端的配置文件
+（`claude mcp add --header` 会让 shell 展开 token，并把它存进配置）。
 
 ## 6. 依赖
 
