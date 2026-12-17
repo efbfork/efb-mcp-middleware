@@ -61,9 +61,9 @@ def member_uid(member: str | None) -> str | None:
 
 
 def find_row(row_id: str, scope=None) -> MsgLog | None:
-    """The row whose master_msg_id or master_msg_id_alt is ``row_id``, within ``scope`` (a where clause) if given."""
+    """The row whose master_msg_id (preferred) or master_msg_id_alt is ``row_id``, within ``scope`` (a where clause) if given."""
     where = (MsgLog.master_msg_id == row_id) | (MsgLog.master_msg_id_alt == row_id)
-    query = MsgLog.select().where(where)
+    query = MsgLog.select().where(where).order_by((MsgLog.master_msg_id == row_id).desc())
     return (query if scope is None else query.where(scope)).limit(1).first()
 
 

@@ -167,7 +167,7 @@ def _reply_target(chat: Chat, chat_id: str, reply_to: str) -> Message:
 
 def _target(chat: Chat, uid: str, text: str, msg_type: MsgType, author_uid: str | None, author_name: str | None):
     """A minimum message for the slave to quote."""
-    member = member_uid(author_uid) or ""
+    member = member_uid(author_uid) if author_uid and " " in author_uid else ""
     if member == SELF:
         author = chat.self
     else:
