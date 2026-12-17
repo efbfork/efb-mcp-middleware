@@ -35,6 +35,7 @@ LOOKBACK_MAX = 5000  # rows re-read behind the cursor per get_updates call
 MESSAGE_ID = re.compile(r"(-?\d+\.\d+)(?:#(\d+))?")
 TME_LINK = re.compile(r"(?:https?://)?t\.me/c/(\d+)/(?:\d+/)?(\d+)")
 CLOCK = re.compile(r"\d{1,2}:\d{2}(?::\d{2})?")
+ISO_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")  # not "20261217": Python 3.11+ reads it as a date
 
 
 def parse_message_id(text: str) -> tuple[str, int | None]:
@@ -512,7 +513,7 @@ class Reader:
             if CLOCK.fullmatch(text):
                 clock = datetime.datetime.strptime(text, "%H:%M:%S" if text.count(":") == 2 else "%H:%M").time()
                 moment = datetime.datetime.combine(day or today, clock)
-            elif day is None:
+            elif day is None and ISO_DAY.match(text):
                 moment = datetime.datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
             else:
                 raise ValueError

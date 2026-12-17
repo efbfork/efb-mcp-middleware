@@ -310,6 +310,14 @@ def test_locate_by_slave_id_without_chat_reads_30_days(reader):
     assert reader.locate("old-2", chat=QQ)["message"]["id"] == f"{master_id}#1"
 
 
+def test_locate_reads_a_compact_date_as_a_slave_id_not_a_time(reader):
+    row = add(QQ, now() - datetime.timedelta(days=1), "id looks like a date", slave_id="20261217")
+
+    assert reader.locate("20261217")["message"]["id"] == row
+    with pytest.raises(ValueError, match="Not a time"):
+        Reader()._utc("20261217")
+
+
 def test_locate_by_slave_id_runs_two_indexed_queries(reader, chat_with_aggregate, monkeypatch):
     master_id, _ = chat_with_aggregate
     queries = []
