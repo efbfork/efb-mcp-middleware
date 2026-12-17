@@ -26,6 +26,7 @@ from .read import Reader
 from .send import Sender, SendError
 
 log = logging.getLogger(__name__)
+access_log = logging.getLogger(f"{__package__}.access")
 
 # Requests must name this machine in Host (and Origin, if any), so that a web page cannot reach the port through a
 # DNS name it controls. An SSH tunnel's local end is one of these too.
@@ -179,6 +180,12 @@ def http_app(server: MCPServer, token: str, public_host: str | None = None, veri
         transport_security=TransportSecuritySettings(allowed_hosts=hosts, allowed_origins=origins)
     )
     expected = f"Bearer {token}".encode()
+    if verify_access and not access_log.isEnabledFor(logging.INFO):
+        # EFB's default logging drops INFO: write the "Access user" line to stderr ourselves, only then, so that
+        # under --verbose or a logging config that enables it the line is not written twice.
+        access_log.setLevel(logging.INFO)
+        access_log.propagate = False
+        access_log.addHandler(logging.StreamHandler())
 
     async def guarded(scope, receive, send):
         if scope["type"] == "http":
@@ -193,7 +200,7 @@ def http_app(server: MCPServer, token: str, public_host: str | None = None, veri
                 deny = PlainTextResponse("Unauthorized", 401, headers={"WWW-Authenticate": "Bearer"})
                 return await deny(scope, receive, send)
             if claims:
-                log.info("Access user %s: %s", claims.get("email"), scope["method"])
+                access_log.info("Access user %s: %s", claims.get("email"), scope["method"])
         await app(scope, receive, send)
 
     return guarded

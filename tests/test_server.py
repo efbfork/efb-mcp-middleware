@@ -316,7 +316,18 @@ def test_http_accepts_a_valid_access_token_besides_the_static_one(bot, access):
         running.should_exit = True
 
 
-def test_a_request_admitted_by_an_access_token_is_logged_without_the_token(bot, access, caplog):
+@pytest.fixture(autouse=True)
+def access_log():
+    log = logging.getLogger("efb_mcp_middleware.access")
+    state = log.level, log.propagate, list(log.handlers)
+    yield log
+    log.setLevel(state[0])
+    log.propagate = state[1]
+    log.handlers[:] = state[2]
+
+
+def post_one_access_and_one_bearer_request(bot, access):
+    """Send one request with an Access token and one with the bearer; return the Access token."""
     port = free_port()
     running = serve(http_app(server_for(bot), TOKEN, PUBLIC, access_verifier(TEAM, AUD, [])), f"127.0.0.1:{port}")
     try:
@@ -334,15 +345,29 @@ def test_a_request_admitted_by_an_access_token_is_logged_without_the_token(bot, 
             },
         }
         headers = {"Host": PUBLIC, "Accept": "application/json, text/event-stream"}
-        with caplog.at_level(logging.INFO):
-            httpx.post(url, json=hello, headers={**headers, "Cf-Access-Jwt-Assertion": token})
-            httpx.post(url, json=hello, headers={**headers, "Authorization": f"Bearer {TOKEN}"})
-        assert [r.getMessage() for r in caplog.records if r.name == "efb_mcp_middleware.server"] == [
-            "Access user me@example.com: POST"
-        ]
-        assert token not in caplog.text
+        httpx.post(url, json=hello, headers={**headers, "Cf-Access-Jwt-Assertion": token})
+        httpx.post(url, json=hello, headers={**headers, "Authorization": f"Bearer {TOKEN}"})
+        return token
     finally:
         running.should_exit = True
+
+
+def test_a_request_admitted_by_an_access_token_is_logged_once_where_info_is_enabled(bot, access, access_log, caplog):
+    with caplog.at_level(logging.INFO):
+        token = post_one_access_and_one_bearer_request(bot, access)
+    assert [r.getMessage() for r in caplog.records if r.name == "efb_mcp_middleware.access"] == [
+        "Access user me@example.com: POST"
+    ]
+    assert token not in caplog.text
+    assert not access_log.handlers
+
+
+def test_that_line_reaches_stderr_under_efbs_default_logging(bot, access, access_log, capsys):
+    # Root logging is at WARNING, as EFB leaves it without --verbose, so INFO would otherwise be dropped.
+    token = post_one_access_and_one_bearer_request(bot, access)
+    err = capsys.readouterr().err
+    assert err.splitlines() == ["Access user me@example.com: POST"]
+    assert token not in err
 
 
 def test_access_tokens_are_ignored_unless_configured(bot, access):
