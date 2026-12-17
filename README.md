@@ -83,34 +83,36 @@ error.
 
 ## Connect an agent
 
-Open an SSH tunnel from your computer to the EFB host, and give the agent the token in its environment only, read over
-SSH, so that it is never written to your computer's disk. For Claude Code, put this `.mcp.json` in the project you
-start it from (Claude Code fills in `${EFB_MCP_TOKEN}` when it connects):
+`efb-mcp-stdio` is installed with the plugin. It speaks MCP on stdin and stdout and relays it to the running bridge,
+taking the address and the token from the bridge's `config.yaml` on the EFB host. The agent starts it through plain
+`ssh`, so your computer holds no token and needs no open port or forwarding. For Claude Code, put this `.mcp.json` in
+the project you start it from (use the path of the `efb-mcp-stdio` in the environment that runs EFB):
 
 ```json
 {
   "mcpServers": {
     "efb": {
-      "type": "http",
-      "url": "http://127.0.0.1:8766/mcp",
-      "headers": {"Authorization": "Bearer ${EFB_MCP_TOKEN}"}
+      "command": "ssh",
+      "args": ["efb-host", "/path/to/efb-venv/bin/efb-mcp-stdio"]
     }
   }
 }
 ```
 
-```bash
-ssh -N -L 8766:/path/to/efb-mcp.sock efb-host &
-EFB_MCP_TOKEN="$(ssh efb-host "sed -n 's/^token: *//p' ~/.ehforwarderbot/profiles/default/mcp.bridge/config.yaml")" claude
-```
+- `ssh` has to log in without a prompt (a key), as the account that runs EFB: the config file holds the token and
+  the unix socket has file mode 600.
+- Nothing but the protocol may reach stdout, so a login script that prints for non-interactive sessions breaks it.
+- The relay reads the `default` profile (under `EFB_DATA_PATH` if that is set); `efb-mcp-stdio --profile <name>`
+  reads another. It connects to the unix socket or to the TCP port, whichever `listen` names, so both work. It
+  exits when stdin closes.
+- Where sshd refuses TCP forwarding (`AllowTcpForwarding no`, which also blocks forwards to a unix socket), this is the
+  route that works, with `listen: unix:/path/to/efb-mcp.sock`.
 
-That tunnel needs `listen: unix:/path/to/efb-mcp.sock` in the config and an sshd that allows stream-local
-forwarding (`AllowStreamLocalForwarding`, on by default). The socket has file mode 600, so ssh has to log in as the
-account that runs EFB. The token and the `Host` check apply as on TCP. Where sshd allows TCP forwarding
-(`AllowTcpForwarding`), the default `listen: 127.0.0.1:8766` works too, with `ssh -N -L 8766:127.0.0.1:8766 efb-host`.
-
-Any MCP client that speaks Streamable HTTP and can send an `Authorization` header connects the same way. Requests
-without the token get 401; requests whose `Host` is not `127.0.0.1`, `localhost` or `[::1]` get 421.
+Any other MCP client that can start a stdio server command connects the same way. If you prefer a network
+connection and sshd allows forwarding, the bridge also serves Streamable HTTP: run `ssh -N -L 8766:127.0.0.1:8766
+efb-host` (or `-L 8766:/path/to/efb-mcp.sock` for a unix socket) and point the client at `http://127.0.0.1:8766/mcp`
+with the header `Authorization: Bearer <token>`. Requests without the token get 401; requests whose `Host` is not
+`127.0.0.1`, `localhost` or `[::1]` with a port get 421.
 
 ## Disable and undo
 

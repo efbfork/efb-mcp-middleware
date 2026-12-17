@@ -20,7 +20,7 @@ EFB 进程
 
 - 跟 `efb-chat-digest-middleware` 一样，用 ETM 自己的 peewee 模型和数据库连接，不单独连数据库，也不需要数据库密码。
 - MCP server 跑在 EFB 进程里：发消息要用进程内的 `coordinator`，看图要用 ETM 的 bot。
-- 只监听本机。远程用 SSH 隧道。
+- 只监听本机（127.0.0.1 或 unix socket）。远程接入用 `efb-mcp-stdio` 经 ssh 转发，不开端口。
 - 不建表，也不改 ETM 的表。
 
 ## 2. 读哪些表
@@ -144,11 +144,13 @@ echo_prefix: "🤖 "
 
 `listen` 写成 `unix:<路径>` 时，监听一个 unix socket，文件权限 600，只有运行 EFB 的账号能连；启动时删掉上次留下的
 socket 文件（路径上若是别的文件则报错，不删）。token 和 Host 检查与 TCP 相同。sshd 禁用 TCP 转发（`AllowTcpForwarding no`）
-的主机上用它：`ssh -L <本地端口>:<socket 路径> <主机>`（只需要 `AllowStreamLocalForwarding`，默认开启），客户端仍然连
-`http://127.0.0.1:<本地端口>/mcp`。允许 TCP 转发的主机也可以继续用 127.0.0.1 端口。
+的主机上，`ssh -L` 连 unix socket 也会被拒（OpenSSH 把它算作 TCP 转发），所以接入用 `efb-mcp-stdio`：Agent 用
+`ssh <主机> <venv>/bin/efb-mcp-stdio` 启动它，它在主机上读本插件的 `config.yaml`（`--profile` 选 profile，默认 `default`），
+取出 token 和 `listen`，把 stdin/stdout 上的 MCP 消息转发给运行中的 bridge（unix socket 或 TCP 端口都行），stdin 关闭即退出。
+这样客户端一侧没有 token，也不用开端口。发往 socket 的请求用 `Host: 127.0.0.1:8766`（Host 检查要求带端口）。允许转发的主机
+仍可用 `ssh -L` 连 127.0.0.1 端口或 socket，作为备选。
 
-在 profile 的 `config.yaml` 里，把 `mcp.bridge` 加进 `middlewares`，位置不限。Agent 怎么接入见 README 的 “Connect an agent”：token 只放在客户端的环境变量里，不写进客户端的配置文件
-（`claude mcp add --header` 会让 shell 展开 token，并把它存进配置）。
+在 profile 的 `config.yaml` 里，把 `mcp.bridge` 加进 `middlewares`，位置不限。Agent 怎么接入见 README 的 “Connect an agent”：客户端的配置里只有 `ssh <主机> <路径>/efb-mcp-stdio`，不含 token。
 
 ## 6. 依赖
 

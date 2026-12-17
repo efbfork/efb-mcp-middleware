@@ -35,6 +35,13 @@ DEFAULTS = {
 }
 
 
+def load_config() -> tuple[dict, str | None]:
+    """The bridge's settings over DEFAULTS, and the token (from the file or EFB_MCP_TOKEN, else None)."""
+    path = utils.get_config_path(McpBridgeMiddleware.middleware_id)
+    config = {**DEFAULTS, **((YAML(typ="safe").load(path) if path.exists() else None) or {})}
+    return config, config["token"] or os.environ.get("EFB_MCP_TOKEN")
+
+
 class McpBridgeMiddleware(Middleware):
     middleware_id = ModuleID("mcp.bridge")
     middleware_name = "MCP bridge"
@@ -42,11 +49,9 @@ class McpBridgeMiddleware(Middleware):
 
     def __init__(self, instance_id: InstanceID | None = None):
         super().__init__(instance_id)
-        path = utils.get_config_path(self.middleware_id)
-        config = {**DEFAULTS, **((YAML(typ="safe").load(path) if path.exists() else None) or {})}
-        token = config["token"] or os.environ.get("EFB_MCP_TOKEN")
+        config, token = load_config()
         if not token:
-            log.error("MCP bridge: no token in %s and no EFB_MCP_TOKEN; not serving", path)
+            log.error("MCP bridge: no token in the config file and no EFB_MCP_TOKEN; not serving")
             return
         reader = Reader(config["timezone"], config["chats"])
         sender = Sender(

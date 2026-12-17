@@ -10,6 +10,9 @@ dependencies = ["ehforwarderbot>=2.1.1", "mcp>=2.3,<3", "pillow", "ruamel.yaml",
 [project.optional-dependencies]
 tests = ["pytest"]
 
+[project.scripts]
+efb-mcp-stdio = "efb_mcp_middleware.relay:main"
+
 [project.entry-points."ehforwarderbot.middleware"]
 "mcp.bridge" = "efb_mcp_middleware:McpBridgeMiddleware"
 

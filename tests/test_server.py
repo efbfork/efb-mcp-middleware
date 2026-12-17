@@ -5,13 +5,16 @@ import datetime
 import io
 import json
 import logging
+import os
 import pickle
 import shutil
 import socket
 import stat
 import subprocess
+import sys
 import time
 import types
+from pathlib import Path
 
 import anyio
 import httpx
@@ -19,6 +22,7 @@ import httpx2
 import pytest
 from efb_telegram_master.db import MsgLog, MsgLogMember, SlaveChatInfo, database
 from mcp import Client
+from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from peewee import SqliteDatabase
 from PIL import Image
@@ -282,3 +286,54 @@ def test_unix_socket_does_not_replace_a_regular_file(bot, tmp_path, caplog):
     assert serve(http_app(server_for(bot), TOKEN), f"unix:{path}") is None
     assert path.read_text() == "not a socket"
     assert "cannot listen" in caplog.text
+
+
+def relay_params(tmp_path, listen, token):
+    """The relay as an agent's ssh session would start it: its settings come from the bridge's config file."""
+    config = tmp_path / "data" / "profiles" / "default" / "mcp.bridge" / "config.yaml"
+    config.parent.mkdir(parents=True)
+    config.write_text(f"token: {token}\nlisten: {listen}\n")
+    env = {**os.environ, "EFB_DATA_PATH": str(tmp_path / "data")}
+    return StdioServerParameters(
+        command=sys.executable,
+        args=["-c", "from efb_mcp_middleware.relay import main; main()"],
+        env=env,
+        cwd=Path(__file__).parent.parent,
+    )
+
+
+def test_stdio_relay_reaches_the_bridge_on_its_unix_socket(bot, tmp_path):
+    path = tmp_path / "mcp.sock"
+    running = serve(http_app(server_for(bot), TOKEN), f"unix:{path}")
+
+    async def through_relay(params):
+        async with Client(stdio_client(params)) as client:
+            tools = {tool.name for tool in (await client.list_tools()).tools}
+            return tools, await client.call_tool("list_chats", {})
+
+    try:
+        wait_started(running)
+        tools, chats = anyio.run(through_relay, relay_params(tmp_path, f"unix:{path}", TOKEN))
+        assert tools == TOOLS
+        assert [chat["name"] for chat in json.loads(chats.content[-1].text)["chats"]] == ["爬山群"]
+    finally:
+        running.should_exit = True
+
+
+def test_stdio_relay_exits_when_stdin_closes(bot, tmp_path):
+    path = tmp_path / "mcp.sock"
+    running = serve(http_app(server_for(bot), TOKEN), f"unix:{path}")
+    try:
+        wait_started(running)
+        params = relay_params(tmp_path, f"unix:{path}", TOKEN)
+        relay = subprocess.Popen(
+            [params.command, *params.args],
+            env=params.env,
+            cwd=params.cwd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        )
+        relay.stdin.close()
+        assert relay.wait(timeout=30) == 0
+    finally:
+        running.should_exit = True
