@@ -232,22 +232,33 @@ class Reader:
 
     def search_messages(self, query: str, chat=None, from_=None, since=None, until=None, limit=30) -> dict:
         """Messages containing ``query`` (case ignored), newest first, in ``since``..``until`` (default: the last 7
-        days; at most 30 days)."""
+        days; at most 30 days). ``until`` is a time or a message id; while ``has_more``, pass ``cursor`` as ``until``
+        with the same ``since`` to get the next page."""
         if not query.strip():
             raise ValueError("Empty query")
         if chat:
             self._readable(chat)
-        end = self._utc(until) if until else _now()
-        start = self._utc(since) if since else end - RECENT
-        if end - start > WINDOW:
-            raise ValueError("Search at most 30 days at a time")
         needle = query.lower()
-        clauses = [MsgLog.time >= start, MsgLog.time < end, MsgLog.text.contains(query), _not_echo()]
-        clauses.append(MsgLog.slave_origin_uid == chat if chat else self._scope())
         names: dict = {}
         found: list[dict] = []
-        scanned, last = 0, None
+
+        def take(row, below=None):
+            """Add the row's hits newest first, only the children numbered below ``below`` if given."""
+            # An aggregate's text keeps removed children: a hit counts only in an active child's own text.
+            for _, n, message in reversed(self._expand(row, names)):
+                if (below is None or n < below) and needle in message["text"].lower() and _matches(message, from_):
+                    found.append(message)
+
         with connection_scope(database):
+            end, anchor, below = self._position(chat, until) or (_now(), None, None)
+            start = self._utc(since) if since else end - RECENT
+            if end - start > WINDOW:
+                raise ValueError("Search at most 30 days at a time")
+            clauses = [MsgLog.time >= start, _beyond(end, anchor, later=False), MsgLog.text.contains(query)]
+            clauses += [_not_echo(), MsgLog.slave_origin_uid == chat if chat else self._scope()]
+            if below and end >= start:
+                take(self.row(anchor), below)
+            scanned, last, exhausted = 0, None, False
             while len(found) <= limit and scanned < MAX_SCAN:
                 select = MsgLog.select().where(*clauses)
                 if last is not None:
@@ -255,15 +266,19 @@ class Reader:
                 batch = list(select.order_by(MsgLog.time.desc(), MsgLog.master_msg_id.desc()).limit(BATCH))
                 scanned += len(batch)
                 for last in batch:
-                    # An aggregate's text keeps removed children: a hit counts only in an active child's own text.
-                    for _, _, message in reversed(self._expand(last, names)):
-                        if needle in message["text"].lower() and _matches(message, from_):
-                            found.append(message)
+                    take(last)
                 if len(batch) < BATCH:
+                    exhausted = True
                     break
         self._name(found, names)
-        more = len(found) > limit or scanned >= MAX_SCAN
-        return {"messages": found[:limit], "has_more": more, "since": self._out(start), "until": self._out(end)}
+        cursor = found[limit - 1]["id"] if len(found) > limit else None if exhausted else last.master_msg_id
+        return {
+            "messages": found[:limit],
+            "has_more": cursor is not None,
+            "cursor": cursor,
+            "since": self._out(start),
+            "until": self._out(end),
+        }
 
     def locate(self, ref: str, chat=None, context=10) -> dict:
         """Find a message by Telegram link, master_msg_id (or its alt, optionally with #n), time, or slave message
@@ -423,15 +438,16 @@ class Reader:
     def row(self, row_id: str) -> MsgLog | None:
         return find_row(row_id, self._scope())
 
-    def _position(self, chat: str, ref):
-        """A before/after value as (time, master_msg_id or None, n or None), or None."""
+    def _position(self, chat: str | None, ref):
+        """A before/after value as (time, master_msg_id or None, n or None), or None. A message id must be of
+        ``chat`` if given, else of a readable chat."""
         if ref is None:
             return None
         if MESSAGE_ID.fullmatch(ref.strip()):
             row_id, n = parse_message_id(ref)
             row = self.row(row_id)
-            if row is None or row.slave_origin_uid != chat:
-                raise ValueError(f"No message {ref} in {chat}")
+            if row is None or chat and row.slave_origin_uid != chat:
+                raise ValueError(f"No message {ref} in {chat}" if chat else f"No message {ref}")
             return row.time, row.master_msg_id, n
         return self._utc(ref), None, None
 

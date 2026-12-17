@@ -97,11 +97,12 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         chat: Chat | None = None,
         from_: From = None,
         since: Time | None = None,
-        until: Time | None = None,
+        until: Annotated[str | None, Field(description="A time, or the cursor of the last call")] = None,
         limit: Limit = 30,
     ) -> dict:
         """Messages containing query (case ignored), newest first, between since and until: by default the last 7
-        days, at most 30 days per call."""
+        days, at most 30 days per call. While has_more, call again with the same arguments, since as this call
+        returned it, and cursor as until for the next page."""
         return reader.search_messages(query, chat, from_, since, until, limit)
 
     @tool

@@ -10,6 +10,7 @@ from efb_telegram_master.db import MsgLog, MsgLogMember, SlaveChatInfo, database
 from ehforwarderbot.message import LinkAttribute
 from peewee import SqliteDatabase
 
+from efb_mcp_middleware import read
 from efb_mcp_middleware.read import Reader, parse_message_id
 
 QQ = "milkice.qq group_1"
@@ -196,6 +197,50 @@ def test_search_confirms_active_child_text(reader, chat_with_aggregate):
     assert len(reader.search_messages("third", chat=QQ, since=since)["messages"]) == 2
     with pytest.raises(ValueError, match="30 days"):
         reader.search_messages("third", since=(now() - datetime.timedelta(days=31)).isoformat() + "Z")
+
+
+def search_pages(reader, query, **kwargs):
+    """Follow search's cursor to the end: the pages' message ids and the cursors given."""
+    ids, cursors, until, since = [], [], None, None
+    while True:
+        page = reader.search_messages(query, since=since, until=until, **kwargs)
+        ids += [m["id"] for m in page["messages"]]
+        if not page["has_more"]:
+            return ids, cursors
+        since, until = page["since"], page["cursor"]
+        cursors.append(until)
+
+
+def test_search_cursor_resumes_inside_aggregates_and_same_second_rows(reader):
+    t = yesterday(10, 0)
+    minute = datetime.timedelta(minutes=1)
+    oldest = add(QQ, t - minute, "hit oldest")
+    bodies = ("hit 1", "hit 2", "miss", "hit 4", "hit 5")
+    merged = aggregate(QQ, [child(QQ, "10001", "张三", b, t + n * minute, f"m{n}") for n, b in enumerate(bodies)])
+    same_second = add(QQ, t, "hit same second")
+    newest = add(WX, t + 10 * minute, "hit newest")
+    add(QQ, t + 11 * minute, "nothing here")
+
+    ids, cursors = search_pages(reader, "HIT", limit=2)
+    children = [f"{merged}#{n}" for n in (5, 4, 2, 1)]
+    assert ids == [newest, same_second, *children, oldest]
+    assert cursors == [same_second, f"{merged}#4", f"{merged}#1"]
+    assert [m["id"] for m in reader.search_messages("hit", until=f"{merged}#3")["messages"]] == [*children[2:], oldest]
+
+    with pytest.raises(ValueError, match="No message"):
+        reader.search_messages("hit", chat=QQ, until=newest)
+    with pytest.raises(ValueError, match="No message"):
+        Reader(chats=[WX]).search_messages("hit", until=oldest)
+
+
+def test_search_cursor_after_scan_cap_is_the_last_row_read(reader, monkeypatch):
+    monkeypatch.setattr(read, "BATCH", 2)
+    monkeypatch.setattr(read, "MAX_SCAN", 3)
+    t = yesterday(9, 0)
+    rows = [add(QQ, t - n * datetime.timedelta(minutes=1), "needle", who=who) for n, who in enumerate("ABAAABA")]
+    ids, cursors = search_pages(reader, "needle", from_="B", limit=10)
+    assert ids == [rows[1], rows[5]]
+    assert cursors == [rows[3]]
 
 
 def test_locate_each_kind(reader, chat_with_aggregate):

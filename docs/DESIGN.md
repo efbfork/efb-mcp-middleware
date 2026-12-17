@@ -69,7 +69,7 @@ ID 约定：
 | `list_chats` | `query?`、`type?`、`active_since?`、`limit=50` | 名称、类型、最后一条消息的时间、`active_since` 之后的条数 |
 | `get_chat` | `chat` | 聊天详情和成员。成员只来自 `msglog` 和合并消息子消息里出现过的作者（不调用 slave 的 `get_chat`），按时间和数量限定，即“最近见过”的成员 |
 | `get_messages` | `chat`、`before?`/`after?`（时间或消息 ID）、`from?`（`me`、`others` 或成员 uid，即 `slave_member_uid` 的第二段）、`limit=50` | 按时间排序的消息，带 `has_more` 和翻页游标 |
-| `search_messages` | `query`、`chat?`、`from?`、`since?`、`until?`、`limit=30` | 命中的消息；不给时间范围时只搜最近 7 天 |
+| `search_messages` | `query`、`chat?`、`from?`、`since?`、`until?`（时间或消息 ID）、`limit=30` | 命中的消息，从新到旧；不给时间范围时只搜最近 7 天。带 `has_more` 和翻页游标 |
 | `locate` | `ref`、`chat?`、`context=10` | 定位到的消息，加上前后各 `context` 条 |
 | `get_updates` | `since`（游标或时间）、`chats?` | 各聊天从 `since` 起的新消息（含合并消息后来追加的子消息），以及新的游标。一次最多约 100 条，`has_more` 为真就用返回的游标再调一次 |
 | `get_media` | `message`、`max_side=1024` | 图片或贴纸：MCP `ImageContent`，按 `max_side` 缩放，GIF 取第一帧；其他类型只给元数据 |
@@ -102,6 +102,8 @@ ID 约定：
 所以默认只搜最近 7 天；显式给时间范围时最多 30 天，超过 30 天直接拒绝。按聊天搜也是同样的上限。
 这条 30 天、全部聊天的查询就是验收时的计时依据。不改 ETM，也不给 ETM 的表加索引。
 合并消息的 `msglog.text` 里包含已删除的子消息，命中后要在 active 子消息切出的文字上再确认一次。
+搜索结果有 `has_more` 时，用同样的参数再调一次，`since` 填上次返回的 `since`（不填的话默认的 7 天会跟着往前移），`until` 填返回的 `cursor`。
+`cursor` 是一个消息 ID：本页满了就是本页最后一条，扫到 2000 行上限时是最后扫过的那一行。和 `get_messages` 一样按（时间, `master_msg_id`）接着往下读，游标落在合并消息中间（`<id>#n`）时先读这条合并消息里编号小于 n 的子消息，所以同一秒的消息和合并消息的子消息都不会重复或漏掉。只给时间作 `until` 做不到这一点：结果里的时间只精确到秒，合并消息被截断时剩下的子消息也会丢。
 
 `get_updates` 的游标是子消息级的时间：每次调用按 `time > 游标 − ETM 合并消息的空闲窗口（有上限）` 重读行，
 只返回接收时间晚于游标的消息和子消息，再返回新的游标。这样合并消息后来追加的子消息不会漏掉。
