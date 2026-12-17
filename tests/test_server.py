@@ -316,6 +316,35 @@ def test_http_accepts_a_valid_access_token_besides_the_static_one(bot, access):
         running.should_exit = True
 
 
+def test_a_request_admitted_by_an_access_token_is_logged_without_the_token(bot, access, caplog):
+    port = free_port()
+    running = serve(http_app(server_for(bot), TOKEN, PUBLIC, access_verifier(TEAM, AUD, [])), f"127.0.0.1:{port}")
+    try:
+        wait_started(running)
+        url = f"http://127.0.0.1:{port}/mcp"
+        token = access(email="me@example.com")
+        hello = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "t", "version": "1"},
+            },
+        }
+        headers = {"Host": PUBLIC, "Accept": "application/json, text/event-stream"}
+        with caplog.at_level(logging.INFO):
+            httpx.post(url, json=hello, headers={**headers, "Cf-Access-Jwt-Assertion": token})
+            httpx.post(url, json=hello, headers={**headers, "Authorization": f"Bearer {TOKEN}"})
+        assert [r.getMessage() for r in caplog.records if r.name == "efb_mcp_middleware.server"] == [
+            "Access user me@example.com: POST"
+        ]
+        assert token not in caplog.text
+    finally:
+        running.should_exit = True
+
+
 def test_access_tokens_are_ignored_unless_configured(bot, access):
     port = free_port()
     running = serve(http_app(server_for(bot), TOKEN), f"127.0.0.1:{port}")

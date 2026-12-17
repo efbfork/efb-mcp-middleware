@@ -150,20 +150,21 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
 def access_verifier(team: str, aud: str, emails: list[str]):
     """A function telling whether a ``Cf-Access-Jwt-Assertion`` is a current Cloudflare Access token for the app ``aud``
     of the team domain ``team`` (and, if ``emails`` is not empty, for one of those users). The signing keys come from
-    the team's JWKS, which PyJWT caches for five minutes; it fetches with blocking I/O, so call it in a thread."""
+    the team's JWKS, which PyJWT caches for five minutes; it fetches with blocking I/O, so call it in a thread. It
+    returns the token's claims if it is, else None."""
     issuer = f"https://{team}"
     keys = jwt.PyJWKClient(f"{issuer}/cdn-cgi/access/certs")
     allowed = {email.lower() for email in emails}
 
-    def verify(assertion: str) -> bool:
+    def verify(assertion: str) -> dict | None:
         try:
             key = keys.get_signing_key_from_jwt(assertion)
             claims = jwt.decode(
                 assertion, key, algorithms=["RS256"], audience=aud, issuer=issuer, options={"require": ["exp"]}
             )
         except jwt.PyJWTError:
-            return False
-        return not allowed or str(claims.get("email", "")).lower() in allowed
+            return None
+        return claims if not allowed or str(claims.get("email", "")).lower() in allowed else None
 
     return verify
 
@@ -184,11 +185,15 @@ def http_app(server: MCPServer, token: str, public_host: str | None = None, veri
             headers = dict(scope["headers"])
             assertion = headers.get(b"cf-access-jwt-assertion", b"").decode("latin-1")
             allowed = hmac.compare_digest(headers.get(b"authorization", b""), expected)
+            claims = None
             if not allowed and verify_access and assertion:
-                allowed = await anyio.to_thread.run_sync(verify_access, assertion)
+                claims = await anyio.to_thread.run_sync(verify_access, assertion)
+                allowed = bool(claims)
             if not allowed:
                 deny = PlainTextResponse("Unauthorized", 401, headers={"WWW-Authenticate": "Bearer"})
                 return await deny(scope, receive, send)
+            if claims:
+                log.info("Access user %s: %s", claims.get("email"), scope["method"])
         await app(scope, receive, send)
 
     return guarded

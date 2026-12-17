@@ -126,7 +126,8 @@ sign in with OAuth. Cloudflare Access is the OAuth server and your identity prov
 OAuth server, token store or consent page of its own. It only checks the signed `Cf-Access-Jwt-Assertion` header that
 Access adds to each request it lets through: RS256 signature against the team's keys (`https://<team>/cdn-cgi/access/certs`,
 cached for five minutes, fetched off the event loop), `iss`, `aud` and `exp`. A request without a valid one still has to
-carry the static bearer token, so the ssh relay keeps working unchanged.
+carry the static bearer token, so the ssh relay keeps working unchanged. The bridge logs one INFO line per request it
+admits this way (the token's `email` and the HTTP method; never the token), so you can see in EFB's log who is calling.
 
 1. In Cloudflare Zero Trust, add a self-hosted Access application for the public host (for example
    `efb-mcp.example.com`) with a policy that admits only you, and turn on Managed OAuth for it. Keep its redirect
