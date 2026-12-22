@@ -34,6 +34,7 @@ from mcp.server.auth.routes import (
     build_resource_metadata_url,
     create_auth_routes,
     create_protected_resource_routes,
+    validate_issuer_url,
 )
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
@@ -111,6 +112,7 @@ class SignIn(BaseModel):
     its authorization code and all its refresh tokens have in common, so that a used one is recognized."""
 
     client: OAuthClientInformationFull
+    redirect_host: str  # where this sign-in went; the client may have registered other addresses too
     created: str
     family: str
     access: str
@@ -120,7 +122,7 @@ class SignIn(BaseModel):
 
     def __str__(self) -> str:
         """As /mcp lists it."""
-        return f"{self.client.client_name}, for {target(self.client.redirect_uris[0])}, since {self.created}"
+        return f"{self.client.client_name}, for {self.redirect_host}, since {self.created}"
 
 
 SIGN_INS = TypeAdapter(dict[int, SignIn])
@@ -177,6 +179,7 @@ class OAuth(OAuthAuthorizationServerProvider[Code, RefreshToken, AccessToken]):
             ),
             revocation_options=RevocationOptions(enabled=True),
         )
+        validate_issuer_url(self.settings.issuer_url)  # here, so that an address routes() would refuse fails at once
         metadata_url = build_resource_metadata_url(self.settings.resource_server_url)
         self.challenge = f'Bearer resource_metadata="{metadata_url}", scope="{SCOPE}"'
 
@@ -220,12 +223,15 @@ class OAuth(OAuthAuthorizationServerProvider[Code, RefreshToken, AccessToken]):
         with self.lock:
             self.save({n: sign_in for n, sign_in in self.current().items() if n != number})
 
-    def issue(self, number: int, family: str, client: OAuthClientInformationFull, created: str) -> OAuthToken:
+    def issue(
+        self, number: int, family: str, client: OAuthClientInformationFull, redirect_host: str, created: str
+    ) -> OAuthToken:
         """New tokens for a sign-in, in place of those it has."""
         access, refresh = secrets.token_urlsafe(32), f"{family}.{secrets.token_urlsafe(32)}"
         now = int(time.time())
         sign_in = SignIn(
             client=client,
+            redirect_host=redirect_host,
             created=created,
             family=digest(family),
             access=digest(access),
@@ -336,6 +342,7 @@ class OAuth(OAuthAuthorizationServerProvider[Code, RefreshToken, AccessToken]):
             raise AuthorizeError("invalid_target", "This server only gives access to its own /mcp")
         if len(params.state or "") + len(params.code_challenge) > MAX_STATE:
             raise AuthorizeError("invalid_request", "state is too long")
+        params.scopes = None  # the one other value of any length, and always the same scope
         page = secrets.token_urlsafe(16)
         self.wait(Waiting(client, time.time() + WAITING_LIFE, params, page))
         return f"/approve?request={page}"
@@ -354,7 +361,7 @@ class OAuth(OAuthAuthorizationServerProvider[Code, RefreshToken, AccessToken]):
             del self.codes[authorization_code.code]
             family = authorization_code.code.partition(".")[0]
             today = f"{datetime.datetime.now(self.timezone):%Y-%m-%d}"
-            return self.issue(next(self.numbers), family, client, today)
+            return self.issue(next(self.numbers), family, client, target(authorization_code.redirect_uri), today)
 
     async def load_refresh_token(self, client: OAuthClientInformationFull, refresh_token: str) -> RefreshToken | None:
         with self.lock:
@@ -374,7 +381,8 @@ class OAuth(OAuthAuthorizationServerProvider[Code, RefreshToken, AccessToken]):
             if number is None:  # ended by /mcp off since it was loaded
                 raise TokenError("invalid_grant")
             family = refresh_token.token.partition(".")[0]
-            return self.issue(number, family, client, self.listed[number].created)
+            sign_in = self.listed[number]
+            return self.issue(number, family, client, sign_in.redirect_host, sign_in.created)
 
     async def load_access_token(self, token: str) -> AccessToken | None:
         """Only /revoke asks this; ``accepts`` is what lets a request in."""

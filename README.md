@@ -164,6 +164,8 @@ chats.
   not been approved within an hour or before EFB restarts.
 - Without `public_host`, use exactly the address in `listen` (`http://127.0.0.1:8766/mcp` for a unix socket), and the
   same port if you forward it with `ssh -L`. The sign-in is only valid for that address.
+- If `public_host`, `oauth_redirect_uris` or the port in `listen` is not valid, EFB logs an error and starts; clients
+  cannot sign in this way until you correct it, and tokens still work.
 
 ### Through ssh
 

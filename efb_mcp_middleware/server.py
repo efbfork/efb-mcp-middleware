@@ -59,6 +59,15 @@ CHUNK = 256 * 1024  # bytes of a download held at once
 FILE_HEADERS = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
 
 
+def shortened(record: logging.LogRecord) -> bool:
+    """The SDK logs a Host or Origin it refuses in full, and on the paths of the sign-in anybody can send one."""
+    record.msg = str(record.msg)[:200]
+    return True
+
+
+logging.getLogger(TransportSecurityMiddleware.__module__).addFilter(shortened)
+
+
 def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
     server = MCPServer(
         "efb",

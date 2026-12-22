@@ -201,7 +201,9 @@ access_emails: []          # 非空时，只放行这些 Access 用户
   为此同一登录的授权码和所有 refresh token 有相同的前半段，存它的哈希就能认出旧的，不必保存旧 token。没有宽限期：五个 Claude Code 进程同时续期，实测仍保持登录。
 - 登录和 token 共用一套编号，`/mcp` 一起列出，`/mcp off <n>` 立即结束。更换 token 不影响登录。结束后桥也忘掉这个客户端，它要重新注册。
 - 登录存在 `mcp.bridge/oauth.json`，权限 600，token 只存 SHA-256，重启后仍有效；读不出来时当作没有登录并记错误日志。
-- 谁都能注册，所以没批准的客户端只放在内存里，最多 1000 个，保留 1 小时，满了先挤掉没有打开批准页的；请求体最大 16 KiB。已批准的客户端不受影响。
+- `public_host`、`oauth_redirect_uris` 或 `listen` 的端口写错时，EFB 照常启动并记错误日志，OAuth 登录用不了，token 照用。
+- 谁都能注册，所以没批准的客户端只放在内存里，最多 1000 个，保留 1 小时，满了先挤掉没有打开批准页的；请求体最大 16 KiB，
+  陌生人发来的值要么有长度上限，要么不保存，写进日志的也截短。已批准的客户端不受影响。
 - 不带 token 就能访问的只有这些路径，而且必须逐字相同（别的写法仍是 401）：`/.well-known/oauth-protected-resource/mcp`、`/.well-known/oauth-authorization-server`、
   `/register`、`/authorize`、`/approve`、`/token`、`/revoke`。Host 和 Origin 检查对它们同样有效。其他路径的 401 里写明元数据地址，客户端由此找到登录入口。
 

@@ -246,6 +246,22 @@ def test_no_client_can_be_sent_to_another_host(efb, uri):
     assert client.authorize(redirect_uri=LOOPBACK.replace("4321", "4322")).status_code == 400
 
 
+def test_a_client_registers_at_most_five_addresses(efb):
+    uris = [f"http://localhost:{port}/" for port in range(1, 7)]
+    assert Client(efb, redirect_uris=uris[:5]).id
+    assert refused(Client(efb, redirect_uris=uris).registered, "invalid_redirect_uri")
+
+
+def test_mcp_names_the_address_the_sign_in_went_to(efb):
+    client = Client(efb, redirect_uris=[LOOPBACK, oauth.CLAUDE_AI])
+    client.open_page(redirect_uri=oauth.CLAUDE_AI)
+    back = client.type(CODE.search(efb.say("/mcp login")[0]["text"]).group(1)).headers["location"]
+    client.exchange(parse_qs(urlsplit(back).query)["code"][0], redirect_uri=oauth.CLAUDE_AI)
+    assert "Sign-in 1: unnamed, for claude.ai, since" in efb.say("/mcp")[0]["text"]
+    assert client.refresh().status_code == 200
+    assert "Sign-in 1: unnamed, for claude.ai, since" in efb.say("/mcp")[0]["text"]
+
+
 def test_claude_ai_and_configured_addresses_are_allowed(efb):
     config = efb.folder / "config.yaml"
     config.write_text(config.read_text() + "oauth_redirect_uris: ['https://agent.example/back']\n")
@@ -357,6 +373,19 @@ def test_a_flood_of_registrations_ends_nothing(efb, monkeypatch):
     assert waiting.type(code).status_code == 303
 
 
+def test_nothing_a_stranger_sends_is_kept_at_any_length(efb, caplog):
+    client = Client(efb)
+    assert client.authorize(state="s" * 4000, scope=" ".join(["efb"] * 2000)).headers["location"].startswith("/approve")
+    kept = efb_oauth(efb).waiting[client.id]
+    assert len(repr(kept)) < 6000
+    for changed in ({"state": "s" * oauth.MAX_STATE}, {"code_challenge": "c" * oauth.MAX_STATE}):
+        assert "error=invalid_request" in client.authorize(**changed).headers["location"]
+    assert efb_oauth(efb).waiting[client.id] is kept
+    for name, status in (("Host", 421), ("Origin", 403)):
+        assert client.http.post("/token", headers={name: "x" * 10_000}).status_code == status
+        assert f"Invalid {name} header: xxx" in caplog.messages[-1] and len(caplog.messages[-1]) == 200
+
+
 def efb_oauth(efb):
     (handler,) = efb.app.handlers[-3]
     return handler.callback.oauth
@@ -408,6 +437,24 @@ def test_no_secret_is_logged_or_stored_in_the_clear(efb, caplog):
     log = "\n".join(record.getMessage() for record in caplog.records if not record.name.startswith("httpcore"))
     stored = (efb.folder / "oauth.json").read_text()
     assert not [value for value in secret if value in log or value in stored]
+
+
+@pytest.mark.parametrize("wrong", ["public_host: bad host", "public_host: efb.example.org?x", "oauth_redirect_uris: 5"])
+def test_a_wrong_setting_stops_only_the_sign_in(tmp_path, monkeypatch, caplog, wrong):
+    efb = Efb(tmp_path, monkeypatch)
+    config = efb.folder / "config.yaml"
+    config.write_text(config.read_text().replace("public_host: efb.example.org", wrong))
+    efb.start()
+    assert "clients cannot sign in by OAuth" in caplog.text
+    assert efb.status(efb.token("/mcp new")) == 200
+    efb.servers[0].should_exit = True
+
+
+def test_an_empty_list_of_addresses_adds_none(efb):
+    config = efb.folder / "config.yaml"
+    config.write_text(config.read_text() + "oauth_redirect_uris:\n")
+    restart(efb)
+    assert Client(efb).sign_in().status() == 200
 
 
 def test_an_unreadable_file_means_no_sign_ins(efb, caplog):

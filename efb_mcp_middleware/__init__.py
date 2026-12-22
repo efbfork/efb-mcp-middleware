@@ -74,7 +74,16 @@ class McpBridgeMiddleware(Middleware):
         host, _, port = listen.rpartition(":")
         local = listen if f"{host}:*" in LOCAL else f"127.0.0.1:{port if port.isdecimal() else 8766}"
         url = f"https://{config['public_host']}" if config["public_host"] else f"http://{local}"
-        oauth = OAuth(tokens.path.with_name("oauth.json"), url, reader.tz, tokens, config["oauth_redirect_uris"])
+        path = tokens.path.with_name("oauth.json")
+        try:
+            oauth = OAuth(path, url, reader.tz, tokens, config["oauth_redirect_uris"] or [])
+        except (TypeError, ValueError) as error:  # EFB has to start, and the tokens to work
+            log.error(
+                "MCP bridge: clients cannot sign in by OAuth, because public_host, oauth_redirect_uris or the port in "
+                "listen is not valid: %s",
+                type(error).__name__,
+            )
+            oauth = OAuth(path, "http://127.0.0.1:8766", reader.tz, tokens, [])
         try:
             add_command(coordinator.master.bot_manager, Command(tokens, oauth, reader.tz, config["public_host"]))
         except Exception as error:  # noqa: BLE001 - ETM's internals; without them the bridge still serves the tokens it has
