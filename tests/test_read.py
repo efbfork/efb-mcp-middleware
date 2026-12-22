@@ -3,12 +3,15 @@
 import datetime
 import itertools
 import pickle
+import types
 from zoneinfo import ZoneInfo
 
 import pytest
-from efb_telegram_master.db import MsgLog, MsgLogMember, SlaveChatInfo, database
+from efb_telegram_master.db import MsgLog, MsgLogMember, SlaveChatInfo, TopicAssoc, database
+from ehforwarderbot import coordinator
 from ehforwarderbot.message import LinkAttribute
 from peewee import SqliteDatabase
+from telegram.error import BadRequest, TimedOut
 
 from efb_mcp_middleware import read
 from efb_mcp_middleware.read import Reader, parse_message_id
@@ -16,6 +19,7 @@ from efb_mcp_middleware.read import Reader, parse_message_id
 QQ = "milkice.qq group_1"
 WX = "blueset.wechat friend_2"
 TG = "-1001234567890"
+UNLISTED = "milkice.qq group_3"  # no name in slavechatinfo
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 ids = itertools.count(100)
 
@@ -34,7 +38,7 @@ def yesterday(hour, minute):
 @pytest.fixture
 def reader(tmp_path):
     database.initialize(SqliteDatabase(str(tmp_path / "tgdata.db")))
-    database.create_tables([MsgLog, MsgLogMember, SlaveChatInfo])
+    database.create_tables([MsgLog, MsgLogMember, SlaveChatInfo, TopicAssoc])
     for channel, uid, name, kind in (
         ("milkice.qq", "group_1", "爬山群", "Group"),
         ("blueset.wechat", "friend_2", "老王", "Private"),
@@ -378,3 +382,116 @@ def test_locate_by_slave_id_runs_two_indexed_queries(reader, chat_with_aggregate
     assert len(lookups) == 4
     assert all(" OR " not in sql and "LIMIT" in sql for sql in lookups)  # an OR makes PostgreSQL scan all of msglog
     assert all('"time" >=' in sql for sql in lookups[:2])
+
+
+@pytest.fixture
+def group(reader):
+    """A topic group of QQ and UNLISTED; WX has its topic in another group."""
+    for group, thread, chat in (("-1007", "11", QQ), ("-1007", "12", UNLISTED), ("-1008", "11", WX)):
+        TopicAssoc.create(topic_chat_id=group, message_thread_id=thread, slave_uid=chat)
+    return "-1007"
+
+
+def test_topic_group_with_chat_sender_and_time_range(reader, group):
+    t = yesterday(12, 0)
+    hour = datetime.timedelta(hours=1)
+    one = add(QQ, t, "hit one")
+    two = add(UNLISTED, t + hour, "hit two", who="__self__")
+    add(WX, t + 2 * hour, "hit in the other group")
+    three = add(UNLISTED, t + 3 * hour, "hit three")
+    four = add(QQ, t + 4 * hour, "hit four", who="__self__")
+    after, before = ((t + n * hour).isoformat() + "Z" for n in (0.5, 3.5))
+
+    def found(tool, *args, **kwargs):
+        return sorted(
+            (m["id"] for m in tool(*args, topic_group=group, **kwargs)["messages"]), key=[one, two, three, four].index
+        )
+
+    assert [m["id"] for m in reader.get_messages(topic_group=group)["messages"]] == [one, two, three, four]
+    assert found(reader.get_messages, UNLISTED) == [two, three]
+    assert found(reader.get_messages, from_="me") == [two, four]
+    assert found(reader.get_messages, after=after, before=before) == [two, three]
+    assert found(reader.get_messages, "https://t.me/c/7/12", after=after, before=before, from_="me") == [two]
+    assert found(reader.search_messages, "HIT") == [one, two, three, four]
+    assert found(reader.search_messages, "hit", "t.me/c/7/11", from_="me", since=after) == [four]
+    assert found(reader.get_updates, after) == [two, three, four]
+    assert found(reader.get_updates, after, chats=["t.me/c/7/12/345"]) == [two, three]
+
+    hidden = Reader(chats=[QQ, WX])
+    assert [m["id"] for m in hidden.get_messages(topic_group=group)["messages"]] == [one, four]
+    assert [m["id"] for m in hidden.search_messages("hit", topic_group=group)["messages"]] == [four, one]
+    assert [m["id"] for m in hidden.get_updates(after, topic_group=group)["messages"]] == [four]
+    for wrong, why in (
+        (lambda: hidden.get_messages("t.me/c/7/12"), "No chat has the topic"),
+        (lambda: Reader(chats=[WX]).get_messages(topic_group=group), "No topic group"),
+        (lambda: reader.get_messages(WX, topic_group=group), "no topic in"),
+        (lambda: hidden.get_messages(topic_group=group, before=two), "No message"),
+        (lambda: reader.get_messages(), "Give a chat"),
+    ):
+        with pytest.raises(ValueError, match=why):
+            wrong()
+
+
+@pytest.mark.parametrize("limit", [1, 2, 3, 50])
+def test_paging_a_topic_group_gives_each_message_once(reader, group, monkeypatch, limit):
+    monkeypatch.setattr(read, "BATCH", 2)  # rows of one second, and parts of one message, fall into different batches
+    t = yesterday(12, 0)
+    minute = datetime.timedelta(minutes=1)
+    sent = [
+        add(QQ, t - datetime.timedelta(days=45), "long ago"),
+        add(UNLISTED, t - datetime.timedelta(days=9), "older"),
+    ]
+    for chat in (QQ, UNLISTED):
+        parts = [child(chat, "10001", "张三", f"part {n}", t + n * minute, f"{chat}{n}") for n in range(3)]
+        merged = aggregate(chat, parts)
+        sent += [f"{merged}#{n}" for n in (1, 2, 3)]
+        sent.append(add(chat, t, "the same second"))
+    add(WX, t, "in the other group")
+    sent += [add(chat, t + 5 * minute, "the end") for chat in (QQ, UNLISTED)]
+
+    for step in ("before", "after"):
+        cursor = None if step == "before" else (t - datetime.timedelta(days=46)).isoformat() + "Z"
+        pages = []
+        while True:
+            page = reader.get_messages(topic_group=group, limit=limit, **{step: cursor})
+            pages.append([m["id"] for m in page["messages"]])
+            cursor = page["cursor"]
+            if not page["has_more"]:
+                break
+        assert [m for page in (pages[::-1] if step == "before" else pages) for m in page] == sent
+
+
+def test_list_chats_with_topics_and_chats_without_a_name(reader, group, monkeypatch):
+    asked = []
+
+    def get_chat_info(chat_id):
+        asked.append(chat_id)
+        if chat_id == -1008:
+            raise failure
+        return types.SimpleNamespace(title="同学")
+
+    bot_manager = types.SimpleNamespace(get_chat_info=get_chat_info)
+    monkeypatch.setattr(coordinator, "master", types.SimpleNamespace(bot_manager=bot_manager), raising=False)
+    only_logged = "blueset.wechat old_4"
+    add(only_logged, now() - datetime.timedelta(days=400))
+    add(QQ, now() - datetime.timedelta(hours=1))
+
+    failure = TimedOut()
+    chats = {c["chat"]: c for c in reader.list_chats()["chats"]}
+    assert list(chats) == [QQ, UNLISTED, only_logged, WX]
+    assert (chats[QQ]["name"], chats[QQ]["topic_id"]) == ("爬山群", "11")
+    assert chats[QQ]["topic_group"] == {"id": "-1007", "title": "同学"}
+    assert (chats[UNLISTED]["name"], chats[UNLISTED]["type"], chats[UNLISTED]["topic_id"]) == (None, None, "12")
+    assert chats[WX]["topic_group"] == {"id": "-1008", "title": "-1008"}
+    assert chats[only_logged]["topic_group"] is None and chats[only_logged]["topic_id"] is None
+
+    failure = BadRequest("chat not found")
+    for _ in range(2):
+        reader.list_chats()
+    assert sorted(asked) == [-1008, -1008, -1007]  # again after the time-out, not after the refusal
+
+    assert [c["chat"] for c in reader.list_chats(topic_group=group)["chats"]] == [QQ, UNLISTED]
+    assert [c["chat"] for c in reader.list_chats(query="GROUP_")["chats"]] == [QQ, UNLISTED]
+    assert [c["chat"] for c in reader.list_chats(topic_group=group, active_since="昨天 00:00")["chats"]] == [QQ]
+    assert [c["chat"] for c in Reader(chats=[QQ]).list_chats()["chats"]] == [QQ]
+    assert [c["chat"] for c in Reader(chats=[QQ]).list_chats(topic_group=group)["chats"]] == [QQ]

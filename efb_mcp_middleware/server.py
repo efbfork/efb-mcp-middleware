@@ -33,6 +33,12 @@ access_log = logging.getLogger(f"{__package__}.access")
 LOCAL = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
 
 Chat = Annotated[str, Field(description='A chat id as tools return it, e.g. "milkice.qq group_12345"')]
+TopicOrChat = Annotated[
+    str, Field(description="A chat id as tools return it, or the t.me/c link of the chat's topic in Telegram")
+]
+TopicGroup = Annotated[
+    str | None, Field(description='A Telegram group with topics, by its id in list_chats, e.g. "-1001234567890"')
+]
 Time = Annotated[
     str,
     Field(description='ISO 8601, "2026-12-16 21:30", "昨天 21:30" or "21:30"; no offset means the server\'s time zone'),
@@ -71,48 +77,56 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
 
     @tool
     def list_chats(
-        query: str | None = None, type: str | None = None, active_since: Time | None = None, limit: Limit = 50
+        query: str | None = None,
+        type: str | None = None,
+        active_since: Time | None = None,
+        limit: Annotated[int, Field(ge=1, le=500)] = 50,
+        topic_group: TopicGroup = None,
     ) -> dict:
         """Chats, most recently active first, with the last message time and the number of messages since
-        active_since (default: the last 7 days). query matches name, alias or chat id; type is group or private.
-        With active_since only chats active since then."""
-        return reader.list_chats(query, type, active_since, limit)
+        active_since (default: the last 7 days), and the Telegram topic each is bridged to. query matches name, alias
+        or chat id; type is group or private. With active_since only chats active since then, with topic_group only
+        the chats with a topic in it. Name and type are null for a chat known only by its messages or topic."""
+        return reader.list_chats(query, type, active_since, limit, topic_group)
 
     @tool
-    def get_chat(chat: Chat) -> dict:
+    def get_chat(chat: TopicOrChat) -> dict:
         """A chat and the members seen in its messages of the last 7 days."""
         return reader.get_chat(chat)
 
     @tool
     def get_messages(
-        chat: Chat,
+        chat: TopicOrChat | None = None,
         before: str | None = None,
         after: str | None = None,
         from_: From = None,
         limit: Limit = 50,
+        topic_group: TopicGroup = None,
     ) -> dict:
-        """Messages of a chat in time order: the newest, or those before/after a time or message id. While
-        has_more, pass cursor as before (or as after, if this call had after) for the next page."""
-        return reader.get_messages(chat, before, after, from_, limit)
+        """Messages of a chat, or of all chats in a topic group, in time order: the newest, or those before/after a
+        time or message id. While has_more, pass cursor as before (or as after, if this call had after) for the next
+        page."""
+        return reader.get_messages(chat, before, after, from_, limit, topic_group)
 
     @tool
     def search_messages(
         query: str,
-        chat: Chat | None = None,
+        chat: TopicOrChat | None = None,
         from_: From = None,
         since: Time | None = None,
         until: Annotated[str | None, Field(description="A time, or the cursor of the last call")] = None,
         limit: Limit = 30,
+        topic_group: TopicGroup = None,
     ) -> dict:
         """Messages containing query (case ignored), newest first, between since and until: by default the last 7
         days, at most 30 days per call. While has_more, call again with the same arguments, since as this call
         returned it, and cursor as until for the next page."""
-        return reader.search_messages(query, chat, from_, since, until, limit)
+        return reader.search_messages(query, chat, from_, since, until, limit, topic_group)
 
     @tool
     def locate(
         ref: Annotated[str, Field(description="A t.me/c link, a message id, a slave message id or a time")],
-        chat: Chat | None = None,
+        chat: TopicOrChat | None = None,
         context: Annotated[int, Field(ge=0, le=50)] = 10,
     ) -> dict:
         """Find one message and return it with context messages either side. Matches in several chats come back
@@ -122,12 +136,13 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
     @tool
     def get_updates(
         since: Annotated[str, Field(description="The cursor of the last call, or a time")],
-        chats: list[str] | None = None,
+        chats: list[TopicOrChat] | None = None,
+        topic_group: TopicGroup = None,
     ) -> dict:
         """Messages that arrived after since, including parts added later to a merged message, in arrival order,
         and the cursor for the next call. At most about 100 messages per call: while has_more, call again with the
         cursor. A message shows up here a minute after it arrives."""
-        return reader.get_updates(since, chats)
+        return reader.get_updates(since, chats, topic_group)
 
     @tool
     def get_media(message: str, max_side: Annotated[int, Field(ge=64, le=2048)] = 1024) -> list:

@@ -10,6 +10,9 @@ puts it on a public HTTPS name behind a login.
 - Eight tools: `list_chats`, `get_chat`, `get_messages`, `search_messages`, `locate` (by Telegram link, message id,
   slave message id or time), `get_updates`, `get_media` (photos, stickers and the first frame of animations, as
   images) and `send_message`.
+- `list_chats` shows every chat in the log with the Telegram topic it is bridged to, and lists one topic group. With
+  `topic_group`, `get_messages`, `search_messages` and `get_updates` read all chats of the group at once. A chat can
+  also be given as the `t.me/c` link of its topic.
 - Sending is off until you list chats in `send_allowed_chats`, and is limited per chat and minute.
 - Every message passes through the middleware unchanged.
 

@@ -22,7 +22,7 @@ import httpx2
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
-from efb_telegram_master.db import MsgLog, MsgLogMember, SlaveChatInfo, database
+from efb_telegram_master.db import MsgLog, MsgLogMember, SlaveChatInfo, TopicAssoc, database
 from mcp import Client
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
@@ -91,7 +91,7 @@ def picture(path, size, color, fmt="PNG", **save):
 @pytest.fixture
 def bot(tmp_path):
     database.initialize(SqliteDatabase(str(tmp_path / "tgdata.db")))
-    database.create_tables([MsgLog, MsgLogMember, SlaveChatInfo])
+    database.create_tables([MsgLog, MsgLogMember, SlaveChatInfo, TopicAssoc])
     SlaveChatInfo.create(
         slave_channel_id="milkice.qq",
         slave_channel_emoji="Q",
@@ -143,6 +143,15 @@ def test_each_tool_answers_in_its_shape(bot):
     page = answer(call(server, "get_messages", {"chat": QQ, "from": "others", "limit": 2}))
     assert [m["id"] for m in page["messages"]] == ["-1001.4", "-1001.5"] and page["has_more"]
     assert answer(call(server, "get_messages", {"chat": QQ, "from": "me"}))["messages"] == []
+    TopicAssoc.create(topic_chat_id="-1007", message_thread_id="11", slave_uid=QQ)
+    for name, arguments in (
+        ("list_chats", {}),
+        ("get_messages", {}),
+        ("search_messages", {"query": "o"}),
+        ("get_updates", {"since": "昨天 00:00"}),
+    ):
+        assert not call(server, name, {**arguments, "topic_group": "-1007"}).is_error
+        assert "No topic group" in call(server, name, {**arguments, "topic_group": "-1009"}).content[0].text
     found = answer(call(server, "search_messages", {"query": "WORLD"}))
     assert [m["id"] for m in found["messages"]] == ["-1001.1"]
     located = answer(call(server, "locate", {"ref": "t.me/c/1/2", "context": 1}))

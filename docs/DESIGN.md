@@ -29,9 +29,15 @@ EFB 进程
 |---|---|
 | `slavechatinfo` | 聊天列表：`slave_channel_id`、`slave_chat_uid`、名称、备注名、类型（group/private）。生产库里这张表没有群成员行（`slave_chat_group_id` 非空的行数为 0），所以不从这里取成员 |
 | `msglog` | 消息：`master_msg_id`（`<tg_chat_id>.<tg_msg_id>`）、`master_msg_id_alt`、`slave_origin_uid`、`slave_member_uid`、`slave_message_id`、`text`、`msg_type`、`media_type`、`file_id`、`sent_to`、`master_message_thread_id`、`time`、`pickle` |
+| `topicassoc` | 聊天在哪个 Telegram 话题组（`topic_chat_id`）的哪个话题（`message_thread_id`）里。一个聊天只在一个话题里，所以一个话题就是一个聊天，一个话题组就是一批聊天 |
 | `msglogmember` | 合并消息里每条子消息的 `master_msg_id`、`slave_origin_uid`、`slave_message_id`，用来按 slave 消息 ID 反查 |
 
-不读 `topicassoc`：Telegram 链接直接换算成 `master_msg_id`，再由 `msglog` 查到聊天。
+`locate` 不查 `topicassoc`：Telegram 链接直接换算成 `master_msg_id`，再由 `msglog` 查到聊天。
+
+- **没有名称的聊天**：有些聊天只在 `msglog` 或 `topicassoc` 里，`slavechatinfo` 没有（生产库 2,138 个聊天里有 853 个）。
+  `list_chats` 照样列出，名称和类型为 null。`msglog` 里的聊天用递归查询沿索引逐个跳着找，不用 `DISTINCT`（那样要读完整张表）。
+- **话题组标题**：数据库里没有，用 ETM 的 `get_chat_info` 问 Telegram，每组一次，记在内存里到重启为止（期间改名看不到）；问的时候不占数据库连接。
+  拿不到就显示 ID。机器人已不在的组不再问，超时之类的下次再问。
 
 以下规则沿用 digest 插件在生产库上已经核实过的结论：
 
@@ -62,20 +68,28 @@ EFB 进程
 
 ID 约定：
 - `chat` 就是 `slave_origin_uid` 存的原值 `<slave_channel_id> <slave_chat_uid>`，中间是一个空格（例如 `milkice.qq group_12345`），不做转换；
-- `message` 写成 `master_msg_id`，合并消息里的子消息加 `#n`。
+- `message` 写成 `master_msg_id`，合并消息里的子消息加 `#n`；
+- `topic_group` 是话题组的 Telegram ID（例如 `-1001234567890`），由 `list_chats` 给出。
 
-每条结果都带这两个 ID，Agent 拿到后可以直接传给下一个工具。
+读取类工具的 `chat` 也可以写成话题的链接 `t.me/c/<id>/<topic>`。
+
+每条结果都带前两个 ID，Agent 拿到后可以直接传给下一个工具。
 
 | 工具 | 参数 | 返回 |
 |---|---|---|
-| `list_chats` | `query?`、`type?`、`active_since?`、`limit=50` | 名称、类型、最后一条消息的时间、`active_since` 之后的条数 |
+| `list_chats` | `query?`、`type?`、`active_since?`、`limit=50`（最多 500，最大的话题组有 312 个聊天）、`topic_group?` | 名称、类型、最后一条消息的时间、`active_since` 之后的条数、所在话题组（ID 和标题）和话题 ID |
 | `get_chat` | `chat` | 聊天详情和成员。成员只来自 `msglog` 和合并消息子消息里出现过的作者（不调用 slave 的 `get_chat`），按时间和数量限定，即“最近见过”的成员 |
-| `get_messages` | `chat`、`before?`/`after?`（时间或消息 ID）、`from?`（`me`、`others` 或成员 uid，即 `slave_member_uid` 的第二段）、`limit=50` | 按时间排序的消息，带 `has_more` 和翻页游标 |
-| `search_messages` | `query`、`chat?`、`from?`、`since?`、`until?`（时间或消息 ID）、`limit=30` | 命中的消息，从新到旧；不给时间范围时只搜最近 7 天。带 `has_more` 和翻页游标 |
+| `get_messages` | `chat` 和 `topic_group` 至少给一个、`before?`/`after?`（时间或消息 ID）、`from?`（`me`、`others` 或成员 uid，即 `slave_member_uid` 的第二段）、`limit=50` | 按时间排序的消息，带 `has_more` 和翻页游标 |
+| `search_messages` | `query`、`chat?`、`from?`、`since?`、`until?`（时间或消息 ID）、`limit=30`、`topic_group?` | 命中的消息，从新到旧；不给时间范围时只搜最近 7 天。带 `has_more` 和翻页游标 |
 | `locate` | `ref`、`chat?`、`context=10` | 定位到的消息，加上前后各 `context` 条 |
-| `get_updates` | `since`（游标或时间）、`chats?` | 各聊天从 `since` 起的新消息（含合并消息后来追加的子消息），以及新的游标。一次最多约 100 条，`has_more` 为真就用返回的游标再调一次 |
+| `get_updates` | `since`（游标或时间）、`chats?`、`topic_group?` | 各聊天从 `since` 起的新消息（含合并消息后来追加的子消息），以及新的游标。一次最多约 100 条，`has_more` 为真就用返回的游标再调一次 |
 | `get_media` | `message`、`max_side=1024` | 图片或贴纸：MCP `ImageContent`，按 `max_side` 缩放，GIF 取第一帧；其他类型只给元数据。没发到 Telegram 的图从备份服务器取，没存就说明没存；合并消息不带 `#n` 时逐张返回 |
 | `send_message` | `chat`、`text?`、`image?`（base64 或本机路径）、`reply_to?` | 发送结果、新消息 ID |
+
+同时给聊天和话题组时，聊天必须在这个组里。话题组按聊天现在所在的话题算，`chats` 配置之外的聊天不会出现在组里。
+
+按话题组翻页和单个聊天一样，按（时间, `master_msg_id`）排序。索引只在单个聊天内有这个顺序，跨聊天时 PostgreSQL 要把范围内的行全读出来再排序：
+最忙的组 30 天约 8.3 万行，只排 ID 也要 8.7 秒。所以从起点先读 1 小时，不够一批就把范围加倍，直到够一批或到 30 天为止；实测第一页 0.12 秒。
 
 `locate` 的 `ref` 可以是以下几种：
 - Telegram 链接：`t.me/c/<id>/<msg>` 或 `t.me/c/<id>/<topic>/<msg>`，换算成 `-100<id>.<msg>`（只有 `-100` 开头的超级群才有这种链接）；

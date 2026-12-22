@@ -7,14 +7,20 @@ Times in ETM's tables are naive UTC; times given to and returned from here are i
 from __future__ import annotations
 
 import datetime
+import logging
 import pickle
 import re
+from concurrent.futures import ThreadPoolExecutor
 from zoneinfo import ZoneInfo
 
-from efb_telegram_master.db import MsgLog, MsgLogMember, SlaveChatInfo, database
+from efb_telegram_master.db import MsgLog, MsgLogMember, SlaveChatInfo, TopicAssoc, database
 from efb_telegram_master.db_runtime import connection_scope
-from peewee import SQL, fn
+from ehforwarderbot import coordinator
+from peewee import SQL, Select, fn
 from peewee import Tuple as Key
+from telegram.error import BadRequest, Forbidden
+
+log = logging.getLogger(__name__)
 
 MASTER = "blueset.telegram"
 SELF = "__self__"
@@ -22,6 +28,7 @@ BATCH = 200  # rows per query
 MAX_SCAN = 2000  # rows one call reads at most
 WINDOW = datetime.timedelta(days=30)  # the longest time range one call reads
 RECENT = datetime.timedelta(days=7)  # default range of search, list_chats activity and get_chat members
+SLICE = datetime.timedelta(hours=1)  # the first time range read when the rows of several chats are put in order
 NEAR = datetime.timedelta(minutes=10)  # locate by time without a chat looks this far either side
 # ETM keeps appending children to an aggregate while they arrive within its idle window, so an aggregate grows long
 # after its row's time (the longest seen spanned 1.8 h); get_updates re-reads rows this far behind its cursor.
@@ -34,6 +41,7 @@ UPDATES_PAGE = 100  # messages one get_updates call returns, more only for messa
 LOOKBACK_MAX = 5000  # rows re-read behind the cursor per get_updates call
 MESSAGE_ID = re.compile(r"(-?\d+\.\d+)(?:#(\d+))?")
 TME_LINK = re.compile(r"(?:https?://)?t\.me/c/(\d+)/(?:\d+/)?(\d+)")
+TOPIC_LINK = re.compile(r"(?:https?://)?t\.me/c/(\d+)/(\d+)(?:/\d+)?/?")  # a topic, or a message in it
 CLOCK = re.compile(r"\d{1,2}:\d{2}(?::\d{2})?")
 ISO_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")  # not "20261217": Python 3.11+ reads it as a date
 
@@ -96,45 +104,78 @@ def _beyond(time: datetime.datetime, row_id: str | None, later: bool):
     return key > at if later else key < at
 
 
+def _in_order(clauses, start, stop, later: bool, limit: int, several: bool) -> list[MsgLog]:
+    """The first ``limit`` rows matching ``clauses`` from the time ``start`` to ``stop`` in (time, master_msg_id) order,
+    or in reverse if not ``later``. ``clauses`` themselves leave out the rows before ``start``. The index gives this
+    order only within one chat: over ``several`` the database sorts every row in the range, so read a short range first
+    and double it until it holds enough rows."""
+    order = (MsgLog.time, MsgLog.master_msg_id) if later else (MsgLog.time.desc(), MsgLog.master_msg_id.desc())
+    query = MsgLog.select().where(*clauses).order_by(*order).limit(limit)
+    reach = SLICE if several else abs(stop - start)
+    while True:
+        edge = min(start + reach, stop) if later else max(start - reach, stop)
+        rows = list(query.where(MsgLog.time <= edge if later else MsgLog.time >= edge))
+        if len(rows) == limit or edge == stop:
+            return rows
+        reach *= 2
+
+
 class Reader:
     def __init__(self, timezone: str = "Asia/Shanghai", chats: list[str] | tuple[str, ...] = ("*",)):
         self.tz = ZoneInfo(timezone)
         self.chats = list(chats)
+        self.titles: dict[str, str | None] = {}  # topic groups' titles; None: Telegram does not tell this bot
 
     # ---- tools
 
-    def list_chats(self, query=None, type=None, active_since=None, limit=50) -> dict:
-        """Chats with their last message time and the number of Telegram messages (an aggregate counts once) since
-        ``active_since`` (default: the last 7 days). With ``active_since`` only chats active since then."""
+    def list_chats(self, query=None, type=None, active_since=None, limit=50, topic_group=None) -> dict:
+        """Chats with their topic, last message time and the number of Telegram messages (an aggregate counts once)
+        since ``active_since`` (default: the last 7 days). With ``active_since`` only chats active since then, with
+        ``topic_group`` only chats with a topic in it. A chat ETM has no name for has only its id."""
         since = self._utc(active_since) if active_since else _now() - RECENT
         with connection_scope(database):
+            topics = {topic.slave_uid: topic for topic in self._topics(topic_group)}
             activity = {
                 row.slave_origin_uid: (row.last, row.count)
                 for row in MsgLog.select(
                     MsgLog.slave_origin_uid, fn.MAX(MsgLog.time).alias("last"), fn.COUNT(SQL("*")).alias("count")
                 )
-                .where(MsgLog.time >= since, self._scope())
+                .where(MsgLog.time >= since, self._within(list(topics) if topic_group else None))
                 .group_by(MsgLog.slave_origin_uid)
                 .limit(10000)
             }
             chat_id = SlaveChatInfo.slave_channel_id.concat(" ").concat(SlaveChatInfo.slave_chat_uid)
-            clauses = [SlaveChatInfo.slave_chat_group_id.is_null(), self._scope(chat_id)]
-            if query:
-                name = fn.COALESCE(SlaveChatInfo.slave_chat_alias, "").concat(" ").concat(SlaveChatInfo.slave_chat_name)
-                clauses.append(name.concat(" ").concat(chat_id).contains(query))
-            if type:
-                clauses.append(fn.LOWER(SlaveChatInfo.slave_chat_type) == type.lower())
+            named = SlaveChatInfo.select(
+                SlaveChatInfo.slave_channel_id,
+                SlaveChatInfo.slave_chat_uid,
+                SlaveChatInfo.slave_chat_name,
+                SlaveChatInfo.slave_chat_alias,
+                SlaveChatInfo.slave_chat_type,
+            ).where(SlaveChatInfo.slave_chat_group_id.is_null(), self._scope(chat_id))
+            infos = {self._chat_id(info): info for info in named.limit(10000)}
             if active_since:
-                clauses.append(chat_id.in_(list(activity)))
-            infos = list(SlaveChatInfo.select().where(*clauses).limit(10000))
-        chats = [self._chat(info, *activity.get(self._chat_id(info), (None, 0))) for info in infos]
+                known = set(activity)
+            else:
+                known = set(topics) if topic_group else {*infos, *topics, *self._logged()}
+        chats = [self._chat(chat, infos.get(chat), *activity.get(chat, (None, 0))) for chat in known]
+        if query:
+            chats = [c for c in chats if query.lower() in f"{c['alias'] or ''} {c['name'] or ''} {c['chat']}".lower()]
+        if type:
+            chats = [c for c in chats if c["type"] == type.lower()]
         epoch = datetime.datetime.min
-        chats.sort(key=lambda c: (activity.get(c["chat"], (epoch,))[0] or epoch, c["chat"]), reverse=True)
-        return {"chats": chats[:limit], "since": self._out(since)}
+        chats.sort(key=lambda c: (activity.get(c["chat"], (epoch,))[0], c["chat"]), reverse=True)
+        page = chats[:limit]
+        self._ask_titles({topics[c["chat"]].topic_chat_id for c in page if c["chat"] in topics})
+        for chat in page:
+            topic = topics.get(chat["chat"])
+            group = topic and topic.topic_chat_id
+            chat["topic_group"] = topic and {"id": group, "title": self.titles.get(group) or group}
+            chat["topic_id"] = topic and topic.message_thread_id
+        return {"chats": page, "since": self._out(since)}
 
     def get_chat(self, chat: str) -> dict:
         """The chat and the members seen in its messages of the last 7 days (no slave is asked)."""
-        self._readable(chat)
+        chat = self._readable(chat)
         since = _now() - RECENT
         channel, _, uid = chat.partition(" ")
         with connection_scope(database):
@@ -155,30 +196,30 @@ class Reader:
         members: dict[str, dict] = {}
         for _, _, message in sorted(found, key=lambda item: item[0]):
             members[message["from"]["uid"]] = {**message["from"], "last_seen": message["time"]}
-        result = self._chat(info, rows[0].time if rows else None, len(rows)) if info else {"chat": chat}
+        result = self._chat(chat, info, rows[0].time if rows else None, len(rows)) if info else {"chat": chat}
         result["members"] = sorted(members.values(), key=lambda m: m["last_seen"], reverse=True)
         result["members_seen_since"] = self._out(since)
         return result
 
-    def get_messages(self, chat: str, before=None, after=None, from_=None, limit=50) -> dict:
-        """Messages of ``chat`` in time order: the newest ``limit``, or those before/after a time or message id.
-        ``from_`` is "me", "others" or a member uid. While ``has_more``, pass ``cursor`` again as ``before`` (if
-        this call had no ``after``) or as ``after`` to get the next page. One call reads at most 30 days."""
-        self._readable(chat)
+    def get_messages(self, chat=None, before=None, after=None, from_=None, limit=50, topic_group=None) -> dict:
+        """Messages of ``chat``, or of all chats with a topic in ``topic_group``, in time order: the newest ``limit``,
+        or those before/after a time or message id. ``from_`` is "me", "others" or a member uid. While ``has_more``,
+        pass ``cursor`` again as ``before`` (if this call had no ``after``) or as ``after`` to get the next page. One
+        call reads at most 30 days."""
+        if not chat and not topic_group:
+            raise ValueError("Give a chat or a topic group")
         with connection_scope(database):
-            low, high = self._position(chat, after), self._position(chat, before)
+            chats = self._chats([chat] if chat else [], topic_group)
+            low, high = self._position(chats, after), self._position(chats, before)
             descending = after is None
             start, end = (high, low) if descending else (low, high)
-            boundary = (start[0] if start else _now()) + (-WINDOW if descending else WINDOW)
-            clauses = [MsgLog.slave_origin_uid == chat, _not_echo()]
-            window = MsgLog.time >= boundary if descending else MsgLog.time <= boundary
+            origin = start[0] if start else _now()
+            boundary = origin + (-WINDOW if descending else WINDOW)
+            clauses = [self._within(chats), _not_echo()]
             if start:
                 clauses.append(_beyond(start[0], start[1], later=not descending))
             if end:
                 clauses.append(_beyond(end[0], end[1], later=descending))
-            order = (MsgLog.time, MsgLog.master_msg_id)
-            if descending:
-                order = (MsgLog.time.desc(), MsgLog.master_msg_id.desc())
             names: dict = {}
             found: list[dict] = []
 
@@ -197,10 +238,11 @@ class Reader:
                 take(self.row(start[1]), (start, True), (end, False))
             scanned, last, exhausted = 0, None, False
             while len(found) <= limit and scanned < MAX_SCAN:
-                query = MsgLog.select().where(*clauses, window)
+                left = clauses
                 if last is not None:
-                    query = query.where(_beyond(last.time, last.master_msg_id, later=not descending))
-                batch = list(query.order_by(*order).limit(BATCH))
+                    origin = last.time
+                    left = [*clauses, _beyond(origin, last.master_msg_id, later=not descending)]
+                batch = _in_order(left, origin, boundary, not descending, BATCH, several=len(chats) > 1)
                 scanned += len(batch)
                 for last in batch:
                     take(last)
@@ -230,14 +272,14 @@ class Reader:
         self._name(page, names)
         return {"messages": page[::-1] if descending else page, "has_more": cursor is not None, "cursor": cursor}
 
-    def search_messages(self, query: str, chat=None, from_=None, since=None, until=None, limit=30) -> dict:
-        """Messages containing ``query`` (case ignored), newest first, in ``since``..``until`` (default: the last 7
-        days; at most 30 days). ``until`` is a time or a message id; while ``has_more``, pass ``cursor`` as ``until``
-        with the same ``since`` to get the next page."""
+    def search_messages(
+        self, query: str, chat=None, from_=None, since=None, until=None, limit=30, topic_group=None
+    ) -> dict:
+        """Messages containing ``query`` (case ignored) of all chats, ``chat`` or ``topic_group``, newest first, in
+        ``since``..``until`` (default: the last 7 days; at most 30 days). ``until`` is a time or a message id; while
+        ``has_more``, pass ``cursor`` as ``until`` with the same ``since`` to get the next page."""
         if not query.strip():
             raise ValueError("Empty query")
-        if chat:
-            self._readable(chat)
         needle = query.lower()
         names: dict = {}
         found: list[dict] = []
@@ -250,12 +292,13 @@ class Reader:
                     found.append(message)
 
         with connection_scope(database):
-            end, anchor, below = self._position(chat, until) or (_now(), None, None)
+            chats = self._chats([chat] if chat else [], topic_group)
+            end, anchor, below = self._position(chats, until) or (_now(), None, None)
             start = self._utc(since) if since else end - RECENT
             if end - start > WINDOW:
                 raise ValueError("Search at most 30 days at a time")
             clauses = [MsgLog.time >= start, _beyond(end, anchor, later=False), MsgLog.text.contains(query)]
-            clauses += [_not_echo(), MsgLog.slave_origin_uid == chat if chat else self._scope()]
+            clauses += [_not_echo(), self._within(chats)]
             if below and end >= start:
                 take(self.row(anchor), below)
             scanned, last, exhausted = 0, None, False
@@ -285,7 +328,7 @@ class Reader:
         id (without ``chat``: of the last 30 days), and return it with ``context`` messages either side. Several matches in different chats come back as
         ``candidates`` for the agent to choose from; nothing found is an empty ``candidates``."""
         if chat:
-            self._readable(chat)
+            chat = self._readable(chat)
         ref = ref.strip()
         link = TME_LINK.search(ref)
         if link:
@@ -322,7 +365,7 @@ class Reader:
             "after": self.get_messages(message["chat"], after=message["id"], limit=context)["messages"],
         }
 
-    def get_updates(self, since: str, chats=None) -> dict:
+    def get_updates(self, since: str, chats=None, topic_group=None) -> dict:
         """Messages that arrived after ``since`` (a cursor from an earlier call, or a time), including children
         appended later to an aggregate, in arrival order, with the cursor for the next call. A call returns about
         UPDATES_PAGE messages; while has_more, call again with the cursor. Messages show up here 60 s after they
@@ -331,17 +374,12 @@ class Reader:
         now = _now()
         if cursor < now - WINDOW:
             raise ValueError("since is more than 30 days ago; use get_messages")
-        for chat in chats or []:
-            self._readable(chat)
         settled = now - SETTLE
-        scope = MsgLog.slave_origin_uid.in_(chats) if chats else self._scope()
         with connection_scope(database):
-            new = list(
-                MsgLog.select()
-                .where(MsgLog.time > cursor, MsgLog.time <= settled, scope, _not_echo())
-                .order_by(MsgLog.time, MsgLog.master_msg_id)
-                .limit(UPDATES_MAX)
-            )
+            chats = self._chats(chats or [], topic_group)
+            scope = self._within(chats)
+            several = chats is None or len(chats) > 1
+            new = _in_order([MsgLog.time > cursor, scope, _not_echo()], cursor, settled, True, UPDATES_MAX, several)
             older = list(
                 MsgLog.select()
                 .where(MsgLog.time > cursor - AGGREGATE_SPAN, MsgLog.time <= cursor, scope, _not_echo())
@@ -438,16 +476,17 @@ class Reader:
     def row(self, row_id: str) -> MsgLog | None:
         return find_row(row_id, self._scope())
 
-    def _position(self, chat: str | None, ref):
-        """A before/after value as (time, master_msg_id or None, n or None), or None. A message id must be of
-        ``chat`` if given, else of a readable chat."""
+    def _position(self, chats: list[str] | None, ref):
+        """A before/after value as (time, master_msg_id or None, n or None), or None. A message id must be of one of
+        ``chats`` if given, else of a readable chat."""
         if ref is None:
             return None
         if MESSAGE_ID.fullmatch(ref.strip()):
             row_id, n = parse_message_id(ref)
             row = self.row(row_id)
-            if row is None or chat and row.slave_origin_uid != chat:
-                raise ValueError(f"No message {ref} in {chat}" if chat else f"No message {ref}")
+            if row is None or chats and row.slave_origin_uid not in chats:
+                place = f" in {chats[0]}" if chats and len(chats) == 1 else " in this topic group" if chats else ""
+                raise ValueError(f"No message {ref}{place}")
             return row.time, row.master_msg_id, n
         return self._utc(ref), None, None
 
@@ -495,20 +534,78 @@ class Reader:
     def _scope(self, column=MsgLog.slave_origin_uid):
         return column.is_null(False) if "*" in self.chats else column.in_(self.chats)
 
-    def _readable(self, chat: str) -> None:
+    def _within(self, chats: list[str] | None):
+        """Rows of ``chats``, which are readable, or if None of every readable chat."""
+        return self._scope() if chats is None else MsgLog.slave_origin_uid.in_(chats)
+
+    def _readable(self, chat: str) -> str:
+        """The id of a chat given by its id or by its topic's link, if it is readable."""
+        link = TOPIC_LINK.fullmatch(chat.strip())
+        if link:
+            in_topic = (TopicAssoc.topic_chat_id == f"-100{link[1]}") & (TopicAssoc.message_thread_id == link[2])
+            with connection_scope(database):
+                topic = TopicAssoc.get_or_none(in_topic, self._scope(TopicAssoc.slave_uid))
+            if topic is None:
+                raise ValueError(f"No chat has the topic {chat}")
+            return topic.slave_uid
         if "*" not in self.chats and chat not in self.chats:
             raise ValueError(f"Chat {chat!r} is not readable")
+        return chat
+
+    def _chats(self, chats: list[str], topic_group: str | None) -> list[str] | None:
+        """The ids of the chats a call is about: ``chats``, which must be in ``topic_group`` if both are given, or all
+        of the group's; None if neither is given."""
+        chats = [self._readable(chat) for chat in chats]
+        if not topic_group:
+            return chats or None
+        members = [topic.slave_uid for topic in self._topics(topic_group)]
+        for chat in chats:
+            if chat not in members:
+                raise ValueError(f"Chat {chat!r} has no topic in {topic_group}")
+        return chats or members
+
+    def _topics(self, topic_group: str | None) -> list[TopicAssoc]:
+        """The topics of the readable chats, in ``topic_group`` if given."""
+        query = TopicAssoc.select().where(self._scope(TopicAssoc.slave_uid)).order_by(TopicAssoc.id).limit(10000)
+        topics = list(query.where(TopicAssoc.topic_chat_id == topic_group) if topic_group else query)
+        if topic_group and not topics:
+            raise ValueError(f"No topic group {topic_group!r}")
+        return topics
+
+    def _logged(self) -> list[str]:
+        """The readable chats that have messages. Each step looks up the next chat id in the index; DISTINCT would
+        read the whole log."""
+        row = MsgLog.alias()
+        first = MsgLog.select(fn.MIN(MsgLog.slave_origin_uid).alias("chat")).cte("logged", recursive=True)
+        following = row.select(fn.MIN(row.slave_origin_uid)).where(row.slave_origin_uid > first.c.chat)
+        logged = first.union_all(Select([first], [following]).where(first.c.chat.is_null(False)))
+        chats = logged.select_from(logged.c.chat).where(self._scope(logged.c.chat), logged.c.chat.is_null(False))
+        return [chat for (chat,) in chats.limit(10000).tuples().execute(database)]
+
+    def _ask_titles(self, groups: set[str]) -> None:
+        """Get the titles not known yet, one Telegram call each. Call it without a database connection."""
+
+        def ask(group: str) -> None:
+            try:
+                self.titles[group] = coordinator.master.bot_manager.get_chat_info(int(group)).title
+            except (BadRequest, Forbidden):  # the bot is not in that group: asking again is no use
+                self.titles[group] = None
+            except Exception as error:  # noqa: BLE001 - Telegram does not answer: the next call asks again
+                log.warning("MCP bridge: title of a topic group not available (%s)", type(error).__name__)
+
+        with ThreadPoolExecutor(8) as pool:
+            list(pool.map(ask, groups - self.titles.keys()))
 
     @staticmethod
     def _chat_id(info: SlaveChatInfo) -> str:
         return f"{info.slave_channel_id} {info.slave_chat_uid}"
 
-    def _chat(self, info: SlaveChatInfo, last, count) -> dict:
+    def _chat(self, chat: str, info: SlaveChatInfo | None, last, count) -> dict:
         return {
-            "chat": self._chat_id(info),
-            "name": info.slave_chat_name,
-            "alias": info.slave_chat_alias,
-            "type": info.slave_chat_type.lower(),
+            "chat": chat,
+            "name": info and info.slave_chat_name,
+            "alias": info and info.slave_chat_alias,
+            "type": info and info.slave_chat_type.lower(),
             "last_message_time": self._out(last) if last else None,
             "messages_since": count,
         }
