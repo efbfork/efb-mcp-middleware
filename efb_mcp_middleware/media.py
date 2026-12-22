@@ -1,13 +1,15 @@
-"""Files of logged messages, fetched from Telegram through ETM's bots: pictures shrunk for an agent to look at, also from
-the backup server if they never reached Telegram, and any file as it is, to download."""
+"""Files of logged messages, fetched from Telegram through ETM's bots, or from the backup server for pictures that never
+reached Telegram: pictures shrunk for an agent to look at, and any file as it is, to download."""
 
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import logging
 import os
 import pickle
+import re
 import subprocess
 import tempfile
 import urllib.request
@@ -32,10 +34,21 @@ log = logging.getLogger(__name__)
 PICTURES = {"Photo", "Sticker", "Animation", "VideoSticker"}
 # What Pillow may take a file for. A document can hold anything, and for some formats (EPS) Pillow runs other programs.
 FORMATS = ("JPEG", "PNG", "GIF", "WEBP", "BMP", "TIFF")
+# What follows the backup server's base address in a picture's: the file's name is the MD5 of the original.
+BACKUP_FILE = r"/[0-9a-fA-F]{2}/[0-9a-fA-F]{2}/[0-9a-fA-F]{32}"
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):  # no answer may send the request on to another address
+        return None
+
+
+_backup_server = urllib.request.build_opener(_NoRedirect)
 
 
 class Unavailable(Exception):
-    """A file Telegram does not give, with the reason, which names no URL or path, and the HTTP status for it."""
+    """A file Telegram or the backup server does not give, with the reason, which names no URL or path, and the HTTP
+    status for it."""
 
     def __init__(self, reason: str, status: int):
         super().__init__(reason)
@@ -43,12 +56,14 @@ class Unavailable(Exception):
 
 
 class Media:
-    """``url`` is where agents reach the bridge."""
+    """``url`` is where agents reach the bridge, ``backup`` the base address of the backup server's pictures; without
+    it none is fetched."""
 
-    def __init__(self, reader: Reader, bot_manager=None, url: str = "http://127.0.0.1:8766"):
+    def __init__(self, reader: Reader, bot_manager=None, url: str = "http://127.0.0.1:8766", backup: str | None = None):
         self.reader = reader
         self._bot_manager = bot_manager
         self.url = url
+        self.backup = backup
 
     @property
     def bot_manager(self):
@@ -57,7 +72,7 @@ class Media:
     def get(self, message: str, max_side: int = 1024, key: Callable[[str], str] | None = None) -> list:
         """The message's picture shrunk to fit ``max_side`` and a description, or only the description, which has the
         size and download URL of a file; the same again for each picture that never reached Telegram. ``key`` makes the
-        key with which the URL's path needs no header."""
+        key with which the URL needs no header."""
         row_id, n = parse_message_id(message)
         with connection_scope(database):
             row = self.reader.row(row_id)
@@ -66,15 +81,14 @@ class Media:
         # In a merged message only the first part can be a photo; the parts after it are text.
         has_file = bool(row.file_id) and n in (None, 1)
         about = {"id": message, "type": row.media_type if has_file else "Text", "mime": row.mime if has_file else None}
-        stored = _stored(row, message, n, max_side)
+        stored = self._stored(row, message, n, max_side, key)
         if stored and not has_file:
             return stored
         if not has_file:
             return [about, *stored]
         try:
             file = self._file(row)
-            path = f"/media/{row.master_msg_id}"
-            about |= {"size": file.file_size, "url": self.url + path + (f"?key={key(path)}" if key else "")}
+            about |= {"size": file.file_size, "url": self._link(f"/media/{row.master_msg_id}", key)}
             if not _is_picture(row):
                 return [about, *stored]
             with _open(file.file_path) as source:
@@ -86,21 +100,76 @@ class Media:
             return [{**about, "error": "the picture cannot be shown; download the file from its url"}, *stored]
         return [ImageResult(data=picture, format="jpeg"), about, *stored]
 
-    def open(self, message: str) -> tuple[BinaryIO, str | None]:
-        """The original file of a message, to read and close, and its size in bytes if known. ``message`` is the plain
-        id only, without #n. The database connection is given back before Telegram is asked."""
+    def _link(self, target: str, key: Callable[[str], str] | None) -> str:
+        """The URL of ``target``, a path that may ask for a part, with a key for exactly that if ``key`` makes them."""
+        return self.url + target + (f"{'&' if '?' in target else '?'}key={key(target)}" if key else "")
+
+    def _stored(self, row, message: str, n: int | None, max_side: int, key) -> list:
+        """The pictures of the message, or of its part #n, that never reached Telegram, each with its description."""
+        merged, pictures = _pictures(row)
+        result = []
+        for i, image in pictures.items():
+            if n not in (None, i):
+                continue
+            part = f"{row.master_msg_id}#{i}" if merged else message
+            about = {"id": part, "type": "Photo", "mime": None, "md5": image["md5"]}
+            if "url" not in image:
+                about["error"] = "not stored: the picture never reached Telegram and the backup server has no copy"
+            else:
+                try:
+                    with self._from_backup(image["url"]) as source:
+                        data = source.read()
+                    # The Telegram file of a message, if it has one, is its first part's, and the url given for that.
+                    if not (row.file_id and i == 1):
+                        target = f"/media/{row.master_msg_id}" + (f"?part={i}" if merged else "")
+                        copy = "original" if hashlib.md5(data).hexdigest() == image["md5"].lower() else "re-encoded"
+                        about |= {"size": len(data), "url": self._link(target, key), "copy": copy}
+                    result.append(ImageResult(data=_still(data, max_side), format="jpeg"))
+                except Exception as error:  # noqa: BLE001 - a failed download or a broken file; the others still count
+                    log.warning("MCP bridge: stored picture of %s not available (%s)", part, type(error).__name__)
+                    about["error"] = (
+                        "the picture cannot be shown; download the file from its url"
+                        if "url" in about
+                        else "the picture cannot be fetched from the backup server"
+                    )
+            result.append(about)
+        return result
+
+    def open(self, message: str, part: int | None = None) -> tuple[BinaryIO, str | None]:
+        """The file of a message, or of part ``part`` of a merged one, to read and close, and its size in bytes if
+        known: Telegram's, or the backup server's for a picture that never reached Telegram. ``message`` is the plain
+        id only, without #n. The database connection is given back before either is asked."""
         if parse_message_id(message)[0] != message:
             raise ValueError(f"Not a message id: {message!r}")
         with connection_scope(database):
             row = self.reader.row(message)
         if row is None:
             raise ValueError(f"No message {message}")
-        if not row.file_id:
-            raise ValueError(f"Message {message} has no file in Telegram")
-        source = _open(self._file(row).file_path)
+        if row.file_id and part in (None, 1):
+            source = _open(self._file(row).file_path)
+        else:
+            merged, pictures = _pictures(row)
+            # A merged message as a whole has no picture of its own, only its parts have.
+            image = pictures.get(part if part is not None else None if merged else 1)
+            if image is None:
+                raise ValueError(f"Message {message} has no file in Telegram")
+            if "url" not in image:
+                raise ValueError(f"Neither Telegram nor the backup server has this picture of message {message}")
+            source = self._from_backup(image["url"])
         if isinstance(source, io.BufferedReader):
             return source, str(os.fstat(source.fileno()).st_size)
         return source, source.headers["Content-Length"]
+
+    def _from_backup(self, address: str) -> BinaryIO:
+        """The picture at the address the message log has for it, fetched only if it is one of the backup server's."""
+        if not (self.backup and re.fullmatch(re.escape(self.backup) + BACKUP_FILE, address)):
+            log.warning("MCP bridge: a picture's address is not on the backup server; not fetched")
+            raise Unavailable("the picture's recorded address is not on the backup server, so it is not fetched", 404)
+        try:
+            return _backup_server.open(address, timeout=60)
+        except Exception as error:  # noqa: BLE001 - its text may name the address, so it goes no further
+            log.warning("MCP bridge: the backup server did not give a picture (%s)", type(error).__name__)
+            raise Unavailable("the backup server does not give the picture now; try again later", 503) from None
 
     def _file(self, row: MsgLog):
         """Telegram's answer about the row's file, asked by the bot that holds it. Its ``file_path`` contains a bot
@@ -125,33 +194,18 @@ def _is_picture(row: MsgLog) -> bool:
     return row.media_type in PICTURES or row.media_type == "Document" and kind
 
 
-def _stored(row, message: str, n: int | None, max_side: int) -> list:
-    """The pictures of the message, or of its part #n, that never reached Telegram, each with its description. The
-    row's pickle has them as ``images``: {(chat, slave message id): {"md5", "url" if the backup server has a copy}}."""
+def _pictures(row) -> tuple[bool, dict[int, dict]]:
+    """Whether the message is a merged one, and its pictures that never reached Telegram by part number (1 for a plain
+    message). The row's pickle has them as ``images``: {(chat, slave message id): {"md5", "url" if the backup server
+    has a copy}}."""
     misc = pickle.loads(bytes(row.pickle)) if row.pickle else {}
     aggregate = misc.get("aggregate")
     keys = {1: (row.slave_origin_uid, row.slave_message_id)}
     if aggregate:
         children = enumerate(aggregate["children"], 1)
         keys = {i: (c["origin_uid"], c["source_id"]) for i, c in children if c["status"] == "active"}
-    result = []
-    for i, key in keys.items():
-        image = misc.get("images", {}).get(key)
-        if image is None or n not in (None, i):
-            continue
-        part = f"{row.master_msg_id}#{i}" if aggregate else message
-        about = {"id": part, "type": "Photo", "mime": None, "md5": image["md5"]}
-        if "url" not in image:
-            about["error"] = "not stored: the picture never reached Telegram and the backup server has no copy"
-        else:
-            try:
-                with _open(image["url"]) as source:
-                    result.append(ImageResult(data=_still(source.read(), max_side), format="jpeg"))
-            except Exception as error:  # noqa: BLE001 - a failed download or a broken file; the others still count
-                log.warning("MCP bridge: stored picture of %s not available (%s)", part, type(error).__name__)
-                about["error"] = "the picture cannot be fetched from the backup server"
-        result.append(about)
-    return result
+    images = misc.get("images", {})
+    return bool(aggregate), {i: images[key] for i, key in keys.items() if key in images}
 
 
 def _open(path: str) -> BinaryIO:

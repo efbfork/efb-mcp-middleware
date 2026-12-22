@@ -11,7 +11,8 @@ locally; the optional [Cloudflare section](#public-https-cloudflare-access) puts
 - Eight tools: `list_chats`, `get_chat`, `get_messages`, `search_messages`, `locate` (by Telegram link, message id,
   slave message id or time), `get_updates`, `get_media` (photos, stickers, pictures sent as files and the first frame of
   animations, as images) and `send_message`.
-- Any file of a message (document, video, audio, voice, original picture) can be [downloaded](#download-files) over HTTP.
+- Any file of a message (document, video, audio, voice, original picture) can be [downloaded](#download-files) over HTTP,
+  and so can a picture that never reached Telegram, if a [backup server](#pictures-that-never-reached-telegram) has it.
 - `list_chats` shows every chat in the log with the Telegram topic it is bridged to, and lists one topic group. With
   `topic_group`, `get_messages`, `search_messages` and `get_updates` read all chats of the group at once. A chat can
   also be given as the `t.me/c` link of its topic.
@@ -243,11 +244,25 @@ curl --fail-with-body -o file 'https://<public host>/media/<message id>?key=<key
 - The `url` starts with `https://<public_host>` if that is set, else with the address in `listen`. For a unix socket it is
   `http://127.0.0.1:8766`: use `curl --unix-socket /path/to/efb-mcp.sock` on the EFB host, or the forward shown above.
 - The answer is 401 if the link has ended or was changed, 404 for a wrong id, a chat outside `chats` or a message without
-  a file, 410 if the file has expired or the bot that holds it is gone, and 503 if it can work later. Except for 401, the
-  text says which. With a local Bot API server, the first request for a large file may get 503 while that server is still
-  fetching it.
+  a file (also a picture that neither Telegram nor the backup server has), 410 if the file has expired or the bot that
+  holds it is gone, and 503 if it can work later, as when the backup server does not answer. Except for 401, the text says
+  which. With a local Bot API server, the first request for a large file may get 503 while that server is still fetching
+  it.
 - The type is always `application/octet-stream`; `get_media` tells the real one. Nothing is kept on the EFB host by the
   bridge. Without a local Bot API server, Telegram gives bots only files up to 20 MB.
+
+#### Pictures that never reached Telegram
+
+For a picture whose download failed, the message log may have the address of a copy on a backup server. `get_media` shows
+that copy and gives its `size`, a `url` on the bridge and `copy`: `original` if the file has the picture's own MD5, else
+`re-encoded`.
+
+- In a merged message each such picture has its own `url`, `/media/<message id>?part=<n>&key=<key>`. A link for one part
+  opens neither another part nor the whole message. With the header, `/media/<message id>?part=<n>` does the same.
+- The bridge fetches a picture only from `server_base_url` in the profile's `qqimg.fallback/config.yaml`, the settings of
+  the middleware that uploads QQ pictures there, and only as `<server_base_url>/<2 hex>/<2 hex>/<32 hex>`. It follows no
+  redirect and never tells the address. It reads the setting when EFB starts; without it, no picture is fetched from a
+  backup server, and EFB's log says so at start.
 
 ## Public HTTPS (Cloudflare Access)
 

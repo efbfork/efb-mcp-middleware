@@ -68,6 +68,7 @@ FILE_HEADERS = {
 }
 LINK_LIFE = 60 * 60  # seconds
 KEY = re.compile(r"key=([0-9]{1,9})\.([0-9]{1,12})\.([0-9a-f]{64})")
+QUERY = re.compile(rf"(?:part=([0-9]{{1,4}})&)?{KEY.pattern}")  # all that a URL with a key may ask
 
 
 def shortened(record: logging.LogRecord) -> bool:
@@ -98,25 +99,27 @@ class Links:
         self.tokens, self.oauth = tokens, oauth
         self.secret = secrets.token_bytes(32)  # only in memory, so a restart ends every link
 
-    def sign(self, path: str, number: int | str, expires: int | str, identity: str) -> str:
-        return hmac.new(self.secret, f"{path}\n{number}\n{expires}\n{identity}".encode(), "sha256").hexdigest()
+    def sign(self, target: str, number: int | str, expires: int | str, identity: str) -> str:
+        return hmac.new(self.secret, f"{target}\n{number}\n{expires}\n{identity}".encode(), "sha256").hexdigest()
 
-    def key(self, holder: tuple[int, str], path: str) -> str:
+    def key(self, holder: tuple[int, str], target: str) -> str:
+        """The key for ``target``: a path, with ?part=n if it asks for one part of a merged message."""
         number, identity = holder
         expires = int(time.time()) + LINK_LIFE
-        return f"{number}.{expires}.{self.sign(path, number, expires, identity)}"
+        return f"{number}.{expires}.{self.sign(target, number, expires, identity)}"
 
     def opens(self, scope) -> bool:
-        """Whether the request has a key for exactly its path. What is signed is the text as it was sent, so no other
-        spelling of the path or the numbers passes."""
-        sent = KEY.fullmatch(scope["query_string"].decode("latin-1"))
+        """Whether the request has a key for exactly its path and part. What is signed is the text as it was sent, so no
+        other spelling of the path or the numbers passes."""
+        sent = QUERY.fullmatch(scope["query_string"].decode("latin-1"))
         if not sent or scope["method"] not in ("GET", "HEAD"):
             return False
-        number, expires, signature = sent.groups()
+        part, number, expires, signature = sent.groups()
+        target = scope["raw_path"].decode("latin-1") + (f"?part={part}" if part else "")
         identity = {**self.tokens.identities(), **(self.oauth.identities() if self.oauth else {})}.get(int(number))
         if identity is None or int(expires) <= time.time():
             return False
-        return hmac.compare_digest(signature, self.sign(scope["raw_path"].decode("latin-1"), number, expires, identity))
+        return hmac.compare_digest(signature, self.sign(target, number, expires, identity))
 
 
 def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
@@ -217,22 +220,24 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
     @tool
     def get_media(message: str, context: Context, max_side: Annotated[int, Field(ge=64, le=2048)] = 1024) -> list:
         """The picture of a photo, sticker, animation (its first frame) or picture file, shrunk to fit max_side; for
-        other kinds only a description. The description of any file has its size and the url of the original, to GET
-        as it is, for example with curl, or to give to the user to open. With a key in it, the url needs no header and
-        works for an hour; it is private, because it opens the file for anyone who has it. If it stops working, call
-        again. A picture that never reached Telegram (the text says its download failed) comes from a backup server,
-        if it is stored there."""
+        other kinds only a description. The description of any file has its size and a url of the file, to GET as it
+        is, for example with curl, or to give to the user to open. With a key in it, the url needs no header and works
+        for an hour; it is private, because it opens the file for anyone who has it. If it stops working, call again.
+        A picture that never reached Telegram (the text says its download failed) comes from a backup server, if it is
+        stored there; copy then says whether its url gives the original file or a re-encoded copy of the picture."""
         request = context.request_context.request
         return media.get(message, max_side, request and request.scope.get("media_key"))
 
     @server.custom_route("/media/{message}", methods=["GET"])
     async def download(request: Request) -> Response:
-        """The original file of a message, read and sent piece by piece. Its type is not told here, so that a browser
-        never opens what somebody sent."""
+        """The file of a message, or with ?part=n of one part of a merged message, read and sent piece by piece. Its
+        type is not told here, so that a browser never opens what somebody sent."""
 
         def opened():
+            part = request.query_params.get("part")
+            number = None if part is None else int(part)  # not a number: a 404, as for a bad id
             with calls:  # not while the file is sent: that needs no database connection
-                return media.open(request.path_params["message"])
+                return media.open(request.path_params["message"], number)
 
         try:
             source, size = await anyio.to_thread.run_sync(opened)

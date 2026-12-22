@@ -50,6 +50,20 @@ def load_config() -> tuple[dict, str | None]:
     return config, config["token"] or os.environ.get("EFB_MCP_TOKEN")
 
 
+def backup_server() -> str | None:
+    """The base address of the pictures that never reached Telegram: ``server_base_url`` of the qqimg.fallback
+    middleware, which uploads them there. None without it, and then none is fetched."""
+    profile = utils.get_config_path(McpBridgeMiddleware.middleware_id).parent.parent
+    try:
+        return YAML(typ="safe").load(profile / "qqimg.fallback" / "config.yaml")["server_base_url"].rstrip("/") or None
+    except Exception as error:  # noqa: BLE001 - another plugin's file; everything else works without it
+        log.warning(
+            "MCP bridge: no server_base_url of qqimg.fallback (%s), so no picture is fetched from the backup server",
+            type(error).__name__,
+        )
+        return None
+
+
 class McpBridgeMiddleware(Middleware):
     middleware_id = ModuleID("mcp.bridge")
     middleware_name = "MCP bridge"
@@ -87,7 +101,7 @@ class McpBridgeMiddleware(Middleware):
             add_command(coordinator.master.bot_manager, Command(tokens, oauth, reader.tz, config["public_host"]))
         except Exception as error:  # noqa: BLE001 - ETM's internals; without them the bridge still serves the tokens it has
             log.error("MCP bridge: no /mcp command in Telegram: %s: %s", type(error).__name__, error)
-        server = build(reader, sender, Media(reader, url=url))
+        server = build(reader, sender, Media(reader, url=url, backup=backup_server()))
         app = http_app(server, tokens, config["public_host"], verify, oauth)
         if serve(app, listen):
             log.info("MCP bridge: starting on %s", listen if listen.startswith("unix:") else f"http://{listen}/mcp")

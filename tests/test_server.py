@@ -1,6 +1,7 @@
 """The MCP tools through the SDK's own client, against ETM's models on SQLite and a fake Telegram bot."""
 
 import base64
+import contextlib
 import datetime
 import functools
 import hashlib
@@ -134,9 +135,61 @@ def bot(tmp_path):
     database.close()
 
 
-def server_for(bot_manager):
+def server_for(bot_manager, backup=None):
     reader = Reader()
-    return build(reader, Sender(), Media(reader, bot_manager))
+    return build(reader, Sender(), Media(reader, bot_manager, backup=backup))
+
+
+@contextlib.contextmanager
+def file_server(folder, asked=None, redirect=None):
+    """A web server of the files under ``folder``, as its address; each path asked for is added to ``asked``. With
+    ``redirect`` it has no file and sends every request on to the same path there."""
+
+    class Quiet(SimpleHTTPRequestHandler):
+        def send_head(self):
+            if asked is not None:
+                asked.append(self.path)
+            if redirect:
+                self.send_response(302)
+                self.send_header("Location", redirect + self.path)
+                self.end_headers()
+                return None
+            return super().send_head()
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(folder)))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def keep(folder, base, content, md5=None):
+    """Store ``content`` on the backup server with the address ``base``, which serves ``folder``, and give what the
+    message log then keeps of the picture. ``md5`` is the original's if ``content`` is not the original."""
+    md5 = md5 or hashlib.md5(content).hexdigest()
+    path = Path(md5[:2], md5[2:4], md5)
+    (folder / path).parent.mkdir(parents=True, exist_ok=True)
+    (folder / path).write_bytes(content)
+    return {"md5": md5, "url": f"{base}/{path}"}
+
+
+def png(color, size=(40, 20)):
+    out = io.BytesIO()
+    Image.new("RGB", size, color).save(out, "PNG")
+    return out.getvalue()
+
+
+@pytest.fixture
+def nas(tmp_path):
+    """The backup server: its base address ``url``, ``keep(content, md5=None)``, and the paths ``asked`` of it."""
+    asked = []
+    with file_server(tmp_path / "nas", asked) as url:
+        yield types.SimpleNamespace(url=url, asked=asked, keep=functools.partial(keep, tmp_path / "nas", url))
 
 
 def call(server, name, arguments):
@@ -289,11 +342,6 @@ def test_a_picture_file_that_cannot_be_shown_can_still_be_downloaded(bot, tmp_pa
     assert "cannot be shown" in about["error"] and about["url"].endswith("/media/-1001.6")
 
 
-def stored(path):
-    """What the message log keeps of a picture that never reached Telegram, its copy being a local file here."""
-    return {"md5": path.stem, "url": path.as_uri()}
-
-
 def colors(content):
     """The answer with each picture as the color of its first pixel and each description as a dict."""
     names = {(True, False, False): "red", (False, True, False): "green", (False, False, True): "blue"}
@@ -307,48 +355,124 @@ def colors(content):
     return shown
 
 
-def test_get_media_gives_the_stored_picture_of_a_message_without_one_in_telegram(bot, tmp_path):
-    copy = stored(picture(tmp_path / "aa11.png", (600, 300), "blue"))
+def test_get_media_gives_the_stored_picture_of_a_message_without_one_in_telegram(bot, nas):
+    content = png("blue", (600, 300))
+    copy = nas.keep(content)
     add("-1001.6", "[Image download failed]", 3, misc={"images": {(QQ, "s-1001.6"): copy}})
-    result = call(server_for(bot), "get_media", {"message": "-1001.6", "max_side": 64})
-    assert colors(result.content) == ["blue", {"id": "-1001.6", "type": "Photo", "mime": None, "md5": "aa11"}]
+    result = call(server_for(bot, nas.url), "get_media", {"message": "-1001.6", "max_side": 64})
+    about = {"id": "-1001.6", "type": "Photo", "mime": None, "md5": copy["md5"], "size": len(content)}
+    url = "http://127.0.0.1:8766/media/-1001.6"
+    assert colors(result.content) == ["blue", {**about, "url": url, "copy": "original"}]
     assert Image.open(io.BytesIO(base64.b64decode(result.content[0].data))).size == (64, 32)
     assert bot.asked == []
+    # With a file in Telegram too, the url is that file's, and the stored picture is only shown.
+    add("-1001.7", "", 2, "Photo", "photo-id", "image/jpeg", {"images": {(QQ, "s-1001.7"): copy}})
+    shown = colors(call(server_for(bot, nas.url), "get_media", {"message": "-1001.7"}).content)
+    assert shown[2:] == ["blue", {"id": "-1001.7", "type": "Photo", "mime": None, "md5": copy["md5"]}]
 
 
-def test_get_media_gives_each_stored_picture_of_a_merged_message(bot, tmp_path):
-    red, blue = (stored(picture(tmp_path / f"{color}.png", (40, 20), color)) for color in ("red", "blue"))
+def test_get_media_gives_each_stored_picture_of_a_merged_message(bot, nas):
+    red, blue = nas.keep(png("red")), nas.keep(png("blue"), md5="0f" * 16)  # blue: a re-encoded copy
+    gone = {"md5": "ee" * 16, "url": f"{nas.url}/ee/ee/{'ee' * 16}"}
     children = [{"origin_uid": QQ, "source_id": f"p{n}", "status": "active"} for n in range(1, 7)]
     children[4]["status"] = "removed"
-    images = {
-        (QQ, "p2"): red,
-        (QQ, "p3"): stored(tmp_path / "gone.png"),
-        (QQ, "p4"): {"md5": "never-kept"},
-        (QQ, "p5"): red,
-        (QQ, "p6"): blue,
-    }
+    images = {(QQ, "p2"): red, (QQ, "p3"): gone, (QQ, "p4"): {"md5": "never-kept"}, (QQ, "p5"): red, (QQ, "p6"): blue}
     add("-1001.7", "", 2, "Photo", "photo-id", "image/jpeg", {"aggregate": {"children": children}, "images": images})
-    server = server_for(bot)
+    server = server_for(bot, nas.url)
 
     def get(message):
         return colors(call(server, "get_media", {"message": message}).content)
 
-    def about(n, md5, **error):
-        return {"id": f"-1001.7#{n}", "type": "Photo", "mime": None, "md5": md5, **error}
+    url = "http://127.0.0.1:8766/media/-1001.7"
+
+    def about(n, md5, **more):
+        return {"id": f"-1001.7#{n}", "type": "Photo", "mime": None, "md5": md5, **more}
+
+    def kept(n, record, color, copy):
+        size = len(png(color))
+        return about(n, record["md5"], size=size, url=f"{url}?part={n}", copy=copy)
 
     size = bot.files["photo-id"].stat().st_size
-    url = "http://127.0.0.1:8766/media/-1001.7"
     photo = {"type": "Photo", "mime": "image/jpeg", "size": size, "url": url}
-    failed = about(3, "gone", error="the picture cannot be fetched from the backup server")
+    failed = about(3, gone["md5"], error="the picture cannot be fetched from the backup server")
     absent = about(
         4, "never-kept", error="not stored: the picture never reached Telegram and the backup server has no copy"
     )
-    every = ["green", {"id": "-1001.7", **photo}, "red", about(2, "red"), failed, absent, "blue", about(6, "blue")]
+    second, sixth = kept(2, red, "red", "original"), kept(6, blue, "blue", "re-encoded")
+    every = ["green", {"id": "-1001.7", **photo}, "red", second, failed, absent, "blue", sixth]
     assert get("-1001.7") == every
     assert get("-1001.7#1") == ["green", {"id": "-1001.7#1", **photo}]
-    assert get("-1001.7#6") == ["blue", about(6, "blue")]
+    assert get("-1001.7#6") == ["blue", sixth]
     assert get("-1001.7#4") == [absent]
     assert get("-1001.7#5") == [{"id": "-1001.7#5", "type": "Text", "mime": None}]  # recalled
+
+
+def test_a_picture_only_on_the_backup_server_has_a_url_that_gives_it_whole(bot, nas, bridge):
+    bridge.media.backup = nas.url
+    single, part = png("red", (300, 200)) + os.urandom(600_000), png("blue")
+    unreadable = b"in a format nothing here reads"
+    add("-1001.8", "[Image download failed]", 1, misc={"images": {(QQ, "s-1001.8"): nas.keep(unreadable)}})
+    children = [{"origin_uid": QQ, "source_id": f"p{n}", "status": "active"} for n in (1, 2)]
+    images = {(QQ, "s-1001.6"): nas.keep(single)}
+    add("-1001.6", "[Image download failed]", 3, misc={"images": images})
+    merged = {"aggregate": {"children": children}, "images": {(QQ, "p2"): nas.keep(part)}}
+    add("-1001.7", "", 2, misc=merged)
+    assert "cannot be shown" in answer(call(bridge.server, "get_media", {"message": "-1001.8"}))["error"]
+    for message, content in (("-1001.6", single), ("-1001.7#2", part), ("-1001.8", unreadable)):
+        about = answer(call(bridge.server, "get_media", {"message": message}))
+        got = bridge.get(about["url"].removeprefix(bridge.url))
+        assert (got.status_code, hashlib.md5(got.content).hexdigest()) == (200, about["md5"])
+        assert got.content == content and about["size"] == len(content)
+        assert got.headers["content-length"] == str(len(content))
+        assert got.headers["content-type"] == "application/octet-stream"
+    for path in ("-1001.7", "-1001.7?part=1", "-1001.7?part=3", "-1001.7?part=0", "-1001.7?part=x", "-1001.6?part=2"):
+        assert bridge.get(f"/media/{path}").status_code == 404, path
+
+
+def test_only_the_backup_server_is_asked_for_a_picture_and_its_address_is_never_told(bot, nas, bridge, caplog):
+    caplog.set_level(logging.DEBUG)
+    elsewhere_asked = []
+    content = png("red")
+    absent = "Neither Telegram nor the backup server"
+
+    def refused(message, address, status, reason):
+        """get_media gives no url and /media says why, both without an address."""
+        add(message, "", 3, misc={"images": {(QQ, f"s{message}"): {"md5": "ab" * 16, **address}}})
+        result = call(bridge.server, "get_media", {"message": message})
+        got = bridge.get(f"/media/{message}")
+        assert (got.status_code, reason in got.text) == (status, True), (address, got.status_code, got.text)
+        said = got.text + result.content[0].text
+        assert "url" not in answer(result) and answer(result)["error"] and "127.0.0.1" not in said, said
+
+    with file_server(nas.keep.args[0], elsewhere_asked) as elsewhere:
+        bridge.media.backup = nas.url
+        kept = nas.keep(content)["url"]
+        name = kept.removeprefix(nas.url)
+        outside = (
+            kept.replace(nas.url, elsewhere),
+            f"{nas.url}0{name}",
+            f"{nas.url}/more{name}",
+            f"{nas.url}/../{name.lstrip('/')}",
+            f"{kept}?x=1",
+            f"{kept[:-32]}{'g' * 32}",
+            (nas.keep.args[0] / name.lstrip("/")).as_uri(),
+        )
+        for n, url in enumerate(outside):
+            refused(f"-1001.{100 + n}", {"url": url}, 404, "not on the backup server")
+        assert elsewhere_asked == [] == nas.asked
+        refused("-1001.200", {}, 404, absent)
+        with file_server(nas.keep.args[0], redirect=elsewhere) as redirecting:
+            bridge.media.backup = redirecting
+            refused("-1001.201", {"url": redirecting + name}, 503, "try again later")
+        assert elsewhere_asked == []
+        bridge.media.backup = nas.url
+        refused("-1001.202", {"url": f"{nas.url}/ab/ab/{'ab' * 16}"}, 503, "try again later")  # not there
+    bridge.media.backup = away = f"http://127.0.0.1:{free_port()}"
+    refused("-1001.203", {"url": away + name}, 503, "try again later")
+    bridge.media.backup = None
+    refused("-1001.204", {"url": kept}, 404, "not on the backup server")
+    assert "the backup server did not give a picture" in caplog.text
+    assert not [address for address in (nas.url, elsewhere, redirecting, away) if address in caplog.text]
 
 
 def free_port():
@@ -399,7 +523,7 @@ def bridge(bot):
     def get(path, token=TOKEN, **headers):
         return httpx.get(f"{media_of_bot.url}{path}", headers={"Authorization": f"Bearer {token}", **headers})
 
-    yield types.SimpleNamespace(get=get, url=media_of_bot.url, server=server, reader=reader)
+    yield types.SimpleNamespace(get=get, url=media_of_bot.url, server=server, reader=reader, media=media_of_bot)
     running.should_exit = True
 
 
@@ -409,15 +533,8 @@ def telegram_files(tmp_path):
     folder = tmp_path / "served" / f"bot{TOKEN}"
     folder.mkdir(parents=True)
 
-    class Quiet(SimpleHTTPRequestHandler):
-        def log_message(self, *args):
-            pass
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(folder.parent)))
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    yield folder, f"http://127.0.0.1:{server.server_port}/bot{TOKEN}"
-    server.shutdown()
-    server.server_close()
+    with file_server(folder.parent) as url:
+        yield folder, f"{url}/bot{TOKEN}"
 
 
 def test_a_file_is_downloaded_as_it_is_from_the_url_get_media_gives(bot, bridge, telegram_files, caplog):

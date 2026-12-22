@@ -16,6 +16,7 @@ from test_oauth import HOST, URL, browser, restart
 from test_oauth import Client as OAuthClient
 from test_oauth import efb as efb  # noqa: PLC0414 - a fixture, as are the next two
 from test_oauth import later as later  # noqa: PLC0414
+from test_server import QQ, add, file_server, keep, png
 from test_server import bot as bot  # noqa: PLC0414
 
 from efb_mcp_middleware import server
@@ -44,9 +45,11 @@ def call(efb, token, tool, **arguments):
 
 
 def link(efb, token, message=DOCUMENT):
-    """The path and query of the URL that get_media gives."""
+    """The path and query of the URL that get_media gives, for #n of a merged message one that asks for that part."""
     url = json.loads(call(efb, token, "get_media", message=message).content[-1].text)["url"]
-    assert re.fullmatch(re.escape(f"{URL}/media/{message}") + r"\?key=\d+\.\d+\.[0-9a-f]{64}", url)
+    path, _, n = message.partition("#")
+    part = f"part={n}&" if n else ""
+    assert re.fullmatch(re.escape(f"{URL}/media/{path}?{part}") + r"key=\d+\.\d+\.[0-9a-f]{64}", url)
     return url.removeprefix(URL)
 
 
@@ -127,6 +130,46 @@ def test_a_key_opens_nothing_but_its_file(efb):
     assert ask(efb, target, Host="evil.example").status_code == 421
     assert ask(efb, target, Origin="https://evil.example").status_code == 403
     assert works(efb, target) and works(efb, other)
+
+
+def test_a_link_to_a_picture_on_the_backup_server_opens_only_its_part(efb, tmp_path):
+    pictures = {n: png(color) for n, color in ((1, "red"), (2, "blue"))}
+    with file_server(tmp_path / "nas") as base:
+        # The address that the middleware that uploads the pictures has, which the bridge reads as EFB starts it.
+        config = tmp_path / "profiles" / "default" / "qqimg.fallback" / "config.yaml"
+        config.parent.mkdir(exist_ok=True)
+        config.write_text(f'server_base_url: "{base}/"\n')
+        restart(efb)
+        images = {(QQ, f"p{n}"): keep(tmp_path / "nas", base, content) for n, content in pictures.items()}
+        children = [{"origin_uid": QQ, "source_id": f"p{n}", "status": "active"} for n in pictures]
+        add("-1001.7", "", 3, misc={"aggregate": {"children": children}, "images": images})
+        # A photo in Telegram with a second picture that is not: the whole message has a url, the photo's.
+        children = [{"origin_uid": QQ, "source_id": source, "status": "active"} for source in ("p9", "p2")]
+        misc = {"aggregate": {"children": children}, "images": images}
+        add("-1001.8", "", 2, "Photo", "photo-id", "image/jpeg", misc)
+        token = efb.token("/mcp new")
+        links = {message: link(efb, token, message) for message in ("-1001.7#1", "-1001.7#2", "-1001.8#2")}
+        first_part = call(efb, token, "get_media", message="-1001.8#1").content[-1].text
+        whole = json.loads(first_part)["url"].removeprefix(URL)
+        assert whole.startswith("/media/-1001.8?key=") and ask(efb, whole).status_code == 200
+        for message, n in (("-1001.7#1", 1), ("-1001.7#2", 2), ("-1001.8#2", 2)):
+            got = ask(efb, links[message])
+            assert (got.status_code, got.content) == (200, pictures[n]), message
+        first, second = (links[f"-1001.7#{n}"].partition("&")[2] for n in (1, 2))
+        photo, part = whole.partition("?")[2], links["-1001.8#2"].partition("&")[2]
+        for refused in (
+            f"/media/-1001.7?part=2&{first}",
+            f"/media/-1001.7?{first}",
+            f"/media/-1001.7?part=1&{second}",
+            f"/media/-1001.7?part=01&{first}",
+            f"/media/-1001.7?{first}&part=1",
+            f"/media/-1001.7?part=1&part=2&{first}",
+            f"/media/-1001.8?part=2&{photo}",
+            f"/media/-1001.8?part=1&{photo}",
+            f"/media/-1001.8?{part}",
+            f"/media/-1001.7?part=2&{part}",
+        ):
+            assert ask(efb, refused).status_code == 401, refused
 
 
 def test_a_link_lasts_an_hour(efb, later):
