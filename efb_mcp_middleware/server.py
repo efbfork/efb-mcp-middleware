@@ -262,7 +262,7 @@ def http_app(
             headers = dict(scope["headers"])
             assertion = headers.get(b"cf-access-jwt-assertion", b"").decode("latin-1")
             scheme, _, token = headers.get(b"authorization", b"").partition(b" ")
-            allowed = scheme == b"Bearer" and (verify_token(token) or (oauth and oauth.accepts(token)))
+            allowed = scheme.lower() == b"bearer" and (verify_token(token) or (oauth and oauth.accepts(token)))
             claims = None
             if not allowed and verify_access and assertion:
                 claims = await anyio.to_thread.run_sync(verify_access, assertion)

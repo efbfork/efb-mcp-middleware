@@ -3,6 +3,8 @@ here are what it leaves open: who is signed in, the page on which the admin appr
 
 from __future__ import annotations
 
+import base64
+import contextlib
 import datetime
 import hashlib
 import html
@@ -14,9 +16,11 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import unquote
 
 from mcp.server.auth.handlers.metadata import MetadataHandler
 from mcp.server.auth.handlers.revoke import RevocationHandler
+from mcp.server.auth.handlers.token import TokenHandler
 from mcp.server.auth.middleware.client_auth import ClientAuthenticator
 from mcp.server.auth.provider import (
     AccessToken,
@@ -49,13 +53,19 @@ from .tokens import Tokens, replace_file
 log = logging.getLogger(__name__)
 
 SCOPE = "efb"
-CLAUDE_AI = "https://claude.ai/api/mcp/auth_callback"
+# Not the scheme of an installed app: what runs a script, what opens local content, and what goes over the network.
+NO_APP = {
+    *("javascript", "vbscript", "data", "blob", "about", "view-source"),
+    *("file", "filesystem", "content", "resource", "jar", "chrome", "intent"),
+    *("https", "http", "ftp", "ws", "wss"),
+}
 CODE_LIFE = 5 * 60  # seconds, both for the bot's code and for the authorization code the client gets for it
 ACCESS_LIFE = 60 * 60
 REFRESH_LIFE = 30 * 24 * 60 * 60  # from the last refresh
 WAITING_LIFE = 60 * 60
 MAX_WAITING = 1000  # clients that are not signed in; anybody can register one
-MAX_REDIRECTS = 5
+MAX_REDIRECTS = 50
+MAX_TARGET = 260  # a DNS name with a port is shorter
 MAX_NAME = 64
 MAX_STATE = 4096
 MAX_BODY = 16 * 1024
@@ -72,12 +82,13 @@ PAGE = """<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Sign in to the EFB bridge</title>
-<style>body {{ font: 1rem/1.5 system-ui, sans-serif; max-width: 34rem; margin: 2rem auto; padding: 0 1rem }}</style>
+<style>body {{ font: 1rem/1.5 system-ui, sans-serif; max-width: 34rem; margin: 2rem auto; padding: 0 1rem;
+overflow-wrap: anywhere }}</style>
 <h1>Sign in to the EFB bridge</h1>
 {}
 """
-FORM = """<p>A client that calls itself <strong>{name}</strong> asks for access to every chat the bridge serves.
-The sign-in goes to <strong>{target}</strong>.</p>
+FORM = """<p>A client that calls itself <strong>{name}</strong> asks for access to every chat the bridge serves.</p>
+<p>The sign-in goes to <strong>{target}</strong>, at this address:<br><code>{address}</code></p>
 <p>Go on only if you have just added this client yourself. Send <code>/mcp login</code> to your EFB bot and type the code
 it answers with.</p>
 <p role="alert">{error}</p>
@@ -98,20 +109,40 @@ def plain(code: str) -> str:
 
 
 def target(uri: AnyUrl) -> str:
-    """The host and port a redirect goes to, or all of it if it has none."""
-    return str(uri).partition("://")[2].partition("/")[0] or str(uri)
+    """The host and port a redirect goes to, or the scheme that opens an app."""
+    web = re.match(r"https?://([^/?#]+)", str(uri))
+    return web.group(1) if web else f"{uri.scheme}:"
 
 
 def is_loopback(uri: AnyUrl) -> bool:
-    local = uri.scheme == "http" and uri.host in ("localhost", "127.0.0.1", "[::1]")
-    return local and not (uri.username or uri.password or uri.fragment)
+    return uri.scheme == "http" and uri.host in ("localhost", "127.0.0.1", "[::1]")
+
+
+def is_app(uri: AnyUrl) -> bool:
+    """Whether a redirect opens an installed app by a scheme of its own, as in RFC 8252, 7.1."""
+    return uri.scheme not in NO_APP and str(uri).startswith(f"{uri.scheme}:/")
+
+
+def is_allowed(uri: AnyUrl) -> bool:
+    """Whether a client may register this address. A user name could pass for the host on the approval page."""
+    if uri.username or uri.password or uri.fragment or len(target(uri)) > MAX_TARGET:
+        return False
+    return uri.scheme == "https" or is_loopback(uri) or is_app(uri)
+
+
+class Client(OAuthClientInformationFull):
+    """A registered client. Its secret, if it has one, is kept as SHA-256; see ClientRequest."""
+
+    def validate_scope(self, requested_scope: str | None) -> list[str]:
+        """There is one scope, and a client gets it whatever it asks for; the answer with the tokens says so."""
+        return [SCOPE]
 
 
 class SignIn(BaseModel):
     """An approved client. Its secrets are kept as SHA-256, which is enough for random ones. ``family`` is the part that
     its authorization code and all its refresh tokens have in common, so that a used one is recognized."""
 
-    client: OAuthClientInformationFull
+    client: Client
     redirect_host: str  # where this sign-in went; the client may have registered other addresses too
     created: str
     family: str
@@ -132,7 +163,7 @@ SIGN_INS = TypeAdapter(dict[int, SignIn])
 class Waiting:
     """A client that is not signed in, or signs in once more: ``page`` is the id of its approval page, if it has one."""
 
-    client: OAuthClientInformationFull
+    client: Client
     expires: float
     params: AuthorizationParams | None = None
     page: str | None = None
@@ -140,23 +171,29 @@ class Waiting:
 
 
 class Code(AuthorizationCode):
-    client: OAuthClientInformationFull
+    client: Client
 
 
-class PublicClientRequest(Request):
-    """The SDK's /revoke refuses a form without client_secret, which a public client does not send."""
+class ClientRequest(Request):
+    """A request to /token or /revoke as the SDK's handlers can check it: with the client's id and secret in the form, also
+    if they came in a Basic header or there is no secret; with the secret hashed, as it is stored; and without a scope."""
 
     async def form(self, **limits) -> FormData:
-        return FormData([("client_secret", ""), *(await super().form(**limits)).multi_items()])
+        fields = {name: value for name, value in (await super().form(**limits)).items() if name != "scope"}
+        scheme, _, basic = self.headers.get("Authorization", "").partition(" ")
+        if scheme.lower() == "basic":
+            with contextlib.suppress(ValueError):  # not base64 or not text: as if it had not been sent
+                client_id, _, secret = base64.b64decode(basic).decode().partition(":")
+                fields |= {"client_id": unquote(client_id), "client_secret": unquote(secret)}
+        return FormData({**fields, "client_secret": digest(str(fields.get("client_secret", "")))})
 
 
 class OAuth(OAuthAuthorizationServerProvider[Code, RefreshToken, AccessToken]):
     """The sign-ins by number, in a 600 file, and in memory whatever is not approved yet. The HTTP server's thread and
     /mcp both change them, so every change holds ``lock``. ``listed`` is replaced whole, as in Tokens."""
 
-    def __init__(self, path: Path, url: str, timezone: datetime.tzinfo, tokens: Tokens, redirect_uris: list[str]):
+    def __init__(self, path: Path, url: str, timezone: datetime.tzinfo, tokens: Tokens):
         self.path, self.url, self.timezone = path, url, timezone
-        self.redirect_uris = {CLAUDE_AI, *redirect_uris}
         self.lock = threading.RLock()
         self.waiting: dict[str, Waiting] = {}
         self.codes: dict[str, Code] = {}
@@ -174,9 +211,7 @@ class OAuth(OAuthAuthorizationServerProvider[Code, RefreshToken, AccessToken]):
             resource_server_url=f"{url}/mcp",
             required_scopes=[SCOPE],
             validate_token_resource=True,
-            client_registration_options=ClientRegistrationOptions(
-                enabled=True, valid_scopes=[SCOPE], default_scopes=[SCOPE]
-            ),
+            client_registration_options=ClientRegistrationOptions(enabled=True),
             revocation_options=RevocationOptions(enabled=True),
         )
         validate_issuer_url(self.settings.issuer_url)  # here, so that an address routes() would refuse fails at once
@@ -186,17 +221,24 @@ class OAuth(OAuthAuthorizationServerProvider[Code, RefreshToken, AccessToken]):
     def routes(self) -> list[Route]:
         issuer, registration = self.settings.issuer_url, self.settings.client_registration_options
         metadata = build_metadata(issuer, None, registration, self.settings.revocation_options)
-        metadata.token_endpoint_auth_methods_supported = ["none"]
-        metadata.revocation_endpoint_auth_methods_supported = ["none"]
+        metadata.scopes_supported = [SCOPE]
+        methods = ["none", "client_secret_post", "client_secret_basic"]
+        metadata.token_endpoint_auth_methods_supported = methods
+        metadata.revocation_endpoint_auth_methods_supported = methods
         metadata.authorization_response_iss_parameter_supported = True
-        revocation = RevocationHandler(self, ClientAuthenticator(self))
+        authenticator = ClientAuthenticator(self)
+        exchange, revocation = TokenHandler(self, authenticator), RevocationHandler(self, authenticator)
+
+        async def token(request: Request) -> Response:
+            return await exchange.handle(ClientRequest(request.scope, request.receive))
 
         async def revoke(request: Request) -> Response:
-            return await revocation.handle(PublicClientRequest(request.scope, request.receive))
+            return await revocation.handle(ClientRequest(request.scope, request.receive))
 
         return [
-            # The first match counts: these two stand in for the SDK's.
+            # The first match counts: these three stand in for the SDK's.
             Route("/.well-known/oauth-authorization-server", MetadataHandler(metadata).handle),
+            Route("/token", token, methods=["POST"]),
             Route("/revoke", revoke, methods=["POST"]),
             *create_auth_routes(self, issuer, None, registration, self.settings.revocation_options),
             *create_protected_resource_routes(self.settings.resource_server_url, [issuer], [SCOPE]),
@@ -224,16 +266,16 @@ class OAuth(OAuthAuthorizationServerProvider[Code, RefreshToken, AccessToken]):
             self.save({n: sign_in for n, sign_in in self.current().items() if n != number})
 
     def issue(
-        self, number: int, family: str, client: OAuthClientInformationFull, redirect_host: str, created: str
+        self, number: int, refresh: str, client: OAuthClientInformationFull, redirect_host: str, created: str
     ) -> OAuthToken:
-        """New tokens for a sign-in, in place of those it has."""
-        access, refresh = secrets.token_urlsafe(32), f"{family}.{secrets.token_urlsafe(32)}"
+        """A new access token for a sign-in, and this refresh token, in place of those it has."""
+        access = secrets.token_urlsafe(32)
         now = int(time.time())
         sign_in = SignIn(
             client=client,
             redirect_host=redirect_host,
             created=created,
-            family=digest(family),
+            family=digest(refresh.partition(".")[0]),
             access=digest(access),
             access_expires=now + ACCESS_LIFE,
             refresh=digest(refresh),
@@ -305,9 +347,14 @@ class OAuth(OAuthAuthorizationServerProvider[Code, RefreshToken, AccessToken]):
                 waiting.page = None
                 return HTMLResponse(PAGE.format(ended), 400, headers=PAGE_HEADERS)
             error = "That code is wrong or no longer valid."
-        where = target(params.redirect_uri) + (" on this computer" if is_loopback(params.redirect_uri) else "")
+        uri = params.redirect_uri
+        where = " on this computer" if is_loopback(uri) else ", an app on this device" if is_app(uri) else ""
         form = FORM.format(
-            name=html.escape(client.client_name), target=html.escape(where), error=error, page=waiting.page
+            name=html.escape(client.client_name),
+            target=html.escape(target(uri) + where),
+            address=html.escape(str(uri)),
+            error=error,
+            page=waiting.page,
         )
         return HTMLResponse(PAGE.format(form), 400 if error else 200, headers=PAGE_HEADERS)
 
@@ -322,27 +369,41 @@ class OAuth(OAuthAuthorizationServerProvider[Code, RefreshToken, AccessToken]):
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
         uris = client_info.redirect_uris or []
-        if len(uris) > MAX_REDIRECTS or not all(is_loopback(uri) or str(uri) in self.redirect_uris for uri in uris):
-            raise RegistrationError("invalid_redirect_uri", "Only claude.ai and http on a loopback address are allowed")
+        if len(uris) > MAX_REDIRECTS or not all(is_allowed(uri) for uri in uris):
+            allowed = "https, http on a loopback address and an app's own scheme"
+            raise RegistrationError("invalid_redirect_uri", f"Only {allowed} are allowed, at most {MAX_REDIRECTS}")
         name = "".join(char for char in client_info.client_name or "" if char.isprintable())
-        # Everything else a stranger sent is dropped. No client gets a secret: it would be one more to store.
-        kept = OAuthClientInformationFull(
+        secret = client_info.client_secret  # from the SDK, for a client that did not ask for the method "none"
+        # Everything else a stranger sent is dropped.
+        kept = Client(
             client_id=client_info.client_id,
             client_name=name.strip()[:MAX_NAME] or "unnamed",
             redirect_uris=uris,
-            token_endpoint_auth_method="none",
+            # ClientRequest makes a Basic header look like this too.
+            token_endpoint_auth_method="client_secret_post" if secret else "none",
+            client_secret=digest(secret) if secret else None,
             scope=SCOPE,
         )
-        for field in OAuthClientInformationFull.model_fields:  # client_info is also the answer to the client
+        # client_info is also the answer to the client, which needs the secret itself.
+        told = {"client_secret", "client_secret_expires_at", "token_endpoint_auth_method"}
+        for field in OAuthClientInformationFull.model_fields.keys() - told:
             setattr(client_info, field, getattr(kept, field))
         self.wait(Waiting(kept, time.time() + WAITING_LIFE))
 
+    def is_own(self, resource: str) -> bool:
+        """Whether a client means this bridge. If not, it would send its token to another server."""
+        own = str(self.settings.issuer_url).rstrip("/")
+        try:
+            return str(AnyUrl(resource)).rstrip("/") in (own, f"{own}/mcp")
+        except ValueError:
+            return False
+
     async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
-        if params.resource not in (None, str(self.settings.resource_server_url)):
+        if params.resource is not None and not self.is_own(params.resource):
             raise AuthorizeError("invalid_target", "This server only gives access to its own /mcp")
         if len(params.state or "") + len(params.code_challenge) > MAX_STATE:
             raise AuthorizeError("invalid_request", "state is too long")
-        params.scopes = None  # the one other value of any length, and always the same scope
+        params.resource = None  # checked, and the one other value of any length
         page = secrets.token_urlsafe(16)
         self.wait(Waiting(client, time.time() + WAITING_LIFE, params, page))
         return f"/approve?request={page}"
@@ -359,9 +420,9 @@ class OAuth(OAuthAuthorizationServerProvider[Code, RefreshToken, AccessToken]):
     ) -> OAuthToken:
         with self.lock:
             del self.codes[authorization_code.code]
-            family = authorization_code.code.partition(".")[0]
+            refresh = f"{authorization_code.code.partition('.')[0]}.{secrets.token_urlsafe(32)}"
             today = f"{datetime.datetime.now(self.timezone):%Y-%m-%d}"
-            return self.issue(next(self.numbers), family, client, target(authorization_code.redirect_uri), today)
+            return self.issue(next(self.numbers), refresh, client, target(authorization_code.redirect_uri), today)
 
     async def load_refresh_token(self, client: OAuthClientInformationFull, refresh_token: str) -> RefreshToken | None:
         with self.lock:
@@ -380,9 +441,11 @@ class OAuth(OAuthAuthorizationServerProvider[Code, RefreshToken, AccessToken]):
             number = self.number_of(client, refresh_token.token)
             if number is None:  # ended by /mcp off since it was loaded
                 raise TokenError("invalid_grant")
-            family = refresh_token.token.partition(".")[0]
+            refresh = refresh_token.token
+            if not client.client_secret:  # then only a token that changes gives away that somebody copied it
+                refresh = f"{refresh.partition('.')[0]}.{secrets.token_urlsafe(32)}"
             sign_in = self.listed[number]
-            return self.issue(number, family, client, sign_in.redirect_host, sign_in.created)
+            return self.issue(number, refresh, client, sign_in.redirect_host, sign_in.created)
 
     async def load_access_token(self, token: str) -> AccessToken | None:
         """Only /revoke asks this; ``accepts`` is what lets a request in."""

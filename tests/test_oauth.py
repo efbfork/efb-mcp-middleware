@@ -22,6 +22,13 @@ from efb_mcp_middleware import oauth
 HOST = "efb.example.org"
 URL = f"https://{HOST}"
 LOOPBACK = "http://localhost:4321/callback"
+CLAUDE_AI = "https://claude.ai/api/mcp/auth_callback"
+# Google's client registers all six at once.
+GOOGLE = [
+    f"https://oauth-redirect{host}.googleusercontent.com/{path}/user_bound_custom-mcp-58d834b828b08ac53249bc2a"
+    for path in "ra"
+    for host in ("", "-sandbox", "-test")
+]
 CODE = re.compile(r"<code>(\w{5}-\w{5})</code>")
 PATHS = [
     "/.well-known/oauth-protected-resource/mcp",
@@ -41,13 +48,17 @@ def browser(efb):
 
 
 class Client:
-    """A public client that knows only the bridge's URL, and the browser of the person who uses it."""
+    """A client that knows only the bridge's URL, public unless ``metadata`` says otherwise, and the browser of the
+    person who uses it."""
 
     def __init__(self, efb, **metadata):
         self.efb = efb
         self.http = browser(efb)
-        self.registered = self.http.post("/register", json={"redirect_uris": [LOOPBACK], **metadata})
-        self.id = self.registered.json().get("client_id")
+        metadata = {"redirect_uris": [LOOPBACK], "token_endpoint_auth_method": "none", **metadata}
+        self.uri = metadata["redirect_uris"][0]
+        self.registered = self.http.post("/register", json=metadata)
+        self.id, self.secret = (self.registered.json().get(key) for key in ("client_id", "client_secret"))
+        self.basic = metadata["token_endpoint_auth_method"] == "client_secret_basic"
         self.verifier = secrets.token_urlsafe(48)
         self.tokens = {}
 
@@ -56,7 +67,7 @@ class Client:
         query = {
             "client_id": self.id,
             "response_type": "code",
-            "redirect_uri": LOOPBACK,
+            "redirect_uri": self.uri,
             "code_challenge": challenge,
             "code_challenge_method": "S256",
             "state": "s t&te",
@@ -74,34 +85,36 @@ class Client:
         request = re.search(r'name="request" value="([^"]+)"', self.page.text).group(1)
         return self.http.post("/approve", data={"request": request, "code": code}, headers={"Origin": URL})
 
-    def approved(self):
+    def approved(self, **changed):
         """The authorization code, after the person has approved the client."""
-        self.open_page()
+        self.open_page(**changed)
         back = self.type(CODE.search(self.efb.say("/mcp login")[0]["text"]).group(1)).headers["location"]
-        assert back.startswith(f"{LOOPBACK}?")
+        assert back.startswith(f"{self.uri}?")
         answer = parse_qs(urlsplit(back).query)
-        assert answer["state"] == ["s t&te"] and answer["iss"] == [URL]
+        assert answer["state"] == [changed.get("state", "s t&te")] and answer["iss"] == [URL]
         return answer["code"][0]
 
     def post(self, path, **form):
-        return self.http.post(path, data={k: v for k, v in {"client_id": self.id, **form}.items() if v is not None})
+        # As the MCP SDK for TypeScript does it: with a Basic header, the id is only there.
+        login = {} if self.basic else {"client_id": self.id, "client_secret": self.secret}
+        data = {k: v for k, v in {**login, **form}.items() if v is not None}
+        return self.http.post(path, data=data, auth=(self.id, self.secret) if self.basic else None)
 
     def exchange(self, code, **changed):
-        form = {"code": code, "code_verifier": self.verifier, "redirect_uri": LOOPBACK, **changed}
+        form = {"code": code, "code_verifier": self.verifier, "redirect_uri": self.uri, **changed}
         return self.keep(self.post("/token", grant_type="authorization_code", **form))
 
-    def refresh(self, token=None):
-        return self.keep(
-            self.post("/token", grant_type="refresh_token", refresh_token=token or self.tokens["refresh_token"])
-        )
+    def refresh(self, token=None, **more):
+        form = {"refresh_token": token or self.tokens["refresh_token"], **more}
+        return self.keep(self.post("/token", grant_type="refresh_token", **form))
 
     def keep(self, answer):
         if answer.status_code == 200:
             self.tokens = answer.json()
         return answer
 
-    def sign_in(self):
-        assert self.exchange(self.approved()).status_code == 200
+    def sign_in(self, **changed):
+        assert self.exchange(self.approved(**changed)).status_code == 200
         return self
 
     def status(self):
@@ -147,7 +160,9 @@ def test_a_client_finds_the_sign_in_from_the_url_alone(efb):
     assert resource["resource"] == f"{URL}/mcp" and resource["authorization_servers"] == [URL]
     server = http.get("/.well-known/oauth-authorization-server").json()
     assert server["issuer"] == URL and server["code_challenge_methods_supported"] == ["S256"]
-    assert server["token_endpoint_auth_methods_supported"] == ["none"]
+    methods = ["none", "client_secret_post", "client_secret_basic"]
+    assert server["token_endpoint_auth_methods_supported"] == methods
+    assert server["scopes_supported"] == ["efb"]
     assert server["authorization_response_iss_parameter_supported"] is True
 
 
@@ -230,49 +245,162 @@ def test_what_expires(efb, later):
 @pytest.mark.parametrize(
     "uri",
     [
-        "https://evil.example/callback",
-        "https://claude.ai/other",
-        "https://claude.ai.evil.example/api/mcp/auth_callback",
-        "http://localhost:1@evil.example/",
-        "http://localhost.evil.example/",
-        "https://localhost/callback",
+        "http://agent.example/callback",
+        "http://localhost.agent.example/",
+        "http://localhost:1@agent.example/",
+        "https://claude.ai@agent.example/",
+        "https://agent.example/#fragment",
+        f"https://{'a' * 260}.example/",
         "javascript:alert(1)",
+        "JavaScript://%0aalert(1)",
+        "java\nscript:/alert(1)",
+        "vbscript:/x",
+        "data:text/html,<script>alert(1)</script>",
+        "data:/text/html,x",
+        "blob:https://agent.example/x",
+        "file:///etc/passwd",
+        "content://downloads/1",
+        "view-source:https://agent.example/",
+        "ws://agent.example/",
     ],
 )
-def test_no_client_can_be_sent_to_another_host(efb, uri):
+def test_addresses_that_run_a_script_open_a_file_or_are_not_encrypted_are_refused(efb, uri):
     assert refused(Client(efb, redirect_uris=[LOOPBACK, uri]).registered, "invalid_redirect_uri")
-    client = Client(efb)
+
+
+@pytest.mark.parametrize(
+    ("uri", "shown"),
+    [
+        ("https://agent.example:8443/back?a=1&b=2", "agent.example:8443"),
+        ("https://agent.example/?at=claude.ai", "agent.example"),
+        ("https://\u0441laude.ai/back", "xn--laude-0ye.ai"),  # a Cyrillic letter
+        ("cursor://anysphere.cursor-mcp/oauth/callback", "cursor:, an app on this device"),
+        ("com.example.app:/oauth2redirect", "com.example.app:, an app on this device"),
+        ("http://[::1]:7/back", "[::1]:7 on this computer"),
+    ],
+)
+def test_any_other_address_can_be_signed_in_to_and_the_page_shows_it(efb, uri, shown):
+    client = Client(efb, redirect_uris=[uri])
+    (client.uri,) = client.registered.json()["redirect_uris"]
+    page = client.open_page()
+    assert f"<strong>{shown}</strong>" in page and f"<code>{html.escape(client.uri)}</code>" in page
+    assert "Go on only if you have just added this client yourself" in page
+    back = client.type(CODE.search(efb.say("/mcp login")[0]["text"]).group(1)).headers["location"]
+    assert back.startswith(client.uri)
+    assert client.exchange(parse_qs(urlsplit(back).query)["code"][0]).status_code == 200 and client.status() == 200
+    assert f"for {shown.partition(' on ')[0].partition(',')[0]}, since" in efb.say("/mcp")[0]["text"]
+
+
+@pytest.mark.parametrize(
+    "uri", [f"{LOOPBACK}/", LOOPBACK.replace("4321", "4322"), f"{LOOPBACK}?x=1", "https://agent.example/", None]
+)
+def test_only_an_address_the_client_has_registered_is_used(efb, uri):
+    client = Client(efb, redirect_uris=[LOOPBACK, CLAUDE_AI])
     assert client.authorize(redirect_uri=uri).status_code == 400
-    assert client.authorize(redirect_uri=LOOPBACK.replace("4321", "4322")).status_code == 400
+    assert not efb_oauth(efb).waiting[client.id].page
 
 
-def test_a_client_registers_at_most_five_addresses(efb):
-    uris = [f"http://localhost:{port}/" for port in range(1, 7)]
-    assert Client(efb, redirect_uris=uris[:5]).id
+def test_the_number_of_addresses_is_limited(efb):
+    uris = [f"http://localhost:{port}/" for port in range(1, oauth.MAX_REDIRECTS + 2)]
+    assert Client(efb, redirect_uris=uris[:-1]).id
     assert refused(Client(efb, redirect_uris=uris).registered, "invalid_redirect_uri")
 
 
+@pytest.mark.parametrize("method", ["client_secret_post", "client_secret_basic"])
+def test_google_signs_in_with_a_secret_and_keeps_its_refresh_token(efb, later, method):
+    scope = "efb openid offline_access"
+    google = Client(efb, client_name="Google", redirect_uris=GOOGLE, token_endpoint_auth_method=method, scope=scope)
+    answer = google.registered.json()
+    assert answer["redirect_uris"] == GOOGLE and answer["token_endpoint_auth_method"] == method
+    assert answer["client_secret_expires_at"] == 0
+    google.sign_in(scope=scope, state="A" * 1400)
+    assert google.status() == 200 and google.tokens["scope"] == "efb"
+    first = google.tokens
+    restart(efb)
+    for days in (20, 40):  # each use gives it 30 more
+        later(days * 24 * 60 * 60)
+        assert google.refresh(first["refresh_token"], scope=scope).status_code == 200
+        assert google.tokens["refresh_token"] == first["refresh_token"] and google.status() == 200
+    stored = (efb.folder / "oauth.json").read_text()
+    assert google.secret not in stored and first["refresh_token"] not in stored
+    right, hashed = google.secret, hashlib.sha256(google.secret.encode()).hexdigest()
+    for google.secret in ("", "wrong", hashed):
+        assert google.refresh().status_code == 401
+        assert google.post("/revoke", token=first["refresh_token"]).status_code == 401
+    assert google.status() == 200
+    google.secret = right
+    assert google.post("/revoke", token=first["refresh_token"]).status_code == 200
+    assert google.status() == 401
+
+
+def test_a_client_with_a_secret_needs_it_for_its_code(efb):
+    client = Client(efb, token_endpoint_auth_method="client_secret_post")
+    code = client.approved()
+    assert client.exchange(code, client_secret=None).status_code == 401
+    assert client.exchange(code, client_secret="wrong").status_code == 401
+    assert refused(client.exchange(code, code_verifier=secrets.token_urlsafe(48)))
+    assert client.exchange(code).status_code == 200
+
+
+@pytest.mark.parametrize("header", ["Basic", "Basic x", "Basic /w==", "basic Og==", "Bearer x"])
+def test_an_authorization_header_that_names_no_client_is_refused(efb, header):
+    answer = browser(efb).post("/token", data={"grant_type": "refresh_token"}, headers={"Authorization": header})
+    assert answer.status_code == 401 and answer.json()["error"] == "invalid_client"
+
+
+def test_a_sign_in_stored_before_clients_could_have_a_secret_goes_on(efb):
+    client = {
+        "response_types": ["code"],
+        "scope": "efb",
+        "client_name": "Claude",
+        "redirect_uris": [CLAUDE_AI],
+        "token_endpoint_auth_method": "none",
+        "grant_types": ["authorization_code", "refresh_token"],
+        "client_id": "abbfdb5d-db8e-4720-849c-b8712f2622ae",
+    }
+    now = int(time.time())
+    hashed = {key: hashlib.sha256(key.encode()).hexdigest() for key in ("family", "access", "family.refresh")}
+    sign_in = {
+        "client": client,
+        "redirect_host": "claude.ai",
+        "created": "2026-12-22",
+        "family": hashed["family"],
+        "access": hashed["access"],
+        "access_expires": now + 60,
+        "refresh": hashed["family.refresh"],
+        "expires": now + 60,
+    }
+    (efb.folder / "oauth.json").write_text(json.dumps({"1": sign_in}))
+    restart(efb)
+    assert efb.status("access") == 200
+    claude = Client(efb)
+    claude.id = client["client_id"]
+    assert claude.refresh("family.refresh").status_code == 200 and claude.status() == 200
+    assert claude.tokens["refresh_token"] != "family.refresh"
+    assert "Sign-in 1: Claude, for claude.ai, since 2026-12-22" in efb.say("/mcp")[0]["text"]
+
+
 def test_mcp_names_the_address_the_sign_in_went_to(efb):
-    client = Client(efb, redirect_uris=[LOOPBACK, oauth.CLAUDE_AI])
-    client.open_page(redirect_uri=oauth.CLAUDE_AI)
+    client = Client(efb, redirect_uris=[LOOPBACK, CLAUDE_AI])
+    client.open_page(redirect_uri=CLAUDE_AI)
     back = client.type(CODE.search(efb.say("/mcp login")[0]["text"]).group(1)).headers["location"]
-    client.exchange(parse_qs(urlsplit(back).query)["code"][0], redirect_uri=oauth.CLAUDE_AI)
+    client.exchange(parse_qs(urlsplit(back).query)["code"][0], redirect_uri=CLAUDE_AI)
     assert "Sign-in 1: unnamed, for claude.ai, since" in efb.say("/mcp")[0]["text"]
     assert client.refresh().status_code == 200
     assert "Sign-in 1: unnamed, for claude.ai, since" in efb.say("/mcp")[0]["text"]
 
 
-def test_claude_ai_and_configured_addresses_are_allowed(efb):
-    config = efb.folder / "config.yaml"
-    config.write_text(config.read_text() + "oauth_redirect_uris: ['https://agent.example/back']\n")
-    assert Client(efb, redirect_uris=["https://agent.example/back"]).id is None
-    restart(efb)
-    assert Client(efb, redirect_uris=[oauth.CLAUDE_AI, "https://agent.example/back"]).id
+@pytest.mark.parametrize("resource", [None, URL, f"{URL}/", f"{URL}/mcp/", f"{URL.upper()}:443/mcp"])
+def test_the_bridge_can_be_named_in_several_spellings(efb, resource):
+    assert Client(efb).sign_in(resource=resource).status() == 200
 
 
 @pytest.mark.parametrize(
     "changed",
-    [{"resource": "https://other.example/mcp"}, {"code_challenge": None}, {"code_challenge_method": "plain"}],
+    [
+        *[{"resource": other} for other in ("https://other.example/mcp", f"{URL}.other.example/mcp", f"{URL}/x", "x")],
+        *[{"code_challenge": None}, {"code_challenge_method": "plain"}],
+    ],
 )
 def test_a_request_for_another_resource_or_without_pkce_gets_no_page(efb, changed):
     back = Client(efb).authorize(**changed).headers["location"]
@@ -375,7 +503,8 @@ def test_a_flood_of_registrations_ends_nothing(efb, monkeypatch):
 
 def test_nothing_a_stranger_sends_is_kept_at_any_length(efb, caplog):
     client = Client(efb)
-    assert client.authorize(state="s" * 4000, scope=" ".join(["efb"] * 2000)).headers["location"].startswith("/approve")
+    long = {"state": "s" * 4000, "scope": " ".join(["efb"] * 1000), "resource": URL + "/" * 4000}
+    assert client.authorize(**long).headers["location"].startswith("/approve")
     kept = efb_oauth(efb).waiting[client.id]
     assert len(repr(kept)) < 6000
     for changed in ({"state": "s" * oauth.MAX_STATE}, {"code_challenge": "c" * oauth.MAX_STATE}):
@@ -423,8 +552,8 @@ def test_the_command_and_the_web_can_change_the_sign_ins_at_once(efb):
 
 def test_no_secret_is_logged_or_stored_in_the_clear(efb, caplog):
     caplog.set_level(logging.DEBUG)
-    client = Client(efb, token_endpoint_auth_method="client_secret_post")
-    assert "client_secret" not in client.registered.json()
+    client = Client(efb)
+    assert client.secret is None
     client.open_page()
     bot_code = CODE.search(efb.say("/mcp login")[0]["text"]).group(1)
     code = parse_qs(urlsplit(client.type(bot_code).headers["location"]).query)["code"][0]
@@ -439,7 +568,7 @@ def test_no_secret_is_logged_or_stored_in_the_clear(efb, caplog):
     assert not [value for value in secret if value in log or value in stored]
 
 
-@pytest.mark.parametrize("wrong", ["public_host: bad host", "public_host: efb.example.org?x", "oauth_redirect_uris: 5"])
+@pytest.mark.parametrize("wrong", ["public_host: bad host", "public_host: efb.example.org?x"])
 def test_a_wrong_setting_stops_only_the_sign_in(tmp_path, monkeypatch, caplog, wrong):
     efb = Efb(tmp_path, monkeypatch)
     config = efb.folder / "config.yaml"
@@ -450,9 +579,9 @@ def test_a_wrong_setting_stops_only_the_sign_in(tmp_path, monkeypatch, caplog, w
     efb.servers[0].should_exit = True
 
 
-def test_an_empty_list_of_addresses_adds_none(efb):
+def test_the_setting_that_once_listed_the_addresses_does_no_harm(efb):
     config = efb.folder / "config.yaml"
-    config.write_text(config.read_text() + "oauth_redirect_uris:\n")
+    config.write_text(config.read_text() + "oauth_redirect_uris: 5\n")
     restart(efb)
     assert Client(efb).sign_in().status() == 200
 

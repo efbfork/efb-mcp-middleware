@@ -58,7 +58,6 @@ send_rate_per_minute: 5    # per chat
 echo_channels: []          # slave channels whose sent messages this plugin also posts to Telegram
 echo_prefix: "🤖 "         # put before the text of such a copy
 public_host: null          # a public name the bridge also accepts in Host, see "Public HTTPS"
-oauth_redirect_uris: []    # further addresses a client may sign in for, see "With only the URL"
 access_team: null          # Cloudflare Access team domain and app AUD tag: both set turns that login on
 access_aud: null
 access_emails: []          # if not empty, only these Access users are let in
@@ -147,24 +146,27 @@ Add the bridge's URL to the client and start its sign-in:
 - **Codex**: `codex mcp add efb --url https://<public host>/mcp` starts the sign-in; later it is `codex mcp login efb`.
 - **claude.ai**: add a custom connector with the URL. It needs the [public name](#public-https-cloudflare-access).
 
+Any other client that can sign in to an MCP server by itself works the same way, without a change to the configuration.
+
 The browser opens a page of the bridge with the client's name and the address the sign-in goes to. The client chose
 that name itself, so go on only if you have just started this sign-in yourself. Send `/mcp login` to the bot and type
 the code on the page. Never type a code into a page that someone else sent you a link to: it would give them all your
 chats.
 
-- Clients can sign in for an `http` address on the computer the browser runs on, and for claude.ai. For another client,
-  add its exact callback URL to `oauth_redirect_uris`.
+- A client can have the sign-in sent to any `https` address, to an `http` address on the computer the browser runs on, or
+  to an installed app by the app's own scheme (`cursor://…`). It only goes to an address the client has registered.
 - An access token is valid for an hour and the client renews it by itself. A client that has not done so for 30 days has
   to sign in again. Sign-ins survive a restart of EFB.
 - `/mcp off <n>` ends a sign-in at once. Signing out in Claude Code (`claude mcp logout efb`) ends it too.
   `codex mcp logout efb` only deletes Codex's own copy, so send `/mcp off <n>` as well.
 - If a renewal token or code that was already used comes in again, someone may have copied it: the bridge ends that
-  sign-in, and the client has to sign in again.
+  sign-in, and the client has to sign in again. A client that registered with a secret, as Gemini does, has to send the
+  secret each time and keeps its renewal token instead.
 - If a client says that its client ID is unknown, sign out in it and sign in again. The bridge forgets a client that has
   not been approved within an hour or before EFB restarts.
 - Without `public_host`, use exactly the address in `listen` (`http://127.0.0.1:8766/mcp` for a unix socket), and the
   same port if you forward it with `ssh -L`. The sign-in is only valid for that address.
-- If `public_host`, `oauth_redirect_uris` or the port in `listen` is not valid, EFB logs an error and starts; clients
+- If `public_host` or the port in `listen` is not valid, EFB logs an error and starts; clients
   cannot sign in this way until you correct it, and tokens still work.
 
 ### Through ssh

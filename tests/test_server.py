@@ -551,6 +551,7 @@ def test_http_accepts_a_valid_access_token_besides_a_bearer_token(bot, access):
         assert status(Host=PUBLIC) == 401
         assert status(Authorization=f"Bearer {TOKEN}", Host=PUBLIC) != 401
         assert status(Authorization=f"Bearer {TOKEN}", **sent("not a token")) == 200
+        assert status(Authorization=f"bearer {TOKEN}") == 200
         assert status(Authorization=f"Bearer {TOKEN}", Host="evil.example") == 421
         assert len(access.fetched) == 1  # the key set is cached, not fetched per request
     finally:

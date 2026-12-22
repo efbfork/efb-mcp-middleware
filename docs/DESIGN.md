@@ -172,7 +172,6 @@ send_rate_per_minute: 5
 echo_channels: []         # 本插件自己回显的 slave channel id 列表，如 ["blueset.wechat"]
 echo_prefix: "🤖 "
 public_host: null          # 隧道转发来的公网域名，Host 检查也放行它
-oauth_redirect_uris: []    # 除 claude.ai 和本机 http 地址外，还允许哪些 OAuth 回调地址（完整地址）
 access_team: null          # Cloudflare Access 的 team 域名和应用的 AUD；两个都写才开启
 access_aud: null
 access_emails: []          # 非空时，只放行这些 Access 用户
@@ -190,18 +189,21 @@ access_emails: []          # 非空时，只放行这些 Access 用户
 - PTB 在 DEBUG 级别记下每次 API 调用的参数和返回值，解析不了的返回内容还会按 ERROR 记，所以发送期间把含有这个 token 的日志行滤掉。
 
 **OAuth 登录**：给只能填 URL 的客户端用（claude.ai 连接器，Claude Code 和 Codex 也可以）。协议部分全用 MCP SDK 的授权服务器路由（元数据、
-动态注册、PKCE、换 token、撤销），桥只写 SDK 留出来的：登录存在哪、谁来批准、各种上限。只有两处替换了 SDK 的路由：元数据写明客户端没有 secret、
-授权回应带 `iss`；`/revoke` 接受没有 secret 的客户端。
+动态注册、PKCE、换 token、撤销），桥只写 SDK 留出来的：登录存在哪、谁来批准、各种上限。替换了 SDK 的三个路由，处理仍由 SDK 做：元数据写明客户端可以没有 secret、
+授权回应带 `iss`；`/token` 和 `/revoke` 先把请求整理成 SDK 认的样子（Basic 头里的客户端 id 和 secret 放进表单，secret 换成哈希，去掉 scope）。
 
-- 批准：客户端打开浏览器，页面显示它自报的名字和登录结果发往的地址；管理员给 bot 发 `/mcp login`，把得到的一次性代码填进页面。
+- 批准：客户端打开浏览器，页面显示它自报的名字和登录结果发往的主机与完整地址；管理员给 bot 发 `/mcp login`，把得到的一次性代码填进页面。
   代码 5 分钟内有效，只能用一次，新代码顶掉旧代码；同一页面输错 5 次就作废。只有管理员拿得到代码，所以前面没有 Access 也安全。
   挡不住的是管理员自己把代码填进别人发来的链接，所以 bot 的消息和页面都提醒只批准自己刚添加的客户端。
-- 回调地址只允许 `https://claude.ai/api/mcp/auth_callback`、本机的 http 地址和 `oauth_redirect_uris` 里的完整地址。客户端一律没有 secret，靠 PKCE。
-- access token 有效 1 小时；refresh token 每次使用都换新，30 天不用就过期。用过的授权码或 refresh token 再次出现，说明可能被人抄走了，这个登录随即结束。
+- 回调地址没有名单：任何 https 地址、本机的 http 地址、应用自己的 scheme（RFC 8252）都可以注册，登录时必须与注册的一致。
+  拒绝会运行脚本或打开本地内容的 scheme、别处的明文 http，以及带用户名的地址（会被看成主机名）。旧配置里的 `oauth_redirect_uris` 不再读取。
+- PKCE 必须有。客户端注册时要 secret 就给一个，之后每次都核对，只存哈希。scope 只有 `efb` 一个，客户端要什么都给它。
+  `resource` 必须是本桥的地址，否则客户端会把 token 发给别的服务器。
+- access token 有效 1 小时；refresh token 30 天不用就过期，每次使用都换新；有 secret 的客户端不换，只延长（Google 要求如此，OAuth 2.1 只要求没有 secret 的客户端更换）。用过的授权码或 refresh token 再次出现，说明可能被人抄走了，这个登录随即结束。
   为此同一登录的授权码和所有 refresh token 有相同的前半段，存它的哈希就能认出旧的，不必保存旧 token。没有宽限期：五个 Claude Code 进程同时续期，实测仍保持登录。
 - 登录和 token 共用一套编号，`/mcp` 一起列出，`/mcp off <n>` 立即结束。更换 token 不影响登录。结束后桥也忘掉这个客户端，它要重新注册。
 - 登录存在 `mcp.bridge/oauth.json`，权限 600，token 只存 SHA-256，重启后仍有效；读不出来时当作没有登录并记错误日志。
-- `public_host`、`oauth_redirect_uris` 或 `listen` 的端口写错时，EFB 照常启动并记错误日志，OAuth 登录用不了，token 照用。
+- `public_host` 或 `listen` 的端口写错时，EFB 照常启动并记错误日志，OAuth 登录用不了，token 照用。
 - 谁都能注册，所以没批准的客户端只放在内存里，最多 1000 个，保留 1 小时，满了先挤掉没有打开批准页的；请求体最大 16 KiB，
   陌生人发来的值要么有长度上限，要么不保存，写进日志的也截短。已批准的客户端不受影响。
 - 不带 token 就能访问的只有这些路径，而且必须逐字相同（别的写法仍是 401）：`/.well-known/oauth-protected-resource/mcp`、`/.well-known/oauth-authorization-server`、
