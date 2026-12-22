@@ -10,7 +10,7 @@ import datetime
 import logging
 import pickle
 import re
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from zoneinfo import ZoneInfo
 
 from efb_telegram_master.db import MsgLog, MsgLogMember, SlaveChatInfo, TopicAssoc, database
@@ -39,6 +39,7 @@ SETTLE = datetime.timedelta(seconds=60)
 UPDATES_MAX = 1000  # new rows per get_updates call
 UPDATES_PAGE = 100  # messages one get_updates call returns, more only for messages that share the last one's time
 LOOKBACK_MAX = 5000  # rows re-read behind the cursor per get_updates call
+TITLES_WAIT = 5  # seconds list_chats waits for the titles of topic groups, all together
 MESSAGE_ID = re.compile(r"(-?\d+\.\d+)(?:#(\d+))?")
 TME_LINK = re.compile(r"(?:https?://)?t\.me/c/(\d+)/(?:\d+/)?(\d+)")
 TOPIC_LINK = re.compile(r"(?:https?://)?t\.me/c/(\d+)/(\d+)(?:/\d+)?/?")  # a topic, or a message in it
@@ -583,7 +584,8 @@ class Reader:
         return [chat for (chat,) in chats.limit(10000).tuples().execute(database)]
 
     def _ask_titles(self, groups: set[str]) -> None:
-        """Get the titles not known yet, one Telegram call each. Call it without a database connection."""
+        """Get the titles not known yet, one Telegram call each, for at most TITLES_WAIT seconds. A call still running
+        then goes on and keeps its title for the next time. Call this without a database connection."""
 
         def ask(group: str) -> None:
             try:
@@ -593,8 +595,9 @@ class Reader:
             except Exception as error:  # noqa: BLE001 - Telegram does not answer: the next call asks again
                 log.warning("MCP bridge: title of a topic group not available (%s)", type(error).__name__)
 
-        with ThreadPoolExecutor(8) as pool:
-            list(pool.map(ask, groups - self.titles.keys()))
+        pool = ThreadPoolExecutor(8)
+        wait([pool.submit(ask, group) for group in groups - self.titles.keys()], timeout=TITLES_WAIT)
+        pool.shutdown(wait=False, cancel_futures=True)
 
     @staticmethod
     def _chat_id(info: SlaveChatInfo) -> str:

@@ -3,6 +3,7 @@
 import datetime
 import itertools
 import pickle
+import threading
 import types
 from zoneinfo import ZoneInfo
 
@@ -495,3 +496,23 @@ def test_list_chats_with_topics_and_chats_without_a_name(reader, group, monkeypa
     assert [c["chat"] for c in reader.list_chats(topic_group=group, active_since="昨天 00:00")["chats"]] == [QQ]
     assert [c["chat"] for c in Reader(chats=[QQ]).list_chats()["chats"]] == [QQ]
     assert [c["chat"] for c in Reader(chats=[QQ]).list_chats(topic_group=group)["chats"]] == [QQ]
+
+
+def test_list_chats_does_not_wait_for_titles_that_do_not_come(reader, group, monkeypatch):
+    answered = threading.Event()
+
+    def get_chat_info(chat_id):
+        if chat_id == -1008:
+            answered.wait(20)
+        return types.SimpleNamespace(title="同学")
+
+    bot_manager = types.SimpleNamespace(get_chat_info=get_chat_info)
+    monkeypatch.setattr(coordinator, "master", types.SimpleNamespace(bot_manager=bot_manager), raising=False)
+    monkeypatch.setattr(read, "TITLES_WAIT", 0.5)
+
+    def titles():
+        return {c["chat"]: c["topic_group"]["title"] for c in reader.list_chats()["chats"] if c["topic_group"]}
+
+    assert titles() == {QQ: "同学", UNLISTED: "同学", WX: "-1008"}
+    answered.set()
+    assert titles()[WX] == "同学"
