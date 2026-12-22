@@ -215,6 +215,66 @@ def test_an_unavailable_file_is_described_and_its_url_never_shown(bot, monkeypat
     assert TOKEN not in caplog.text
 
 
+def stored(path):
+    """What the message log keeps of a picture that never reached Telegram, its copy being a local file here."""
+    return {"md5": path.stem, "url": path.as_uri()}
+
+
+def colors(content):
+    """The answer with each picture as the color of its first pixel and each description as a dict."""
+    names = {(True, False, False): "red", (False, True, False): "green", (False, False, True): "blue"}
+    shown = []
+    for item in content:
+        if item.type == "image":
+            pixel = Image.open(io.BytesIO(base64.b64decode(item.data))).getpixel((1, 1))
+            shown.append(names[tuple(value > 100 for value in pixel)])
+        else:
+            shown.append(json.loads(item.text))
+    return shown
+
+
+def test_get_media_gives_the_stored_picture_of_a_message_without_one_in_telegram(bot, tmp_path):
+    copy = stored(picture(tmp_path / "aa11.png", (600, 300), "blue"))
+    add("-1001.6", "[Image download failed]", 3, misc={"images": {(QQ, "s-1001.6"): copy}})
+    result = call(server_for(bot), "get_media", {"message": "-1001.6", "max_side": 64})
+    assert colors(result.content) == ["blue", {"id": "-1001.6", "type": "Photo", "mime": None, "md5": "aa11"}]
+    assert Image.open(io.BytesIO(base64.b64decode(result.content[0].data))).size == (64, 32)
+    assert bot.asked == []
+
+
+def test_get_media_gives_each_stored_picture_of_a_merged_message(bot, tmp_path):
+    red, blue = (stored(picture(tmp_path / f"{color}.png", (40, 20), color)) for color in ("red", "blue"))
+    children = [{"origin_uid": QQ, "source_id": f"p{n}", "status": "active"} for n in range(1, 7)]
+    children[4]["status"] = "removed"
+    images = {
+        (QQ, "p2"): red,
+        (QQ, "p3"): stored(tmp_path / "gone.png"),
+        (QQ, "p4"): {"md5": "never-kept"},
+        (QQ, "p5"): red,
+        (QQ, "p6"): blue,
+    }
+    add("-1001.7", "", 2, "Photo", "photo-id", "image/jpeg", {"aggregate": {"children": children}, "images": images})
+    server = server_for(bot)
+
+    def get(message):
+        return colors(call(server, "get_media", {"message": message}).content)
+
+    def about(n, md5, **error):
+        return {"id": f"-1001.7#{n}", "type": "Photo", "mime": None, "md5": md5, **error}
+
+    photo = {"type": "Photo", "mime": "image/jpeg"}
+    failed = about(3, "gone", error="the picture cannot be fetched from the backup server")
+    absent = about(
+        4, "never-kept", error="not stored: the picture never reached Telegram and the backup server has no copy"
+    )
+    every = ["green", {"id": "-1001.7", **photo}, "red", about(2, "red"), failed, absent, "blue", about(6, "blue")]
+    assert get("-1001.7") == every
+    assert get("-1001.7#1") == ["green", {"id": "-1001.7#1", **photo}]
+    assert get("-1001.7#6") == ["blue", about(6, "blue")]
+    assert get("-1001.7#4") == [absent]
+    assert get("-1001.7#5") == [{"id": "-1001.7#5", "type": "Text", "mime": None}]  # recalled
+
+
 def free_port():
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
