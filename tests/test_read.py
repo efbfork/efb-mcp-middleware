@@ -192,6 +192,39 @@ def test_aggregate_children_names_and_from_filter(reader, chat_with_aggregate):
     assert parse_message_id(f"{master_id}#4") == (master_id, 4)
 
 
+@pytest.mark.parametrize(
+    "stored, returned",
+    [
+        (r"*new* https://a\.com/x\_y\_\(1\)?a\=1", "*new* https://a.com/x_y_(1)?a=1"),  # a visible URL in bold text
+        (r"see [the page](https://a.com/p_(1\))\.", "see [the page](https://a.com/p_(1))."),  # a link behind text
+        ("`a\\\\.b`\n```\nc\\\\d\n``` https://a\\.com", "`a\\.b`\n```\nc\\d\n``` https://a.com"),  # code
+        # typed without formatting, ETM keeps the text itself
+        (r"¯\_(ツ)_/¯ C:\tmp https://a.com", r"¯\_(ツ)_/¯ C:\tmp https://a.com"),
+        (r"type a\*b", r"type a\*b"),
+        # a reply: the slave's quote of the other message comes before what was typed, and is kept as it is
+        (
+            "「a\\.b」\n- - - - - - - - - - - - - - -\n*x* https://a\\.com",
+            "「a\\.b」\n- - - - - - - - - - - - - - -\n*x* https://a.com",
+        ),
+        ("[CQ:at,qq=1]「q.」\n\n*x* https://a\\.com", "[CQ:at,qq=1]「q.」\n\n*x* https://a.com"),
+    ],
+)
+def test_text_typed_in_telegram_loses_only_markdown_backslashes(reader, stored, returned):
+    add(QQ, yesterday(12, 0), stored, who="__self__", sent_to="milkice.qq")
+    assert texts(reader.get_messages(QQ)) == [returned]
+
+
+def test_text_from_a_chat_keeps_its_backslashes(reader):
+    add(QQ, yesterday(12, 0), r"*动作* \(^o^)/ 1\.5")
+    assert texts(reader.get_messages(QQ)) == [r"*动作* \(^o^)/ 1\.5"]
+
+
+def test_card_description_follows_title_and_url(reader):
+    card = LinkAttribute(title="Example", description="What it says", url="https://example.com/")
+    add(WX, yesterday(12, 0), misc={"attributes": card})
+    assert texts(reader.get_messages(WX)) == ["\n[Example] https://example.com/\nWhat it says"]
+
+
 def test_search_confirms_active_child_text(reader, chat_with_aggregate):
     master_id, _ = chat_with_aggregate
     assert reader.search_messages("删掉的秘密")["messages"] == []

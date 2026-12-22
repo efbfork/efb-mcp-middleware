@@ -19,6 +19,7 @@ from ehforwarderbot import coordinator
 from peewee import SQL, Select, fn
 from peewee import Tuple as Key
 from telegram.error import BadRequest, Forbidden
+from telegram.helpers import escape_markdown
 
 log = logging.getLogger(__name__)
 
@@ -43,6 +44,20 @@ TITLES_WAIT = 5  # seconds list_chats waits for the titles of topic groups, all 
 MESSAGE_ID = re.compile(r"(-?\d+\.\d+)(?:#(\d+))?")
 TME_LINK = re.compile(r"(?:https?://)?t\.me/c/(\d+)/(?:\d+/)?(\d+)")
 TOPIC_LINK = re.compile(r"(?:https?://)?t\.me/c/(\d+)/(\d+)(?:/\d+)?/?")  # a topic, or a message in it
+# What is typed in Telegram ETM saves as it is, or, if it is formatted, as MarkdownV2: a backslash before every special
+# character that is not a formatting mark (https://a\.com). A MarkdownV2 text is made of plain and escaped characters,
+# code (a ```pre``` block reads as three spans), links and marks.
+ESCAPED = re.compile(r"\\([\\_*\[\]()~`>#+\-=|{}.!])")
+MARKDOWN = re.compile(
+    r"(?:[^\\_*\[\]()~`>#+\-=|{}.!]"
+    r"|\\[\\_*\[\]()~`>#+\-=|{}.!]"
+    r"|`(?:\\[\\`]|[^\\`])*`"
+    r"|\]\((?:\\[\\)]|[^\\)])*\)"
+    r"|!?\[|\|\||[*_~>])*"
+)
+# Before a typed reply a slave puts a quote of the other message, and ETM saves both: 「…」, then a dashed line (WeChat)
+# or an empty line (QQ, after an @ code in groups).
+QUOTE = re.compile(r"(?s)(?:\[CQ:at,[^\]]*\])?「.*?」\n(?:- - - - - - - - - - - - - - -)?\n")
 CLOCK = re.compile(r"\d{1,2}:\d{2}(?::\d{2})?")
 ISO_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")  # not "20261217": Python 3.11+ reads it as a date
 
@@ -68,6 +83,19 @@ def _cursor(time: datetime.datetime) -> str:
 def member_uid(member: str | None) -> str | None:
     """The member's own id: the second of ``<channel> <uid> <chat_uid>``."""
     return member.split(" ")[1] if member and " " in member else member
+
+
+def _unescaped(text: str) -> str:
+    """A text typed in Telegram, without MarkdownV2's backslashes if it was saved as MarkdownV2; a quote before it
+    stays as it is."""
+    quote = QUOTE.match(text)
+    start = quote.end() if quote else 0
+    typed = text[start:]
+    plain = ESCAPED.sub(r"\1", typed)
+    # Without a formatting mark it would only be the escaped text, and ETM then saves the text itself.
+    if MARKDOWN.fullmatch(typed) and escape_markdown(plain, version=2) != typed:
+        return text[:start] + plain
+    return text
 
 
 def find_row(row_id: str, scope=None) -> MsgLog | None:
@@ -426,9 +454,13 @@ class Reader:
             if misc.get("telegram_sender_name"):
                 sender["telegram_sender_name"] = misc["telegram_sender_name"]
             text = row.text or ""
+            if row.sent_to != MASTER:  # typed in Telegram; a chat's own backslashes are part of its text
+                text = _unescaped(text)
             card = misc.get("attributes")  # one MessageAttribute; only a link card has a URL
             if getattr(card, "url", None):
                 text += f"\n[{getattr(card, 'title', '') or ''}] {card.url}"
+                if getattr(card, "description", None):
+                    text += f"\n{card.description}"
             message = self._message(row.master_msg_id, row, row.time, sender, row.msg_type, text, misc.get("target"))
             return [(row.time, 0, message)]
         encoded = aggregate["confirmed_text"].encode("utf-16-le")

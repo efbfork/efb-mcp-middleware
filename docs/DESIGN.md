@@ -57,7 +57,7 @@ EFB 进程
     `from` 过滤和“我”都要按展开后的子消息判断，不能在 SQL 里按 `slave_member_uid` 过滤；翻页时要一直读到凑够 `limit` 条匹配的子消息。
   - `msglog.time` 是第一条子消息的时间，只在插入时写一次；之后子消息还会继续追加（实测首尾间隔 p90 约 11 分钟，最长约 1.8 小时）。
     每条子消息自己的接收时间是 `received_time`（不带时区的 UTC）。
-- **链接卡片**：`pickle['attributes']` 里的标题和 URL 拼进文字里。
+- **链接卡片**：`pickle['attributes']` 里的标题、URL 和简介拼进文字里。
 - **作者名**：合并消息取子消息的 `author_name`，没有就用 `uid`。Telegram 一侧发出的消息 msglog 里没有用户名，统一显示成“我”。
 - **引用**：`pickle['target']` 是被回复消息的 `master_msg_id`。
 - **没发到 Telegram 的图**：`pickle['images']` 按源消息记下图片，`{(slave_origin_uid, slave 消息 ID): {"md5": …, "url": …}}`，
