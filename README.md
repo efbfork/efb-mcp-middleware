@@ -97,6 +97,8 @@ The bridge accepts the tokens you make with `/mcp` and no others; until you make
 - The answer always goes to your private chat with the bot, so open that chat once before you use the command in a group.
 - A token is shown once, in the answer to `new` or `rotate`. It opens every chat in `chats`, and the message stays in
   your Telegram history until you delete it. If you lose a token, rotate it.
+- The bridge keeps a token out of the log while it sends it. If EFB runs with `--verbose`, do not reply to or forward the
+  message that holds the token to the bot: Telegram then sends its text back, and it is logged.
 - Changes apply from the next request on, without a restart. A call or event stream that is already running goes on
   until it ends.
 - `mcp.bridge/tokens.json` (mode 600) holds only the SHA-256 and date of each token. If it cannot be read, EFB starts
@@ -240,7 +242,8 @@ the Access application, and remove the four settings.
 1. Remove `mcp.bridge` from `middlewares` and restart EFB. The server is gone; nothing else changed.
 2. To remove the plugin as well: `uv pip uninstall --python "$EFB_PYTHON" efb-mcp-middleware`, and delete the
    `mcp.bridge` folder in the profile. The packages it pulled in (`mcp` and its dependencies) stay; they are unused.
-3. On your computer, delete the `efb` entry from `.mcp.json`.
+3. On your computer, delete the `efb` entry from `.mcp.json`, or, if you connected over HTTP, run
+   `claude mcp remove -s user efb` and delete `~/.config/efb-mcp`.
 
 ## Tests
 

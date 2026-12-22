@@ -20,8 +20,9 @@ log = logging.getLogger(__name__)
 USAGE = "/mcp new adds a token, /mcp rotate <n> replaces token n, /mcp off <n> revokes it."
 # ETM handles updates in the groups -2, -1 and 0. In an earlier one, /mcp never gets as far as a linked chat.
 HANDLER_GROUP = -3
-# PTB logs each API call and its result at DEBUG, and an answer it cannot parse at ERROR.
-PTB_LOGGERS = ("telegram.Bot", "telegram.request.BaseRequest")
+# PTB logs each API call and its result at DEBUG, and an answer it cannot parse at ERROR. An ExtBot is what PTB makes when
+# it builds the bot itself.
+PTB_LOGGERS = ("telegram.Bot", "telegram.ext.ExtBot", "telegram.request.BaseRequest")
 
 
 class Tokens:
