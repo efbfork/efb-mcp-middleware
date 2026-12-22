@@ -132,7 +132,8 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
     @tool
     def get_media(message: str, max_side: Annotated[int, Field(ge=64, le=2048)] = 1024) -> list:
         """The picture of a photo, sticker or animation message (its first frame), shrunk to fit max_side; for
-        other kinds only a description."""
+        other kinds only a description. A picture that never reached Telegram (the text says its
+        download failed) comes from a backup server, if it is stored there."""
         return media.get(message, max_side)
 
     @tool

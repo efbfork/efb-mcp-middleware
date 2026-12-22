@@ -14,7 +14,7 @@ EFB 进程
       ├─ process_message / process_status：原样放行，什么都不做
       └─ MCP server 线程（asyncio，Streamable HTTP，127.0.0.1:<port>/mcp 或 unix socket，Bearer token；可选再收 Cloudflare Access 的 JWT）
            ├─ 读：ETM 的模型和连接（`efb_telegram_master.db` 的 `database`），只做查询
-           ├─ 看图：ETM 的 bot_manager.get_file
+           ├─ 看图：ETM 的 bot_manager.get_file；没发到 Telegram 的图从备份服务器下载
            └─ 发：coordinator.send_message → slave，再回显到 master
 ```
 
@@ -52,6 +52,8 @@ EFB 进程
 - **链接卡片**：`pickle['attributes']` 里的标题和 URL 拼进文字里。
 - **作者名**：合并消息取子消息的 `author_name`，没有就用 `uid`。Telegram 一侧发出的消息 msglog 里没有用户名，统一显示成“我”。
 - **引用**：`pickle['target']` 是被回复消息的 `master_msg_id`。
+- **没发到 Telegram 的图**：`pickle['images']` 按源消息记下图片，`{(slave_origin_uid, slave 消息 ID): {"md5": …, "url": …}}`，
+  `url` 是备份服务器上的地址，服务器上没有这张图时不写。只有 `get_media` 读它，ETM 不用它。
 
 这是一个独立插件，不改 ETM，也不依赖 digest 插件。展开合并消息、拼链接卡片、查作者名这几段在本插件里自己实现，
 可以参考 digest 插件的 `rows.py`。
@@ -72,7 +74,7 @@ ID 约定：
 | `search_messages` | `query`、`chat?`、`from?`、`since?`、`until?`（时间或消息 ID）、`limit=30` | 命中的消息，从新到旧；不给时间范围时只搜最近 7 天。带 `has_more` 和翻页游标 |
 | `locate` | `ref`、`chat?`、`context=10` | 定位到的消息，加上前后各 `context` 条 |
 | `get_updates` | `since`（游标或时间）、`chats?` | 各聊天从 `since` 起的新消息（含合并消息后来追加的子消息），以及新的游标。一次最多约 100 条，`has_more` 为真就用返回的游标再调一次 |
-| `get_media` | `message`、`max_side=1024` | 图片或贴纸：MCP `ImageContent`，按 `max_side` 缩放，GIF 取第一帧；其他类型只给元数据 |
+| `get_media` | `message`、`max_side=1024` | 图片或贴纸：MCP `ImageContent`，按 `max_side` 缩放，GIF 取第一帧；其他类型只给元数据。没发到 Telegram 的图从备份服务器取，没存就说明没存；合并消息不带 `#n` 时逐张返回 |
 | `send_message` | `chat`、`text?`、`image?`（base64 或本机路径）、`reply_to?` | 发送结果、新消息 ID |
 
 `locate` 的 `ref` 可以是以下几种：
