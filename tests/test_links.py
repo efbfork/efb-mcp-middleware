@@ -14,9 +14,9 @@ from mcp import Client as McpClient
 from mcp.client.streamable_http import streamable_http_client
 from test_oauth import HOST, URL, browser, restart
 from test_oauth import Client as OAuthClient
-from test_oauth import efb as efb  # a fixture, as are the next two
-from test_oauth import later as later
-from test_server import bot as bot
+from test_oauth import efb as efb  # noqa: PLC0414 - a fixture, as are the next two
+from test_oauth import later as later  # noqa: PLC0414
+from test_server import bot as bot  # noqa: PLC0414
 
 from efb_mcp_middleware import server
 
