@@ -3,6 +3,7 @@ the backup server if they never reached Telegram, and any file as it is, to down
 
 from __future__ import annotations
 
+import contextlib
 import io
 import logging
 import os
@@ -18,7 +19,7 @@ from efb_telegram_master.db_runtime import connection_scope
 from efb_telegram_master.outbound import RequiredSenderUnavailableError
 from ehforwarderbot import coordinator
 from mcp.server.mcpserver.utilities.types import Image as ImageResult
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 from telegram.error import BadRequest, InvalidToken
 
 from .read import Reader, parse_message_id
@@ -163,8 +164,8 @@ def _open(path: str) -> BinaryIO:
 
 
 def _still(data: bytes, max_side: int) -> bytes:
-    """A JPEG of the first frame, shrunk to fit max_side x max_side, transparency on white. A video (Telegram sends
-    GIFs as MP4 and video stickers as WebM) goes through ffmpeg."""
+    """A JPEG of the first frame, upright, shrunk to fit max_side x max_side, transparency on white. A video (Telegram
+    sends GIFs as MP4 and video stickers as WebM) goes through ffmpeg."""
     try:
         image = Image.open(io.BytesIO(data), formats=FORMATS)
     except UnidentifiedImageError:
@@ -172,6 +173,8 @@ def _still(data: bytes, max_side: int) -> bytes:
     with image:
         image.seek(0)
         image.thumbnail((max_side, max_side))
+        with contextlib.suppress(Exception):  # damaged EXIF data: the picture is shown as it is stored
+            image = ImageOps.exif_transpose(image)
         rgba = image.convert("RGBA")
     flat = Image.new("RGB", rgba.size, "white")
     flat.paste(rgba, mask=rgba.getchannel("A"))

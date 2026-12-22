@@ -32,7 +32,7 @@ from mcp import Client
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from peewee import SqliteDatabase
-from PIL import Image
+from PIL import ExifTags, Image
 from playhouse.pool import PooledSqliteDatabase
 from telegram.error import BadRequest
 
@@ -261,6 +261,20 @@ def test_get_media_shows_a_picture_sent_as_a_file(bot, tmp_path, fmt, mime, kind
     image, about = colors(call(server_for(bot), "get_media", {"message": "-1001.6", "max_side": 64}).content)
     assert image == "blue"
     assert (about["type"], about["size"]) == ("Document", bot.files["file-id"].stat().st_size)
+
+
+@pytest.mark.parametrize(("fmt", "damaged", "size"), [("JPEG", False, (32, 64)), ("PNG", True, (64, 32))])
+def test_get_media_turns_a_photo_file_upright_unless_its_exif_is_damaged(bot, tmp_path, fmt, damaged, size):
+    exif = Image.Exif()
+    exif[ExifTags.Base.Orientation] = 6  # the stored left edge is the top
+    photo = Image.new("RGB", (600, 300), "blue")
+    photo.paste("red", (0, 0, 300, 300))
+    photo.save(tmp_path / "file", fmt, exif=b"Exif\0\0damaged" if damaged else exif)
+    bot.files["file-id"] = tmp_path / "file"
+    add("-1001.6", "", 3, "Document", "file-id", "image/jpeg")
+    content = call(server_for(bot), "get_media", {"message": "-1001.6", "max_side": 64}).content
+    assert colors(content)[0] == "red"
+    assert Image.open(io.BytesIO(base64.b64decode(content[0].data))).size == size
 
 
 def test_a_picture_file_that_cannot_be_shown_can_still_be_downloaded(bot, tmp_path):
