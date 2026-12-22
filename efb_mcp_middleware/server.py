@@ -1,10 +1,9 @@
-"""The MCP server: eight tools over Streamable HTTP on a local port or unix socket, behind one bearer token or, if
-configured, a Cloudflare Access token."""
+"""The MCP server: eight tools over Streamable HTTP on a local port or unix socket, behind the bearer tokens managed with
+/mcp or, if configured, a Cloudflare Access token."""
 
 from __future__ import annotations
 
 import functools
-import hmac
 import logging
 import os
 import socket
@@ -186,16 +185,16 @@ def access_verifier(team: str, aud: str, emails: list[str]):
     return verify
 
 
-def http_app(server: MCPServer, token: str, public_host: str | None = None, verify_access=None):
-    """The server's ASGI app at /mcp; every HTTP request must carry ``Authorization: Bearer <token>``, or, if
-    ``verify_access`` is given, a ``Cf-Access-Jwt-Assertion`` it accepts. ``public_host`` is a further Host (and, over
-    https, Origin) to allow, the name a reverse proxy or tunnel forwards."""
+def http_app(server: MCPServer, verify_token, public_host: str | None = None, verify_access=None):
+    """The server's ASGI app at /mcp; every HTTP request must carry ``Authorization: Bearer <token>`` with a token
+    ``verify_token`` accepts at that moment, or, if ``verify_access`` is given, a ``Cf-Access-Jwt-Assertion`` it
+    accepts. ``public_host`` is a further Host (and, over https, Origin) to allow, the name a reverse proxy or tunnel
+    forwards."""
     hosts = [*LOCAL, public_host] if public_host else LOCAL
     origins = [f"http://{host}" for host in LOCAL] + ([f"https://{public_host}"] if public_host else [])
     app = server.streamable_http_app(
         transport_security=TransportSecuritySettings(allowed_hosts=hosts, allowed_origins=origins)
     )
-    expected = f"Bearer {token}".encode()
     if verify_access and not access_log.isEnabledFor(logging.INFO):
         # EFB's default logging drops INFO: write the "Access user" line to stderr ourselves, only then, so that
         # under --verbose or a logging config that enables it the line is not written twice.
@@ -207,7 +206,8 @@ def http_app(server: MCPServer, token: str, public_host: str | None = None, veri
         if scope["type"] == "http":
             headers = dict(scope["headers"])
             assertion = headers.get(b"cf-access-jwt-assertion", b"").decode("latin-1")
-            allowed = hmac.compare_digest(headers.get(b"authorization", b""), expected)
+            scheme, _, token = headers.get(b"authorization", b"").partition(b" ")
+            allowed = scheme == b"Bearer" and verify_token(token)
             claims = None
             if not allowed and verify_access and assertion:
                 claims = await anyio.to_thread.run_sync(verify_access, assertion)

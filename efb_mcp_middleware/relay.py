@@ -1,7 +1,7 @@
 """``efb-mcp-stdio``: MCP over stdin and stdout, relayed to the bridge running in EFB on this host.
 
-An agent starts it with ``ssh <host> <venv>/bin/efb-mcp-stdio``; the token and the address come from the bridge's own
-config, so the agent's machine holds no token and needs no port or forwarding.
+An agent starts it with ``ssh <host> <venv>/bin/efb-mcp-stdio``; the address and the token it presents (one made with
+/mcp) come from the bridge's own config, so the agent's machine holds no token and needs no port or forwarding.
 """
 
 from __future__ import annotations

@@ -1,0 +1,142 @@
+"""The bearer tokens the bridge accepts, and the Telegram command ``/mcp`` with which ETM's admins manage them."""
+
+from __future__ import annotations
+
+import datetime
+import hashlib
+import html
+import json
+import logging
+import os
+import secrets
+from contextlib import contextmanager
+from pathlib import Path
+
+from telegram.constants import ChatType, ParseMode
+from telegram.ext import ApplicationHandlerStop, CommandHandler, filters
+
+log = logging.getLogger(__name__)
+
+USAGE = "/mcp new adds a token, /mcp rotate <n> replaces token n, /mcp off <n> revokes it."
+# ETM handles updates in the groups -2, -1 and 0. In an earlier one, /mcp never gets as far as a linked chat.
+HANDLER_GROUP = -3
+# PTB logs each API call and its result at DEBUG, and an answer it cannot parse at ERROR.
+PTB_LOGGERS = ("telegram.Bot", "telegram.request.BaseRequest")
+
+
+class Tokens:
+    """The accepted tokens by number, each as its SHA-256 and creation date, kept in a 600 file. ``listed`` is replaced
+    whole and never edited, so the HTTP server's thread can read it at any time."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.listed: dict[int, dict[str, str]] = {}
+        try:
+            if path.exists():
+                self.listed = {
+                    int(number): {"sha256": str(token["sha256"]), "created": str(token["created"])}
+                    for number, token in json.loads(path.read_text()).items()
+                }
+        except Exception as error:  # noqa: BLE001 - whatever is wrong with the file, EFB has to start
+            log.error("MCP bridge: cannot read %s, so no token is accepted: %s", path, type(error).__name__)
+
+    def accepts(self, token: bytes) -> bool:
+        # A plain hash is enough for 256 random bits.
+        digest = hashlib.sha256(token).hexdigest()
+        return any(token["sha256"] == digest for token in self.listed.values())
+
+    def save(self, listed: dict[int, dict[str, str]]) -> None:
+        """Accept exactly ``listed`` from the next request on; if the file cannot be written, nothing changes."""
+        temporary = self.path.with_suffix(".tmp")
+        with open(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as file:
+            json.dump(listed, file)
+        os.replace(temporary, self.path)
+        self.listed = listed
+
+
+@contextmanager
+def unlogged(token: str | None):
+    """Keep ``token`` out of PTB's log while it is sent."""
+
+    def without_token(record: logging.LogRecord) -> bool:
+        return token is None or token not in record.getMessage()
+
+    loggers = [logging.getLogger(name) for name in PTB_LOGGERS]
+    for logger in loggers:
+        logger.addFilter(without_token)
+    try:
+        yield
+    finally:
+        for logger in loggers:
+            logger.removeFilter(without_token)
+
+
+class Command:
+    """``/mcp`` in any chat of the bot. The answer goes to the admin's private chat; a group only hears that it did."""
+
+    def __init__(self, tokens: Tokens, timezone: datetime.tzinfo, public_host: str | None):
+        self.tokens, self.timezone, self.public_host = tokens, timezone, public_host
+
+    def overview(self, first: str = "") -> str:
+        listed = [f"Token {number}, created {token['created']}" for number, token in self.tokens.listed.items()]
+        return html.escape("\n".join([*filter(None, [first]), *(listed or ["There is no token."]), "", USAGE]))
+
+    def plan(self, args: list[str]) -> tuple[str, str | None, dict | None]:
+        """The answer to the command (HTML), the new token in it, and the list of tokens it leaves, if it changes."""
+        listed = self.tokens.listed
+        if args == ["new"]:
+            number = max(listed, default=0) + 1
+        elif args == ["rotate"] and len(listed) == 1:
+            (number,) = listed
+        elif args == ["rotate"] and listed:
+            return self.overview("Which one? Send /mcp rotate <n>."), None, None
+        elif len(args) == 2 and args[0] in ("rotate", "off"):
+            number = int(args[1]) if args[1].isdecimal() else None
+            if number not in listed:
+                return self.overview("There is no such token."), None, None
+            if args[0] == "off":
+                return f"Token {number} is revoked.", None, {n: t for n, t in listed.items() if n != number}
+        else:
+            return self.overview(), None, None
+        token = secrets.token_urlsafe(32)
+        lines = [f"Token {number}, shown only now:", f"<code>{token}</code>"]
+        if number in listed:
+            lines[0] = f"Token {number} has a new value, shown only now; the old one is revoked:"
+        if self.public_host:
+            lines.append(f"<code>https://{html.escape(self.public_host)}/mcp</code>")
+        lines.append("It opens every chat the bridge serves. Delete this message when you have stored it.")
+        entry = {
+            "sha256": hashlib.sha256(token.encode()).hexdigest(),
+            "created": f"{datetime.datetime.now(self.timezone):%Y-%m-%d}",
+        }
+        return "\n\n".join(lines), token, {**listed, number: entry}
+
+    async def __call__(self, update, context) -> None:
+        message = update.message
+        notice = None if message.chat.type == ChatType.PRIVATE else "The answer is in your private chat with me."
+        try:
+            answer, token, listed = self.plan(context.args)
+            # Sent before it is saved: if Telegram refuses the message, the tokens stay as they are.
+            with unlogged(token):
+                await context.bot.send_message(update.effective_user.id, answer, parse_mode=ParseMode.HTML)
+            if listed is not None:
+                self.tokens.save(listed)
+        except Exception as error:  # noqa: BLE001 - only its type is logged, which cannot hold the token
+            log.error("MCP bridge: /mcp failed, the tokens are unchanged: %s", type(error).__name__)
+            notice = (
+                "That failed and changed nothing: no token was added, replaced or revoked. "
+                "If you have no private chat with me yet, open one and try again."
+            )
+        if notice:
+            try:
+                await message.reply_text(notice)
+            except Exception as error:  # noqa: BLE001 - as above
+                log.error("MCP bridge: could not reply to /mcp: %s", type(error).__name__)
+        # After any other end ETM would handle the message too, and send it on to a linked chat.
+        raise ApplicationHandlerStop
+
+
+def add_command(bot_manager, command: Command) -> None:
+    """Have ETM's bot answer ``/mcp`` from ETM's admins. Everyone else's goes to ETM, which ignores them."""
+    allowed = filters.User(user_id=bot_manager.admins) & filters.UpdateType.MESSAGE
+    bot_manager.dispatcher.add_handler(CommandHandler("mcp", command, filters=allowed), group=HANDLER_GROUP)

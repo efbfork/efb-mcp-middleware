@@ -2,8 +2,9 @@
 
 EFB middleware that lets an AI agent read your bridged chats and, where you allow it, send messages, over the Model
 Context Protocol (MCP). It runs an MCP server inside the EFB process, on `127.0.0.1` or a private unix socket, behind
-one bearer token. It listens only locally; the optional [Cloudflare Access section](#public-https-with-oauth-cloudflare-access)
-puts it on a public HTTPS name behind a login.
+bearer tokens that you make and revoke with the `/mcp` command in Telegram. It listens only locally; the optional
+[Cloudflare section](#public-https-cloudflare-access) puts it on a public HTTPS name, called with a token or behind a
+login.
 
 - Reads the messages that [EFB Telegram Master](https://github.com/Ovler-Young/efb-telegram-master) (ETM) has
   already logged, through ETM's own database connection. It keeps no copy and creates no tables.
@@ -43,32 +44,23 @@ uv pip install --python "$EFB_PYTHON" -c /tmp/efb-mcp-constraints.txt "$PACKAGE"
 ## Configure
 
 The settings live in `<EFB data dir>/profiles/<profile>/mcp.bridge/config.yaml` (usually
-`~/.ehforwarderbot/profiles/default/mcp.bridge/config.yaml`). Create it with a new random token, without the token
-appearing on screen or in your shell history:
-
-```bash
-cd ~/.ehforwarderbot/profiles/default && mkdir -p mcp.bridge && umask 077
-python3 -c 'import secrets; print("token:", secrets.token_urlsafe(32))' > mcp.bridge/config.yaml
-```
-
-Every other setting is optional; these are the defaults:
+`~/.ehforwarderbot/profiles/default/mcp.bridge/config.yaml`). The file and every setting in it are optional; these are
+the defaults:
 
 ```yaml
 listen: 127.0.0.1:8766     # loopback only; or unix:/path/to/efb-mcp.sock (an absolute path, file mode 600)
+token: null                # only what efb-mcp-stdio presents, see "Through ssh"; not what the bridge accepts
 timezone: Asia/Shanghai    # times are read and returned in this zone
 chats: ["*"]               # chats the agent may read, as chat ids ("<channel id> <chat uid>"); "*" is all
 send_allowed_chats: []     # chats the agent may send to; empty is none, ["*"] is all
 send_rate_per_minute: 5    # per chat
 echo_channels: []          # slave channels whose sent messages this plugin also posts to Telegram
 echo_prefix: "🤖 "         # put before the text of such a copy
-public_host: null          # a public name the bridge also accepts in Host, see "Public HTTPS" below
+public_host: null          # a public name the bridge also accepts in Host, see "Public HTTPS"
 access_team: null          # Cloudflare Access team domain and app AUD tag: both set turns that login on
 access_aud: null
 access_emails: []          # if not empty, only these Access users are let in
 ```
-
-Instead of `token` in the file you can set `EFB_MCP_TOKEN` in EFB's environment. Without a token the plugin logs an
-error and serves nothing.
 
 The agent can read everything in `chats`, private chats included; narrow it to the chats you mean. A slave that
 reports your own sent messages back (QQ through go-cqhttp does) already shows them in Telegram: leave its channel out
@@ -89,12 +81,75 @@ socket). If the port is taken, uvicorn logs `address already in use` and EFB kee
 socket file left by an earlier run is replaced at start; any other file at that path is left alone and logged as an
 error.
 
+## Tokens
+
+The bridge accepts the tokens you make with `/mcp` and no others; until you make one, every request with a token gets
+401. Send the command to ETM's bot, in any chat. Only ETM's `admins` can use it, and it is not forwarded to a linked chat.
+
+| Command | Does |
+|---|---|
+| `/mcp` | lists the number and creation date of each token |
+| `/mcp new` | adds a token; the others stay valid |
+| `/mcp rotate <n>` | gives token n a new value and revokes the old one; with only one token, `/mcp rotate` is enough |
+| `/mcp off <n>` | revokes token n |
+
+- The answer always goes to your private chat with the bot, so open that chat once before you use the command in a group.
+- A token is shown once, in the answer to `new` or `rotate`. It opens every chat in `chats`, and the message stays in
+  your Telegram history until you delete it. If you lose a token, rotate it.
+- Changes apply from the next request on, without a restart. A call or event stream that is already running goes on
+  until it ends.
+- `mcp.bridge/tokens.json` (mode 600) holds only the SHA-256 and date of each token. If it cannot be read, EFB starts
+  as usual, the bridge logs an error and accepts no token, and the next `/mcp new` replaces the file.
+
 ## Connect an agent
+
+Make a token for each agent or computer with `/mcp new`, so that you can revoke one without the others. An agent
+connects either over HTTP with its token, or through `ssh` without holding one.
+
+### Over HTTP
+
+The bridge serves Streamable HTTP at `/mcp`: at `http://127.0.0.1:8766/mcp` on the EFB host, or at
+`https://<public host>/mcp` if you [made that path public](#public-https-cloudflare-access). From another computer, if
+sshd allows forwarding, you can also run `ssh -N -L 8766:127.0.0.1:8766 efb-host` (or `-L 8766:/path/to/efb-mcp.sock`
+for a unix socket) and use the first address. The client sends the header `Authorization: Bearer <token>`.
+
+For Claude Code, keep the token in a file only you can read and let a command build the header from it. The first lines
+ask for the token without showing it:
+
+```bash
+mkdir -p ~/.config/efb-mcp
+read -rsp 'token: ' t && (umask 077; printf '%s\n' "$t" > ~/.config/efb-mcp/token); unset t
+claude mcp add-json -s user efb "$(cat <<'EOF'
+{"type": "http", "url": "https://<public host>/mcp",
+ "headersHelper": "printf '{\"Authorization\":\"Bearer %s\"}' \"$(cat ~/.config/efb-mcp/token)\""}
+EOF
+)"
+```
+
+Claude Code runs that command on every connection, so after a rotation you only replace the file and reconnect.
+
+Requests without a valid token get 401; requests whose `Host` is not `127.0.0.1`, `localhost` or `[::1]` with a port (or
+`public_host`) get 421.
+
+### Through ssh
 
 `efb-mcp-stdio` is installed with the plugin. It speaks MCP on stdin and stdout and relays it to the running bridge,
 taking the address and the token from the bridge's `config.yaml` on the EFB host. The agent starts it through plain
-`ssh`, so your computer holds no token and needs no open port or forwarding. For Claude Code, put this `.mcp.json` in
-the project you start it from (use the path of the `efb-mcp-stdio` in the environment that runs EFB):
+`ssh`, so your computer holds no token and needs no open port or forwarding.
+
+Put a token made with `/mcp new` into that file as `token`. This asks for it without showing it; if the file already
+has a `token` line, remove that line first:
+
+```bash
+cd ~/.ehforwarderbot/profiles/default/mcp.bridge && umask 077
+python3 -c 'import getpass; print("\ntoken:", getpass.getpass("token: "))' >> config.yaml && chmod 600 config.yaml
+```
+
+The relay reads the file each time it starts, so EFB needs no restart. `EFB_MCP_TOKEN` in the relay's environment works
+too. After you rotate this token, change it here as well.
+
+For Claude Code, put this `.mcp.json` in the project you start it from (use the path of the `efb-mcp-stdio` in the
+environment that runs EFB):
 
 ```json
 {
@@ -116,23 +171,28 @@ the project you start it from (use the path of the `efb-mcp-stdio` in the enviro
 - Where sshd refuses TCP forwarding (`AllowTcpForwarding no`, which also blocks forwards to a unix socket), this is the
   route that works, with `listen: unix:/path/to/efb-mcp.sock`.
 
-Any other MCP client that can start a stdio server command connects the same way. If you prefer a network
-connection and sshd allows forwarding, the bridge also serves Streamable HTTP: run `ssh -N -L 8766:127.0.0.1:8766
-efb-host` (or `-L 8766:/path/to/efb-mcp.sock` for a unix socket) and point the client at `http://127.0.0.1:8766/mcp`
-with the header `Authorization: Bearer <token>`. Requests without the token get 401; requests whose `Host` is not
-`127.0.0.1`, `localhost` or `[::1]` with a port (or `public_host`) get 421.
+Any other MCP client that can start a stdio server command connects the same way.
 
-## Public HTTPS with OAuth (Cloudflare Access)
+## Public HTTPS (Cloudflare Access)
 
-Off by default. It lets a client that only takes a URL (a claude.ai custom connector, `claude mcp add --transport http`)
-sign in with OAuth. Cloudflare Access is the OAuth server and your identity provider does the login; the bridge adds no
-OAuth server, token store or consent page of its own. It only checks the signed `Cf-Access-Jwt-Assertion` header that
-Access adds to each request it lets through: RS256 signature against the team's keys (`https://<team>/cdn-cgi/access/certs`,
-cached for five minutes, fetched off the event loop), `iss`, `aud` and `exp`. A request without a valid one still has to
-carry the static bearer token, so the ssh relay keeps working unchanged. The bridge logs one INFO line per request it
-admits this way (the token's `email` and the HTTP method; never the token), so you can see who is calling. EFB's
-default logging drops INFO, so the bridge writes this one line to stderr itself (the journal under systemd); where INFO
-is already enabled (`--verbose`, or a logging config) EFB's own log carries it instead.
+Off by default. A Cloudflare tunnel gives the bridge a public HTTPS name, with a Cloudflare Access application in front
+of it. There are two ways in:
+
+- **OAuth**, for a client that only takes a URL (a claude.ai custom connector, `claude mcp add --transport http`). The
+  path stays behind Access.
+- **A token**, for a client that can send a header. The path is made public in Access, and the bridge's own token check
+  is then the only protection there.
+
+`/mcp` is one or the other. On a public path Access no longer signs requests, so OAuth does not work there.
+
+For OAuth, Cloudflare Access is the OAuth server and your identity provider does the login; the bridge adds no OAuth
+server or consent page of its own. It only checks the signed `Cf-Access-Jwt-Assertion` header that Access adds to each
+request it lets through: RS256 signature against the team's keys (`https://<team>/cdn-cgi/access/certs`, cached for five
+minutes, fetched off the event loop), `iss`, `aud` and `exp`. A request without a valid one still has to carry a bearer
+token, so the ssh relay keeps working unchanged. The bridge logs one INFO line per request it admits this way (the
+token's `email` and the HTTP method; never the token), so you can see who is calling. EFB's default logging drops INFO,
+so the bridge writes this one line to stderr itself (the journal under systemd); where INFO is already enabled
+(`--verbose`, or a logging config) EFB's own log carries it instead.
 
 1. In Cloudflare Zero Trust, add a self-hosted Access application for the public host (for example
    `efb-mcp.example.com`) with a policy that admits only you, and turn on Managed OAuth for it. Keep its redirect
@@ -143,11 +203,17 @@ is already enabled (`--verbose`, or a logging config) EFB's own log carries it i
 3. In the bridge's `config.yaml` set `public_host`, `access_team` (for example `yourteam.cloudflareaccess.com`) and
    `access_aud`, optionally `access_emails`, and restart EFB. Without `public_host` the bridge answers 421 to the
    tunnel's `Host`; there is no need for `httpHostHeader` in the tunnel.
-4. Give the client `https://<public host>/mcp`.
+4. Give an OAuth client `https://<public host>/mcp`. For calls with a token, go on with the next step.
+5. First check on the EFB host that the bridge answers 401 to a request without a token. Then edit the application and
+   add the path pattern `/mcp` under Destinations > Public path overrides > Manage public paths. It covers exactly
+   `/mcp`, with every HTTP method; all other paths stay behind the login. Do not use a Bypass policy instead: it opens
+   the whole host. From outside, a request to `/mcp` without a token now gets the bridge's plain `Unauthorized` and no
+   longer Access's own answer.
 
-The static bearer token does not work on the public URL: Access stops any request without its own token before it
-reaches the bridge. To undo, delete the tunnel route, the DNS record and the Access application, and remove the four
-settings.
+If a client on a public `/mcp` offers a sign-in, its token is missing or wrong; the sign-in cannot work there.
+
+To put `/mcp` back behind the login, remove the override. To undo everything, delete the tunnel route, the DNS record and
+the Access application, and remove the four settings.
 
 ## Disable and undo
 
