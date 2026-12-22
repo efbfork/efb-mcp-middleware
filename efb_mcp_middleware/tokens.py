@@ -1,4 +1,5 @@
-"""The bearer tokens the bridge accepts, and the Telegram command ``/mcp`` with which ETM's admins manage them."""
+"""The bearer tokens the bridge accepts, and the Telegram command ``/mcp`` with which ETM's admins manage them and the
+clients signed in by OAuth."""
 
 from __future__ import annotations
 
@@ -9,20 +10,38 @@ import json
 import logging
 import os
 import secrets
+from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from telegram.constants import ChatType, ParseMode
 from telegram.ext import ApplicationHandlerStop, CommandHandler, filters
 
+if TYPE_CHECKING:
+    from .oauth import OAuth
+
 log = logging.getLogger(__name__)
 
-USAGE = "/mcp new adds a token, /mcp rotate <n> replaces token n, /mcp off <n> revokes it."
+USAGE = (
+    "/mcp new adds a token, /mcp rotate <n> replaces token n, /mcp login gives a code to sign in a client that has only "
+    "the URL, /mcp off <n> revokes token n or ends sign-in n."
+)
+# Without the characters that are easily taken for another one.
+ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
 # ETM handles updates in the groups -2, -1 and 0. In an earlier one, /mcp never gets as far as a linked chat.
 HANDLER_GROUP = -3
 # PTB logs each API call and its result at DEBUG, and an answer it cannot parse at ERROR. An ExtBot is what PTB makes when
 # it builds the bot itself.
 PTB_LOGGERS = ("telegram.Bot", "telegram.ext.ExtBot", "telegram.request.BaseRequest")
+
+
+def replace_file(path: Path, content: str) -> None:
+    """Write ``path``, readable only by its owner, whole or not at all."""
+    temporary = path.with_suffix(".tmp")
+    with open(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as file:
+        file.write(content)
+    os.replace(temporary, path)
 
 
 class Tokens:
@@ -48,10 +67,7 @@ class Tokens:
 
     def save(self, listed: dict[int, dict[str, str]]) -> None:
         """Accept exactly ``listed`` from the next request on; if the file cannot be written, nothing changes."""
-        temporary = self.path.with_suffix(".tmp")
-        with open(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as file:
-            json.dump(listed, file)
-        os.replace(temporary, self.path)
+        replace_file(self.path, json.dumps(listed))
         self.listed = listed
 
 
@@ -75,28 +91,38 @@ def unlogged(token: str | None):
 class Command:
     """``/mcp`` in any chat of the bot. The answer goes to the admin's private chat; a group only hears that it did."""
 
-    def __init__(self, tokens: Tokens, timezone: datetime.tzinfo, public_host: str | None):
-        self.tokens, self.timezone, self.public_host = tokens, timezone, public_host
+    def __init__(self, tokens: Tokens, oauth: OAuth, timezone: datetime.tzinfo, public_host: str | None):
+        self.tokens, self.oauth, self.timezone, self.public_host = tokens, oauth, timezone, public_host
 
     def overview(self, first: str = "") -> str:
         listed = [f"Token {number}, created {token['created']}" for number, token in self.tokens.listed.items()]
-        return html.escape("\n".join([*filter(None, [first]), *(listed or ["There is no token."]), "", USAGE]))
+        listed += [f"Sign-in {number}: {sign_in}" for number, sign_in in self.oauth.current().items()]
+        return html.escape(
+            "\n".join([*filter(None, [first]), *(listed or ["There is no token and no sign-in."]), "", USAGE])
+        )
 
-    def plan(self, args: list[str]) -> tuple[str, str | None, dict | None]:
-        """The answer to the command (HTML), the new token in it, and the list of tokens it leaves, if it changes."""
+    def plan(self, args: list[str]) -> tuple[str, str | None, Callable[[], None] | None]:
+        """The answer to the command (HTML), the new token or code in it, and what makes the change, if there is one."""
         listed = self.tokens.listed
+        if args == ["login"]:
+            return self.login()
         if args == ["new"]:
-            number = max(listed, default=0) + 1
+            number = next(self.oauth.numbers)
         elif args == ["rotate"] and len(listed) == 1:
             (number,) = listed
         elif args == ["rotate"] and listed:
             return self.overview("Which one? Send /mcp rotate <n>."), None, None
         elif len(args) == 2 and args[0] in ("rotate", "off"):
             number = int(args[1]) if args[1].isdecimal() else None
+            if number in self.oauth.current():
+                if args[0] == "off":
+                    return f"Sign-in {number} is ended.", None, lambda: self.oauth.end(number)
+                return f"Sign-in {number} renews its own tokens. /mcp off {number} ends it.", None, None
             if number not in listed:
-                return self.overview("There is no such token."), None, None
+                return self.overview("There is no such token or sign-in."), None, None
             if args[0] == "off":
-                return f"Token {number} is revoked.", None, {n: t for n, t in listed.items() if n != number}
+                left = {n: t for n, t in listed.items() if n != number}
+                return f"Token {number} is revoked.", None, lambda: self.tokens.save(left)
         else:
             return self.overview(), None, None
         token = secrets.token_urlsafe(32)
@@ -110,22 +136,32 @@ class Command:
             "sha256": hashlib.sha256(token.encode()).hexdigest(),
             "created": f"{datetime.datetime.now(self.timezone):%Y-%m-%d}",
         }
-        return "\n\n".join(lines), token, {**listed, number: entry}
+        return "\n\n".join(lines), token, lambda: self.tokens.save({**listed, number: entry})
+
+    def login(self) -> tuple[str, str, Callable[[], None]]:
+        letters = "".join(secrets.choice(ALPHABET) for _ in range(10))  # 49 random bits
+        code = f"{letters[:5]}-{letters[5:]}"
+        answer = (
+            f"Code to sign in one client, valid for 5 minutes:\n\n<code>{code}</code>\n\n"
+            "Use it only if you have just added the client yourself. Type it only into the page the client opened, at "
+            f"<code>{html.escape(self.oauth.url)}/approve</code>. It gives that client every chat the bridge serves."
+        )
+        return answer, code, lambda: self.oauth.allow(code)
 
     async def __call__(self, update, context) -> None:
         message = update.message
         notice = None if message.chat.type == ChatType.PRIVATE else "The answer is in your private chat with me."
         try:
-            answer, token, listed = self.plan(context.args)
-            # Sent before it is saved: if Telegram refuses the message, the tokens stay as they are.
-            with unlogged(token):
+            answer, secret, change = self.plan(context.args)
+            # Sent before it counts: if Telegram refuses the message, everything stays as it is.
+            with unlogged(secret):
                 await context.bot.send_message(update.effective_user.id, answer, parse_mode=ParseMode.HTML)
-            if listed is not None:
-                self.tokens.save(listed)
+            if change:
+                change()
         except Exception as error:  # noqa: BLE001 - only its type is logged, which cannot hold the token
-            log.error("MCP bridge: /mcp failed, the tokens are unchanged: %s", type(error).__name__)
+            log.error("MCP bridge: /mcp failed and changed nothing: %s", type(error).__name__)
             notice = (
-                "That failed and changed nothing: no token was added, replaced or revoked. "
+                "That failed and changed nothing: every token and sign-in is as it was. "
                 "If you have no private chat with me yet, open one and try again."
             )
         if notice:

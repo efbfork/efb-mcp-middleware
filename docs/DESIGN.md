@@ -12,8 +12,9 @@ EFB 进程
  ├─ slave（QQ / 微信 / 任意）
  └─ mcp.bridge middleware
       ├─ process_message / process_status：原样放行，什么都不做
-      ├─ ETM 的 bot 上的 `/mcp` 命令：管理员新建、更换、撤销 token
-      └─ MCP server 线程（asyncio，Streamable HTTP，127.0.0.1:<port>/mcp 或 unix socket，Bearer token（可以有多个）；可选再收 Cloudflare Access 的 JWT）
+      ├─ ETM 的 bot 上的 `/mcp` 命令：管理员新建、更换、撤销 token，批准和结束 OAuth 登录
+      └─ MCP server 线程（asyncio，Streamable HTTP，127.0.0.1:<port>/mcp 或 unix socket，Bearer token（可以有多个）或 OAuth 登录；可选再收 Cloudflare Access 的 JWT）
+           ├─ OAuth 登录：SDK 的授权服务器路由，加上自己的存储和批准页
            ├─ 读：ETM 的模型和连接（`efb_telegram_master.db` 的 `database`），只做查询
            ├─ 看图和下载文件（`/media/<消息 ID>`）：ETM 的 bot_manager.get_file；没发到 Telegram 的图从备份服务器下载
            └─ 发：coordinator.send_message → slave，再回显到 master
@@ -21,7 +22,7 @@ EFB 进程
 
 - 跟 `efb-chat-digest-middleware` 一样，用 ETM 自己的 peewee 模型和数据库连接，不单独连数据库，也不需要数据库密码。
 - MCP server 跑在 EFB 进程里：发消息要用进程内的 `coordinator`，看图要用 ETM 的 bot。
-- 只监听本机（127.0.0.1 或 unix socket）。远程接入可以用 `efb-mcp-stdio` 经 ssh 转发，不开端口；要用 URL 接入的客户端，可以经隧道（如 cloudflared）发布到公网，带 token 直接调用或用 OAuth 登录，见 §5 末。
+- 只监听本机（127.0.0.1 或 unix socket）。远程接入可以用 `efb-mcp-stdio` 经 ssh 转发，不开端口；要用 URL 接入的客户端，可以经隧道（如 cloudflared）发布到公网，带 token 直接调用，或者只填 URL、用 OAuth 登录，见 §5。
 - 不建表，也不改 ETM 的表。
 
 ## 2. 读哪些表
@@ -171,12 +172,13 @@ send_rate_per_minute: 5
 echo_channels: []         # 本插件自己回显的 slave channel id 列表，如 ["blueset.wechat"]
 echo_prefix: "🤖 "
 public_host: null          # 隧道转发来的公网域名，Host 检查也放行它
+oauth_redirect_uris: []    # 除 claude.ai 和本机 http 地址外，还允许哪些 OAuth 回调地址（完整地址）
 access_team: null          # Cloudflare Access 的 team 域名和应用的 AUD；两个都写才开启
 access_aud: null
 access_emails: []          # 非空时，只放行这些 Access 用户
 ```
 
-**token**：桥只认 `<profile>/mcp.bridge/tokens.json` 里的 token，用 Telegram 命令 `/mcp` 管理；一个都没有也照常启动，带 token 的请求都是 401。
+**token**：固定 token 存在 `<profile>/mcp.bridge/tokens.json`，用 Telegram 命令 `/mcp` 管理；一个都没有也照常启动，带 token 的请求都是 401。
 `/mcp` 列出编号和日期，`/mcp new` 新增一个（别的不受影响），`/mcp rotate [n]` 换掉第 n 个的值（只有一个时可以不写 n），`/mcp off <n>` 撤销。
 
 - 命令是加在 ETM 的 bot 上的处理器，组号 -3。ETM 用 -2、-1、0，所以它先拿到，处理完一律以 `ApplicationHandlerStop` 结束，出错也一样，
@@ -187,6 +189,22 @@ access_emails: []          # 非空时，只放行这些 Access 用户
 - 先发消息再存盘：发送失败就什么都没变，旧 token 仍然有效。存盘后下一个请求就按新的算，不用重启；已经在进行的调用和事件流会继续到结束。
 - PTB 在 DEBUG 级别记下每次 API 调用的参数和返回值，解析不了的返回内容还会按 ERROR 记，所以发送期间把含有这个 token 的日志行滤掉。
 
+**OAuth 登录**：给只能填 URL 的客户端用（claude.ai 连接器，Claude Code 和 Codex 也可以）。协议部分全用 MCP SDK 的授权服务器路由（元数据、
+动态注册、PKCE、换 token、撤销），桥只写 SDK 留出来的：登录存在哪、谁来批准、各种上限。只有两处替换了 SDK 的路由：元数据写明客户端没有 secret、
+授权回应带 `iss`；`/revoke` 接受没有 secret 的客户端。
+
+- 批准：客户端打开浏览器，页面显示它自报的名字和登录结果发往的地址；管理员给 bot 发 `/mcp login`，把得到的一次性代码填进页面。
+  代码 5 分钟内有效，只能用一次，新代码顶掉旧代码；同一页面输错 5 次就作废。只有管理员拿得到代码，所以前面没有 Access 也安全。
+  挡不住的是管理员自己把代码填进别人发来的链接，所以 bot 的消息和页面都提醒只批准自己刚添加的客户端。
+- 回调地址只允许 `https://claude.ai/api/mcp/auth_callback`、本机的 http 地址和 `oauth_redirect_uris` 里的完整地址。客户端一律没有 secret，靠 PKCE。
+- access token 有效 1 小时；refresh token 每次使用都换新，30 天不用就过期。用过的授权码或 refresh token 再次出现，说明可能被人抄走了，这个登录随即结束。
+  为此同一登录的授权码和所有 refresh token 有相同的前半段，存它的哈希就能认出旧的，不必保存旧 token。没有宽限期：五个 Claude Code 进程同时续期，实测仍保持登录。
+- 登录和 token 共用一套编号，`/mcp` 一起列出，`/mcp off <n>` 立即结束。更换 token 不影响登录。结束后桥也忘掉这个客户端，它要重新注册。
+- 登录存在 `mcp.bridge/oauth.json`，权限 600，token 只存 SHA-256，重启后仍有效；读不出来时当作没有登录并记错误日志。
+- 谁都能注册，所以没批准的客户端只放在内存里，最多 1000 个，保留 1 小时，满了先挤掉没有打开批准页的；请求体最大 16 KiB。已批准的客户端不受影响。
+- 不带 token 就能访问的只有这些路径，而且必须逐字相同（别的写法仍是 401）：`/.well-known/oauth-protected-resource/mcp`、`/.well-known/oauth-authorization-server`、
+  `/register`、`/authorize`、`/approve`、`/token`、`/revoke`。Host 和 Origin 检查对它们同样有效。其他路径的 401 里写明元数据地址，客户端由此找到登录入口。
+
 `listen` 写成 `unix:<路径>` 时，监听一个 unix socket，文件权限 600，只有运行 EFB 的账号能连；启动时删掉上次留下的
 socket 文件（路径上若是别的文件则报错，不删）。token 和 Host 检查与 TCP 相同。sshd 禁用 TCP 转发（`AllowTcpForwarding no`）
 的主机上，`ssh -L` 连 unix socket 也会被拒（OpenSSH 把它算作 TCP 转发），所以接入用 `efb-mcp-stdio`：Agent 用
@@ -195,14 +213,13 @@ socket 文件（路径上若是别的文件则报错，不删）。token 和 Hos
 这样客户端一侧没有 token，也不用开端口。发往 socket 的请求用 `Host: 127.0.0.1:8766`（Host 检查要求带端口）。允许转发的主机
 仍可用 `ssh -L` 连 127.0.0.1 端口或 socket，作为备选。
 
-公网 HTTPS（可选，默认关）：隧道加 Cloudflare Access，每个路径二选一：留在 Access 后面用 OAuth 登录，或者在 Access 里设成公开、带 token 直接调用。
+公网 HTTPS（可选，默认关）：隧道加 Cloudflare Access。客户端调用的路径在 Access 里设成公开，桥自己对 token 和登录的检查是那里唯一的保护，所以公开之前要先确认桥对没有
+token 的请求回 401。做法是在 Access 应用的 destination 上加公开路径（public path override）：`/mcp`，要下载文件就加 `/media/*`，要用 OAuth 登录就再加两个 `/.well-known/` 路径、
+`/register`、`/token` 和 `/revoke`。其他路径仍在 Access 登录后面，包括浏览器打开的 `/authorize` 和 `/approve`，等于多一道锁。不要用 Bypass 策略，它会放开整个域名。
+这个应用不开 Managed OAuth，否则由 Cloudflare 代替桥回应客户端的登录。
 
-直接调用：在 Access 应用的 destination 上给 `/mcp` 加公开路径（public path override），要下载文件就再加 `/media/*`。这些路径从此不经过登录，桥自己的 token 检查是唯一的保护，所以加之前要先确认桥对没有
-token 的请求回 401。其他路径仍在登录后面；不要用 Bypass 策略，它会放开整个域名。公开路径上 Access 不再签发 JWT，所以 OAuth 在那里用不了。
-
-OAuth：Cloudflare Access 做 OAuth 服务器（Managed OAuth）和登录，桥不写 OAuth 服务器、不发 OAuth token、没有授权页，
-只验证 Access 随请求带来的 `Cf-Access-Jwt-Assertion`：用 team 域名下的 JWKS（`https://<team>/cdn-cgi/access/certs`，PyJWT 缓存 5 分钟，
-在线程里取，不堵事件循环）验 RS256 签名、`iss`、`aud`、`exp`；`access_emails` 非空时还要 `email` 在名单里。没有有效的 JWT 就要有 token，
+也可以让 Cloudflare Access 做 OAuth 服务器（Managed OAuth）和登录：`/mcp` 留在 Access 后面，不设成公开（公开路径上 Access 不再签发 JWT）。这时桥只验证 Access 随请求带来的 `Cf-Access-Jwt-Assertion`：用 team 域名下的 JWKS（`https://<team>/cdn-cgi/access/certs`，PyJWT 缓存 5 分钟，
+在线程里取，不堵事件循环）验 RS256 签名、`iss`、`aud`、`exp`；`access_emails` 非空时还要 `email` 在名单里。没有有效的 JWT 就要有桥的 token 或登录，
 所以 ssh 中继不受影响。`public_host` 加进 Host 白名单（隧道转发时 Host 是公网域名，不必在隧道上改 Host）。Access 应用只管这一个域名，
 不要在管着别的域名的应用上开 Managed OAuth（一个 token 会对它管的所有域名有效）。设置步骤和撤销见 README “Public HTTPS (Cloudflare Access)”。
 
@@ -222,7 +239,8 @@ OAuth：Cloudflare Access 做 OAuth 服务器（Managed OAuth）和登录，桥�
 
 - 不另存消息，也不另存媒体，下载的文件只是转发。ETM 没记下的消息（例如 ETM 上线前的），这里也查不到。
 - 不做语音转文字、OCR，也不调用任何模型。图片交给 Agent 自己看。
-- 不分权限：每个 token 和每个 Access 登录能做的事都一样。多个 token 只是为了能单独更换和撤销。
+- 不分权限：每个 token、每个 OAuth 登录和每个 Access 登录能做的事都一样。分开只是为了能单独更换和撤销。
+- OAuth 不支持用网址当客户端 ID（client metadata document），客户端都动态注册。
 
 ## 8. 风险
 

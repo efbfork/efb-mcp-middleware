@@ -2,7 +2,7 @@
 
 It passes every message and status through unchanged. It starts an MCP server inside the EFB process, which reads
 ETM's message log and sends through EFB's coordinator, and answers the admins' /mcp command on ETM's bot, which manages
-the tokens that server accepts. See docs/DESIGN.md.
+who gets in: tokens, and clients signed in by OAuth. See docs/DESIGN.md.
 """
 
 from __future__ import annotations
@@ -16,9 +16,10 @@ from ehforwarderbot.types import InstanceID, ModuleID
 from ruamel.yaml import YAML
 
 from .media import Media
+from .oauth import OAuth
 from .read import Reader
 from .send import Sender
-from .server import access_verifier, build, http_app, serve
+from .server import LOCAL, access_verifier, build, http_app, serve
 from .tokens import Command, Tokens, add_command
 
 __version__ = "0.1.0"
@@ -35,6 +36,7 @@ DEFAULTS = {
     "echo_channels": [],
     "echo_prefix": "🤖 ",
     "public_host": None,
+    "oauth_redirect_uris": [],
     "access_team": None,
     "access_aud": None,
     "access_emails": [],
@@ -67,14 +69,17 @@ class McpBridgeMiddleware(Middleware):
             log.error("MCP bridge: access_team and access_aud must both be set; Cloudflare Access tokens are not used")
         verify = access_verifier(team, aud, config["access_emails"]) if team and aud else None
         tokens = Tokens(utils.get_data_path(self.middleware_id) / "tokens.json")
+        # The address the bridge is called by. A unix socket has none of its own: this is the one it gets through curl or
+        # an ssh forward. Listening on every interface, the bridge still answers only to a loopback name.
+        host, _, port = listen.rpartition(":")
+        local = listen if f"{host}:*" in LOCAL else f"127.0.0.1:{port if port.isdecimal() else 8766}"
+        url = f"https://{config['public_host']}" if config["public_host"] else f"http://{local}"
+        oauth = OAuth(tokens.path.with_name("oauth.json"), url, reader.tz, tokens, config["oauth_redirect_uris"])
         try:
-            add_command(coordinator.master.bot_manager, Command(tokens, reader.tz, config["public_host"]))
+            add_command(coordinator.master.bot_manager, Command(tokens, oauth, reader.tz, config["public_host"]))
         except Exception as error:  # noqa: BLE001 - ETM's internals; without them the bridge still serves the tokens it has
             log.error("MCP bridge: no /mcp command in Telegram: %s: %s", type(error).__name__, error)
-        # A unix socket has no URL of its own; this is the one it is called by through curl or an ssh forward.
-        local = "127.0.0.1:8766" if listen.startswith("unix:") else listen
-        url = f"https://{config['public_host']}" if config["public_host"] else f"http://{local}"
         server = build(reader, sender, Media(reader, url=url))
-        app = http_app(server, tokens.accepts, config["public_host"], verify)
+        app = http_app(server, tokens.accepts, config["public_host"], verify, oauth)
         if serve(app, listen):
             log.info("MCP bridge: starting on %s", listen if listen.startswith("unix:") else f"http://{listen}/mcp")

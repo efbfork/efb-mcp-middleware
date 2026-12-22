@@ -165,7 +165,7 @@ def test_nobody_else_can_use_the_command(efb, chat):
 
 def test_a_command_that_names_no_token_changes_nothing(efb):
     efb.start()
-    assert "There is no token." in efb.say("/mcp rotate")[0]["text"]
+    assert "There is no token and no sign-in." in efb.say("/mcp rotate")[0]["text"]
     assert not efb.file.exists()
     efb.say("/mcp new")
     efb.say("/mcp new")

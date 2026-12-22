@@ -1,5 +1,6 @@
 """The MCP server: eight tools over Streamable HTTP, and the files of messages to download, on a local port or unix
-socket, behind the bearer tokens managed with /mcp or, if configured, a Cloudflare Access token."""
+socket, behind the bearer tokens managed with /mcp, the tokens of clients signed in by OAuth or, if configured, a
+Cloudflare Access token."""
 
 from __future__ import annotations
 
@@ -16,12 +17,17 @@ import jwt
 import uvicorn
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.server.transport_security import TransportSecurityMiddleware, TransportSecuritySettings
+from mcp.server.transport_security import (
+    RequestBodyLimitMiddleware,
+    TransportSecurityMiddleware,
+    TransportSecuritySettings,
+)
 from pydantic import Field
 from starlette.requests import Request
 from starlette.responses import PlainTextResponse, Response, StreamingResponse
 
 from .media import Media, Unavailable
+from .oauth import MAX_BODY, OAuth
 from .read import Reader
 from .send import Sender, SendError
 
@@ -214,15 +220,23 @@ def access_verifier(team: str, aud: str, emails: list[str]):
     return verify
 
 
-def http_app(server: MCPServer, verify_token, public_host: str | None = None, verify_access=None):
+def http_app(
+    server: MCPServer, verify_token, public_host: str | None = None, verify_access=None, oauth: OAuth | None = None
+):
     """The server's ASGI app, with /mcp and /media/<message id>; every HTTP request must carry
     ``Authorization: Bearer <token>`` with a token ``verify_token`` accepts at that moment, or, if ``verify_access`` is
     given, a ``Cf-Access-Jwt-Assertion`` it accepts. ``public_host`` is a further Host (and, over https, Origin) to
-    allow, the name a reverse proxy or tunnel forwards."""
+    allow, the name a reverse proxy or tunnel forwards. With ``oauth``, the token of a client signed in there is accepted
+    too, and its own paths, spelled exactly so, are open to everybody."""
     hosts = [*LOCAL, public_host] if public_host else LOCAL
     origins = [f"http://{host}" for host in LOCAL] + ([f"https://{public_host}"] if public_host else [])
     security = TransportSecuritySettings(allowed_hosts=hosts, allowed_origins=origins)
     app = server.streamable_http_app(transport_security=security)
+    routes = oauth.routes() if oauth else []
+    app.router.routes.extend(routes)
+    open_paths = {route.path.encode() for route in routes}
+    open_app = RequestBodyLimitMiddleware(app, MAX_BODY)
+    challenge = {"WWW-Authenticate": oauth.challenge if oauth else "Bearer"}
     hosts_check = TransportSecurityMiddleware(security)  # the SDK applies it to /mcp only
     if verify_access and not access_log.isEnabledFor(logging.INFO):
         # EFB's default logging drops INFO: write the "Access user" line to stderr ourselves, only then, so that
@@ -232,17 +246,20 @@ def http_app(server: MCPServer, verify_token, public_host: str | None = None, ve
         access_log.addHandler(logging.StreamHandler())
 
     async def guarded(scope, receive, send):
+        if scope["type"] == "http" and scope["raw_path"] in open_paths:
+            answer = await hosts_check.validate_request(Request(scope)) or open_app
+            return await answer(scope, receive, send)
         if scope["type"] == "http":
             headers = dict(scope["headers"])
             assertion = headers.get(b"cf-access-jwt-assertion", b"").decode("latin-1")
             scheme, _, token = headers.get(b"authorization", b"").partition(b" ")
-            allowed = scheme == b"Bearer" and verify_token(token)
+            allowed = scheme == b"Bearer" and (verify_token(token) or (oauth and oauth.accepts(token)))
             claims = None
             if not allowed and verify_access and assertion:
                 claims = await anyio.to_thread.run_sync(verify_access, assertion)
                 allowed = bool(claims)
             if not allowed:
-                deny = PlainTextResponse("Unauthorized", 401, headers={"WWW-Authenticate": "Bearer"})
+                deny = PlainTextResponse("Unauthorized", 401, headers=challenge)
                 return await deny(scope, receive, send)
             if claims:
                 access_log.info("Access user %s: %s", claims.get("email"), scope["method"])
