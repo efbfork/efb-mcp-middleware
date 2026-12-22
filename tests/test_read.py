@@ -201,6 +201,7 @@ def test_aggregate_children_names_and_from_filter(reader, chat_with_aggregate):
         # typed without formatting, ETM keeps the text itself
         (r"¯\_(ツ)_/¯ C:\tmp https://a.com", r"¯\_(ツ)_/¯ C:\tmp https://a.com"),
         (r"type a\*b", r"type a\*b"),
+        (r"C:\_build_dir", r"C:\_build_dir"),  # the second _ is not escaped, but nothing closes it
         # a reply: the slave's quote of the other message comes before what was typed, and is kept as it is
         (
             "「a\\.b」\n- - - - - - - - - - - - - - -\n*x* https://a\\.com",

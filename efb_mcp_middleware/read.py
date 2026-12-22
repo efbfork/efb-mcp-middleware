@@ -46,15 +46,15 @@ TME_LINK = re.compile(r"(?:https?://)?t\.me/c/(\d+)/(?:\d+/)?(\d+)")
 TOPIC_LINK = re.compile(r"(?:https?://)?t\.me/c/(\d+)/(\d+)(?:/\d+)?/?")  # a topic, or a message in it
 # What is typed in Telegram ETM saves as it is, or, if it is formatted, as MarkdownV2: a backslash before every special
 # character that is not a formatting mark (https://a\.com). A MarkdownV2 text is made of plain and escaped characters,
-# code (a ```pre``` block reads as three spans), links and marks.
+# code (a ```pre``` block reads as three spans) and marks, which MARKDOWN captures; > is one only where a line starts.
 ESCAPED = re.compile(r"\\([\\_*\[\]()~`>#+\-=|{}.!])")
 MARKDOWN = re.compile(
-    r"(?:[^\\_*\[\]()~`>#+\-=|{}.!]"
+    r"[^\\_*\[\]()~`>#+\-=|{}.!]"
     r"|\\[\\_*\[\]()~`>#+\-=|{}.!]"
     r"|`(?:\\[\\`]|[^\\`])*`"
-    r"|\]\((?:\\[\\)]|[^\\)])*\)"
-    r"|!?\[|\|\||[*_~>])*"
+    r"|((?<![^\n])(?:\*\*)?>|\]\((?:\\[\\)]|[^\\)])*\)|!?\[|\|\||[*_~])"
 )
+EXPANDABLE_END = re.compile(r"(?m)^(?:\*\*)?>.*\|\|$")  # an expandable quote ends with a || that nothing opens
 # Before a typed reply a slave puts a quote of the other message, and ETM saves both: 「…」, then a dashed line (WeChat)
 # or an empty line (QQ, after an @ code in groups).
 QUOTE = re.compile(r"(?s)(?:\[CQ:at,[^\]]*\])?「.*?」\n(?:- - - - - - - - - - - - - - -)?\n")
@@ -85,6 +85,18 @@ def member_uid(member: str | None) -> str | None:
     return member.split(" ")[1] if member and " " in member else member
 
 
+def _is_markdown(text: str) -> bool:
+    """Whether nothing in ``text`` is unescaped but marks, and those are closed as PTB closes them."""
+    if MARKDOWN.sub("", text):
+        return False
+    marks = MARKDOWN.findall(text)
+    return (
+        all(marks.count(mark) % 2 == 0 for mark in "*_~")
+        and marks.count("[") + marks.count("![") == sum(mark.startswith("](") for mark in marks)
+        and (marks.count("||") % 2 == 0 or EXPANDABLE_END.search(text) is not None)
+    )
+
+
 def _unescaped(text: str) -> str:
     """A text typed in Telegram, without MarkdownV2's backslashes if it was saved as MarkdownV2; a quote before it
     stays as it is."""
@@ -93,7 +105,7 @@ def _unescaped(text: str) -> str:
     typed = text[start:]
     plain = ESCAPED.sub(r"\1", typed)
     # Without a formatting mark it would only be the escaped text, and ETM then saves the text itself.
-    if MARKDOWN.fullmatch(typed) and escape_markdown(plain, version=2) != typed:
+    if _is_markdown(typed) and escape_markdown(plain, version=2) != typed:
         return text[:start] + plain
     return text
 
