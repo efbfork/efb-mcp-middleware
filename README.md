@@ -134,8 +134,8 @@ EOF
 
 Claude Code runs that command on every connection, so after a rotation you only replace the file and reconnect.
 
-Requests without a valid token or sign-in get 401; requests whose `Host` is not `127.0.0.1`, `localhost` or `[::1]`
-with a port (or `public_host`) get 421.
+Requests without a valid token or sign-in get 401 (a [download link](#download-files) needs neither); requests whose
+`Host` is not `127.0.0.1`, `localhost` or `[::1]` with a port (or `public_host`) get 421.
 
 ### With only the URL (OAuth)
 
@@ -213,21 +213,39 @@ Any other MCP client that can start a stdio server command connects the same way
 
 ### Download files
 
-For a message with a file, `get_media` also gives the file's type, its size in bytes and a `url`,
-`/media/<message id>` on the bridge. A GET there returns the original file, behind the same check as `/mcp`:
+For a message with a file, `get_media` also gives the file's type, its size in bytes and a `url` on the bridge,
+`/media/<message id>?key=<key>`. A GET there returns the original file. The key takes the place of the header, so the
+link works for every client, whether it has a token or signed in with only the URL:
 
 ```bash
-printf 'header = "Authorization: Bearer %s"\n' "$(cat ~/.config/efb-mcp/token)" |
-  curl -K - --fail-with-body -o file 'https://<public host>/media/<message id>'
+curl --fail-with-body -o file 'https://<public host>/media/<message id>?key=<key>'
 ```
 
+| Client | What it can do with the link |
+|---|---|
+| Claude Code | downloads the file with `curl` in its shell |
+| Codex | the same, once its shell may use the network: approve the command, or set `network_access = true` under `[sandbox_workspace_write]` in its `config.toml` |
+| claude.ai | Claude sees pictures and can give you the link to open in your browser. To have it read another kind of file, upload the file to the chat, or allow your public host in the network access of Claude's sandbox, if your plan has that setting |
+
+- A link opens that one file and nothing else, for an hour and as often as you like. After that, call `get_media` again.
+- Anyone who has the link can download the file during that hour, so do not post it or share a chat that contains it.
+- A link ends early when its token is rotated or revoked, when its sign-in ends, or when EFB restarts. A download that is
+  already running finishes. A client's renewal of its access token does not end its links.
+- `/media/<message id>` without a key works with the same header as `/mcp`, for as long as the token is valid:
+
+  ```bash
+  printf 'header = "Authorization: Bearer %s"\n' "$(cat ~/.config/efb-mcp/token)" |
+    curl -K - --fail-with-body -o file 'https://<public host>/media/<message id>'
+  ```
+
+- A client let in by [Access as the OAuth server](#access-as-the-oauth-server) gets the `url` without a key, because the
+  bridge could not end such a link.
 - The `url` starts with `https://<public_host>` if that is set, else with the address in `listen`. For a unix socket it is
   `http://127.0.0.1:8766`: use `curl --unix-socket /path/to/efb-mcp.sock` on the EFB host, or the forward shown above.
-- The download needs the header. A client that signed in with only the URL does not show its token to the agent, so for
-  downloads make a token with `/mcp new`. claude.ai cannot send the header and sees only the pictures.
-- The answer is 404 for a wrong id, a chat outside `chats` or a message without a file, 410 if the file has expired or the
-  bot that holds it is gone, and 503 if it can work later. The text says which. With a local Bot API server, the first
-  request for a large file may get 503 while that server is still fetching it.
+- The answer is 401 if the link has ended or was changed, 404 for a wrong id, a chat outside `chats` or a message without
+  a file, 410 if the file has expired or the bot that holds it is gone, and 503 if it can work later. Except for 401, the
+  text says which. With a local Bot API server, the first request for a large file may get 503 while that server is still
+  fetching it.
 - The type is always `application/octet-stream`; `get_media` tells the real one. Nothing is kept on the EFB host by the
   bridge. Without a local Bot API server, Telegram gives bots only files up to 20 MB.
 

@@ -88,6 +88,6 @@ class McpBridgeMiddleware(Middleware):
         except Exception as error:  # noqa: BLE001 - ETM's internals; without them the bridge still serves the tokens it has
             log.error("MCP bridge: no /mcp command in Telegram: %s: %s", type(error).__name__, error)
         server = build(reader, sender, Media(reader, url=url))
-        app = http_app(server, tokens.accepts, config["public_host"], verify, oauth)
+        app = http_app(server, tokens, config["public_host"], verify, oauth)
         if serve(app, listen):
             log.info("MCP bridge: starting on %s", listen if listen.startswith("unix:") else f"http://{listen}/mcp")

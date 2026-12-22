@@ -135,7 +135,7 @@ def test_tokens_work_side_by_side_and_change_without_a_restart(efb):
     assert stat.S_IMODE(efb.file.stat().st_mode) == 0o600
     assert replaced not in efb.file.read_text()
     after_a_restart = Tokens(efb.file)
-    assert after_a_restart.accepts(replaced.encode()) and not after_a_restart.accepts(first.encode())
+    assert after_a_restart.holder(replaced.encode()) and not after_a_restart.holder(first.encode())
     efb.say("/mcp off 1")
     assert efb.status(replaced) == 401
 

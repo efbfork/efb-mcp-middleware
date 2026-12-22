@@ -251,10 +251,17 @@ class OAuth(OAuthAuthorizationServerProvider[Code, RefreshToken, AccessToken]):
         now = time.time()
         return {number: sign_in for number, sign_in in self.listed.items() if sign_in.expires > now}
 
-    def accepts(self, token: bytes) -> bool:
-        """Whether ``token`` is the access token of a sign-in."""
+    def identities(self) -> dict[int, str]:
+        """What each number stands for now. A refresh does not change it."""
+        return {number: sign_in.family for number, sign_in in self.current().items()}
+
+    def holder(self, token: bytes) -> tuple[int, str] | None:
+        """The number and identity of the sign-in that ``token`` is the access token of."""
         access, now = hashlib.sha256(token).hexdigest(), time.time()
-        return any(sign_in.access == access and sign_in.access_expires > now for sign_in in self.listed.values())
+        for number, sign_in in self.listed.items():
+            if sign_in.access == access and sign_in.access_expires > now:
+                return number, sign_in.family
+        return None
 
     def save(self, listed: dict[int, SignIn]) -> None:
         """Have exactly these sign-ins from the next request on; if the file cannot be written, nothing changes."""
@@ -448,7 +455,7 @@ class OAuth(OAuthAuthorizationServerProvider[Code, RefreshToken, AccessToken]):
             return self.issue(number, refresh, client, sign_in.redirect_host, sign_in.created)
 
     async def load_access_token(self, token: str) -> AccessToken | None:
-        """Only /revoke asks this; ``accepts`` is what lets a request in."""
+        """Only /revoke asks this; ``holder`` is what lets a request in."""
         for sign_in in self.current().values():
             if sign_in.access == digest(token):
                 client = sign_in.client.client_id

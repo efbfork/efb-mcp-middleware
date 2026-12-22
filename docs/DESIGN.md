@@ -85,7 +85,7 @@ ID 约定：
 | `search_messages` | `query`、`chat?`、`from?`、`since?`、`until?`（时间或消息 ID）、`limit=30`、`topic_group?` | 命中的消息，从新到旧；不给时间范围时只搜最近 7 天。带 `has_more` 和翻页游标 |
 | `locate` | `ref`、`chat?`、`context=10` | 定位到的消息，加上前后各 `context` 条 |
 | `get_updates` | `since`（游标或时间）、`chats?`、`topic_group?` | 各聊天从 `since` 起的新消息（含合并消息后来追加的子消息），以及新的游标。一次最多约 100 条，`has_more` 为真就用返回的游标再调一次 |
-| `get_media` | `message`、`max_side=1024` | 图片或贴纸（包括当文件发的图片和 GIF）：MCP `ImageContent`，按 `max_side` 缩放，GIF 取第一帧；其他类型只给元数据。有文件的消息都带类型、大小和下载地址。没发到 Telegram 的图从备份服务器取，没存就说明没存；合并消息不带 `#n` 时逐张返回 |
+| `get_media` | `message`、`max_side=1024` | 图片或贴纸（包括当文件发的图片和 GIF）：MCP `ImageContent`，按 `max_side` 缩放，GIF 取第一帧；其他类型只给元数据。有文件的消息都带类型、大小和下载链接（1 小时内有效）。没发到 Telegram 的图从备份服务器取，没存就说明没存；合并消息不带 `#n` 时逐张返回 |
 | `send_message` | `chat`、`text?`、`image?`（base64 或本机路径）、`reply_to?` | 发送结果、新消息 ID |
 
 同时给聊天和话题组时，聊天必须在这个组里。话题组按聊天现在所在的话题算，`chats` 配置之外的聊天不会出现在组里。
@@ -93,8 +93,20 @@ ID 约定：
 按话题组翻页和单个聊天一样，按（时间, `master_msg_id`）排序。索引只在单个聊天内有这个顺序，跨聊天时 PostgreSQL 要把范围内的行全读出来再排序：
 最忙的组 30 天约 8.3 万行，只排 ID 也要 8.7 秒。所以从起点先读 1 小时，不够一批就把范围加倍，直到够一批或到 30 天为止；实测第一页 0.12 秒。
 
-**下载原文件**：`GET /media/<消息 ID>` 返回消息的原文件，和 `/mcp` 用同一个检查（token 或 Access，再加 Host），`get_media` 给出完整地址。
+**下载原文件**：`GET /media/<消息 ID>` 返回消息的原文件，和 `/mcp` 用同一个检查（token、登录或 Access，再加 Host），或者用 `get_media` 给出的带 `key` 的链接，不需要请求头。
 不走 MCP 结果，是因为 base64 会让文件大三分之一，而且客户端对一次结果的大小有限制。
+
+链接是 `/media/<消息 ID>?key=<编号>.<到期时间>.<签名>`，因为用 OAuth 登录的客户端不会把 token 交给 Agent，claude.ai 也加不了请求头。
+
+- 签名是 HMAC-SHA256，覆盖路径、编号、到期时间和这个编号当前的身份：token 是它的 SHA-256，登录是 `family`（续期不变）。
+  密钥在启动时随机生成，只在内存里，所以重启后旧链接全部失效，也不用存任何东西。
+- 每次都查编号现在的身份，所以更换或撤销 token、结束登录、登录过期后，链接马上失效；已经开始的下载会传完。
+- 有效 1 小时，次数不限：只能用一次的话，遇到 503 重试、先发 HEAD 的客户端和链接预览都会把它用掉。拿到链接的人都能下载这一个文件，所以 `get_media` 的说明里写明链接是私密的。
+- 只认 GET 和 HEAD，路径和查询串必须和签名时逐字相同，别的写法、别的消息和 `/mcp` 都是 401。Host 检查照旧。
+- 编号随请求走：同一个 MCP 会话里换了 token，得到的是各自的链接。用 Access 的 JWT 进来的请求没有编号，桥也就没法让链接失效，所以只给不带 `key` 的地址。
+- `key` 不进日志：`sse_starlette`、`peewee` 和 uvicorn 的请求日志里带 `key` 的行都丢掉（uvicorn 的这个日志本来是关的，但同一进程里别的服务可能打开它），工具的报错里抹掉。回答带 `Referrer-Policy: no-referrer`。
+
+不管用哪种方式：
 
 - 路径里只能是消息 ID，`#n` 和 `.jpg` 之类的后缀都是 404：Cloudflare 默认按后缀缓存，缓存下来的文件会绕过检查。关于文件的回答都带 `Cache-Control: private, no-store`。
 - 类型一律是 `application/octet-stream`，免得浏览器直接打开别人发来的网页或脚本；真正的类型看 `get_media`。
@@ -207,7 +219,7 @@ access_emails: []          # 非空时，只放行这些 Access 用户
 - 谁都能注册，所以没批准的客户端只放在内存里，最多 1000 个，保留 1 小时，满了先挤掉没有打开批准页的；请求体最大 16 KiB，
   陌生人发来的值要么有长度上限，要么不保存，写进日志的也截短。已批准的客户端不受影响。
 - 不带 token 就能访问的只有这些路径，而且必须逐字相同（别的写法仍是 401）：`/.well-known/oauth-protected-resource/mcp`、`/.well-known/oauth-authorization-server`、
-  `/register`、`/authorize`、`/approve`、`/token`、`/revoke`。Host 和 Origin 检查对它们同样有效。其他路径的 401 里写明元数据地址，客户端由此找到登录入口。
+  `/register`、`/authorize`、`/approve`、`/token`、`/revoke`。另外只有 `/media/` 的下载链接，凭 `key` 打开一个文件（§3）。Host 和 Origin 检查对它们同样有效。其他路径的 401 里写明元数据地址，客户端由此找到登录入口。
 
 `listen` 写成 `unix:<路径>` 时，监听一个 unix socket，文件权限 600，只有运行 EFB 的账号能连；启动时删掉上次留下的
 socket 文件（路径上若是别的文件则报错，不删）。token 和 Host 检查与 TCP 相同。sshd 禁用 TCP 转发（`AllowTcpForwarding no`）

@@ -5,17 +5,21 @@ Cloudflare Access token."""
 from __future__ import annotations
 
 import functools
+import hmac
 import logging
 import os
+import re
+import secrets
 import socket
 import stat
 import threading
+import time
 from typing import Annotated
 
 import anyio.to_thread
 import jwt
 import uvicorn
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import (
     RequestBodyLimitMiddleware,
@@ -30,6 +34,7 @@ from .media import Media, Unavailable
 from .oauth import MAX_BODY, OAuth
 from .read import Reader
 from .send import Sender, SendError
+from .tokens import Tokens
 
 log = logging.getLogger(__name__)
 access_log = logging.getLogger(f"{__package__}.access")
@@ -56,7 +61,13 @@ From = Annotated[str | None, Field(alias="from", description='"me", "others" or 
 CONCURRENT_CALLS = 3
 CHUNK = 256 * 1024  # bytes of a download held at once
 # On every answer about a file. A proxy that kept one would serve it without the token check.
-FILE_HEADERS = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
+FILE_HEADERS = {
+    "Cache-Control": "private, no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",  # the URL may hold a key
+}
+LINK_LIFE = 60 * 60  # seconds
+KEY = re.compile(r"key=([0-9]{1,9})\.([0-9]{1,12})\.([0-9a-f]{64})")
 
 
 def shortened(record: logging.LogRecord) -> bool:
@@ -66,6 +77,45 @@ def shortened(record: logging.LogRecord) -> bool:
 
 
 logging.getLogger(TransportSecurityMiddleware.__module__).addFilter(shortened)
+
+
+def without_key(record: logging.LogRecord) -> bool:
+    """Drops the lines with a key: at DEBUG, sse_starlette logs each answer and peewee each value an agent asks for.
+    uvicorn's request log is off here, but another server in the EFB process can turn it on for both."""
+    return not KEY.search(record.getMessage())
+
+
+for name in ("sse_starlette.sse", "peewee", "uvicorn.access"):
+    logging.getLogger(name).addFilter(without_key)
+
+
+class Links:
+    """The keys with which the URL from get_media opens one file for an hour without a header. Each belongs to the token
+    or sign-in that asked for it and ends with it."""
+
+    def __init__(self, tokens: Tokens, oauth: OAuth | None):
+        self.tokens, self.oauth = tokens, oauth
+        self.secret = secrets.token_bytes(32)  # only in memory, so a restart ends every link
+
+    def sign(self, path: str, number: int | str, expires: int | str, identity: str) -> str:
+        return hmac.new(self.secret, f"{path}\n{number}\n{expires}\n{identity}".encode(), "sha256").hexdigest()
+
+    def key(self, holder: tuple[int, str], path: str) -> str:
+        number, identity = holder
+        expires = int(time.time()) + LINK_LIFE
+        return f"{number}.{expires}.{self.sign(path, number, expires, identity)}"
+
+    def opens(self, scope) -> bool:
+        """Whether the request has a key for exactly its path. What is signed is the text as it was sent, so no other
+        spelling of the path or the numbers passes."""
+        sent = KEY.fullmatch(scope["query_string"].decode("latin-1"))
+        if not sent or scope["method"] not in ("GET", "HEAD"):
+            return False
+        number, expires, signature = sent.groups()
+        identity = {**self.tokens.identities(), **(self.oauth.identities() if self.oauth else {})}.get(int(number))
+        if identity is None or int(expires) <= time.time():
+            return False
+        return hmac.compare_digest(signature, self.sign(scope["raw_path"].decode("latin-1"), number, expires, identity))
 
 
 def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
@@ -89,7 +139,8 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
                 with calls:
                     return fn(**kwargs)
             except (ValueError, SendError) as error:
-                raise ToolError(str(error)) from None
+                # The SDK logs this text, and an agent may have given a link where a message id belongs.
+                raise ToolError(KEY.sub("key=...", str(error))) from None
 
         server.add_tool(run, structured_output=False)
 
@@ -163,12 +214,15 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         return reader.get_updates(since, chats, topic_group)
 
     @tool
-    def get_media(message: str, max_side: Annotated[int, Field(ge=64, le=2048)] = 1024) -> list:
+    def get_media(message: str, context: Context, max_side: Annotated[int, Field(ge=64, le=2048)] = 1024) -> list:
         """The picture of a photo, sticker, animation (its first frame) or picture file, shrunk to fit max_side; for
-        other kinds only a description. The description of any file has its size and the url of the original: GET it
-        with the same Authorization header as this server. A picture that never reached Telegram (the text says its
-        download failed) comes from a backup server, if it is stored there."""
-        return media.get(message, max_side)
+        other kinds only a description. The description of any file has its size and the url of the original, to GET
+        as it is, for example with curl, or to give to the user to open. With a key in it, the url needs no header and
+        works for an hour; it is private, because it opens the file for anyone who has it. If it stops working, call
+        again. A picture that never reached Telegram (the text says its download failed) comes from a backup server,
+        if it is stored there."""
+        request = context.request_context.request
+        return media.get(message, max_side, request and request.scope.get("media_key"))
 
     @server.custom_route("/media/{message}", methods=["GET"])
     async def download(request: Request) -> Response:
@@ -230,13 +284,13 @@ def access_verifier(team: str, aud: str, emails: list[str]):
 
 
 def http_app(
-    server: MCPServer, verify_token, public_host: str | None = None, verify_access=None, oauth: OAuth | None = None
+    server: MCPServer, tokens: Tokens, public_host: str | None = None, verify_access=None, oauth: OAuth | None = None
 ):
     """The server's ASGI app, with /mcp and /media/<message id>; every HTTP request must carry
-    ``Authorization: Bearer <token>`` with a token ``verify_token`` accepts at that moment, or, if ``verify_access`` is
-    given, a ``Cf-Access-Jwt-Assertion`` it accepts. ``public_host`` is a further Host (and, over https, Origin) to
-    allow, the name a reverse proxy or tunnel forwards. With ``oauth``, the token of a client signed in there is accepted
-    too, and its own paths, spelled exactly so, are open to everybody."""
+    ``Authorization: Bearer <token>`` with a token that is one of ``tokens`` at that moment, or, if ``verify_access`` is
+    given, a ``Cf-Access-Jwt-Assertion`` it accepts, or, for one file, the key from get_media. ``public_host`` is a
+    further Host (and, over https, Origin) to allow, the name a reverse proxy or tunnel forwards. With ``oauth``, the
+    token of a client signed in there is accepted too, and its own paths, spelled exactly so, are open to everybody."""
     hosts = [*LOCAL, public_host] if public_host else LOCAL
     origins = [f"http://{host}" for host in LOCAL] + ([f"https://{public_host}"] if public_host else [])
     security = TransportSecuritySettings(allowed_hosts=hosts, allowed_origins=origins)
@@ -247,6 +301,7 @@ def http_app(
     open_app = RequestBodyLimitMiddleware(app, MAX_BODY)
     challenge = {"WWW-Authenticate": oauth.challenge if oauth else "Bearer"}
     hosts_check = TransportSecurityMiddleware(security)  # the SDK applies it to /mcp only
+    links = Links(tokens, oauth)
     if verify_access and not access_log.isEnabledFor(logging.INFO):
         # EFB's default logging drops INFO: write the "Access user" line to stderr ourselves, only then, so that
         # under --verbose or a logging config that enables it the line is not written twice.
@@ -262,7 +317,11 @@ def http_app(
             headers = dict(scope["headers"])
             assertion = headers.get(b"cf-access-jwt-assertion", b"").decode("latin-1")
             scheme, _, token = headers.get(b"authorization", b"").partition(b" ")
-            allowed = scheme.lower() == b"bearer" and (verify_token(token) or (oauth and oauth.accepts(token)))
+            bearer = scheme.lower() == b"bearer"
+            holder = (tokens.holder(token) or (oauth and oauth.holder(token))) if bearer else None
+            if holder:
+                scope["media_key"] = functools.partial(links.key, holder)  # for get_media
+            allowed = holder or links.opens(scope)
             claims = None
             if not allowed and verify_access and assertion:
                 claims = await anyio.to_thread.run_sync(verify_access, assertion)

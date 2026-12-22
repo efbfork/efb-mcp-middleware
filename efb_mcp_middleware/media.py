@@ -11,6 +11,7 @@ import pickle
 import subprocess
 import tempfile
 import urllib.request
+from collections.abc import Callable
 from typing import BinaryIO
 from urllib.parse import urlsplit
 
@@ -53,9 +54,10 @@ class Media:
     def bot_manager(self):
         return self._bot_manager or coordinator.master.bot_manager
 
-    def get(self, message: str, max_side: int = 1024) -> list:
+    def get(self, message: str, max_side: int = 1024, key: Callable[[str], str] | None = None) -> list:
         """The message's picture shrunk to fit ``max_side`` and a description, or only the description, which has the
-        size and download URL of a file; the same again for each picture that never reached Telegram."""
+        size and download URL of a file; the same again for each picture that never reached Telegram. ``key`` makes the
+        key with which the URL's path needs no header."""
         row_id, n = parse_message_id(message)
         with connection_scope(database):
             row = self.reader.row(row_id)
@@ -71,7 +73,8 @@ class Media:
             return [about, *stored]
         try:
             file = self._file(row)
-            about |= {"size": file.file_size, "url": f"{self.url}/media/{row.master_msg_id}"}
+            path = f"/media/{row.master_msg_id}"
+            about |= {"size": file.file_size, "url": self.url + path + (f"?key={key(path)}" if key else "")}
             if not _is_picture(row):
                 return [about, *stored]
             with _open(file.file_path) as source:

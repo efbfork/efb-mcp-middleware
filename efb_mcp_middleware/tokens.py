@@ -60,10 +60,15 @@ class Tokens:
         except Exception as error:  # noqa: BLE001 - whatever is wrong with the file, EFB has to start
             log.error("MCP bridge: cannot read %s, so no token is accepted: %s", path, type(error).__name__)
 
-    def accepts(self, token: bytes) -> bool:
+    def identities(self) -> dict[int, str]:
+        """What each number stands for now: /mcp rotate changes it."""
+        return {number: token["sha256"] for number, token in self.listed.items()}
+
+    def holder(self, token: bytes) -> tuple[int, str] | None:
+        """The number and identity of ``token`` if it is accepted."""
         # A plain hash is enough for 256 random bits.
         digest = hashlib.sha256(token).hexdigest()
-        return any(token["sha256"] == digest for token in self.listed.values())
+        return next((held for held in self.identities().items() if held[1] == digest), None)
 
     def save(self, listed: dict[int, dict[str, str]]) -> None:
         """Accept exactly ``listed`` from the next request on; if the file cannot be written, nothing changes."""

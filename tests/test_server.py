@@ -3,6 +3,7 @@
 import base64
 import datetime
 import functools
+import hashlib
 import io
 import json
 import logging
@@ -41,6 +42,7 @@ from efb_mcp_middleware.media import Media
 from efb_mcp_middleware.read import Reader
 from efb_mcp_middleware.send import Sender
 from efb_mcp_middleware.server import access_verifier, build, http_app, serve
+from efb_mcp_middleware.tokens import Tokens
 
 QQ = "milkice.qq group_1"
 TOKEN = "s3cret-token"
@@ -56,8 +58,10 @@ TOOLS = {
 }
 
 
-def accepts(token):
-    return token == TOKEN.encode()
+def one_token():
+    tokens = Tokens(Path("not-written"))
+    tokens.listed = {1: {"sha256": hashlib.sha256(TOKEN.encode()).hexdigest(), "created": "2026-01-01"}}
+    return tokens
 
 
 class FakeBotManager:
@@ -362,7 +366,7 @@ def wait_started(running):
 
 def test_http_needs_the_token_and_a_local_host(bot):
     port = free_port()
-    running = serve(http_app(server_for(bot), accepts), f"127.0.0.1:{port}")
+    running = serve(http_app(server_for(bot), one_token()), f"127.0.0.1:{port}")
     url = f"http://127.0.0.1:{port}/mcp"
     try:
         wait_started(running)
@@ -389,7 +393,7 @@ def bridge(bot):
     reader = Reader()
     media_of_bot = Media(reader, bot, f"http://127.0.0.1:{port}")
     server = build(reader, Sender(), media_of_bot)
-    running = serve(http_app(server, accepts), f"127.0.0.1:{port}")
+    running = serve(http_app(server, one_token()), f"127.0.0.1:{port}")
     wait_started(running)
 
     def get(path, token=TOKEN, **headers):
@@ -516,7 +520,7 @@ def access(monkeypatch):
 
 def test_http_accepts_a_valid_access_token_besides_a_bearer_token(bot, access):
     port = free_port()
-    app = http_app(server_for(bot), accepts, PUBLIC, access_verifier(TEAM, AUD, []))
+    app = http_app(server_for(bot), one_token(), PUBLIC, access_verifier(TEAM, AUD, []))
     running = serve(app, f"127.0.0.1:{port}")
     url = f"http://127.0.0.1:{port}/mcp"
     try:
@@ -558,6 +562,22 @@ def test_http_accepts_a_valid_access_token_besides_a_bearer_token(bot, access):
         running.should_exit = True
 
 
+def test_a_client_let_in_by_an_access_token_gets_the_url_without_a_key(bot, access):
+    port = free_port()
+    running = serve(http_app(server_for(bot), one_token(), PUBLIC, access_verifier(TEAM, AUD, [])), f"127.0.0.1:{port}")
+
+    async def get_media():
+        http = httpx2.AsyncClient(headers={"Cf-Access-Jwt-Assertion": access()})
+        async with http, Client(streamable_http_client(f"http://127.0.0.1:{port}/mcp", http_client=http)) as client:
+            return await client.call_tool("get_media", {"message": "-1001.3"})
+
+    try:
+        wait_started(running)
+        assert answer(anyio.run(get_media))["url"] == "http://127.0.0.1:8766/media/-1001.3"
+    finally:
+        running.should_exit = True
+
+
 @pytest.fixture(autouse=True)
 def access_log():
     log = logging.getLogger("efb_mcp_middleware.access")
@@ -571,7 +591,7 @@ def access_log():
 def post_one_access_and_one_bearer_request(bot, access):
     """Send one request with an Access token and one with the bearer; return the Access token."""
     port = free_port()
-    running = serve(http_app(server_for(bot), accepts, PUBLIC, access_verifier(TEAM, AUD, [])), f"127.0.0.1:{port}")
+    running = serve(http_app(server_for(bot), one_token(), PUBLIC, access_verifier(TEAM, AUD, [])), f"127.0.0.1:{port}")
     try:
         wait_started(running)
         url = f"http://127.0.0.1:{port}/mcp"
@@ -614,7 +634,7 @@ def test_that_line_reaches_stderr_under_efbs_default_logging(bot, access, access
 
 def test_access_tokens_are_ignored_unless_configured(bot, access):
     port = free_port()
-    running = serve(http_app(server_for(bot), accepts), f"127.0.0.1:{port}")
+    running = serve(http_app(server_for(bot), one_token()), f"127.0.0.1:{port}")
     try:
         wait_started(running)
         url = f"http://127.0.0.1:{port}/mcp"
@@ -637,7 +657,7 @@ def test_unix_socket_is_private_and_needs_the_token(bot, tmp_path):
     stale = socket.socket(socket.AF_UNIX)  # what a killed run leaves behind
     stale.bind(str(path))
     stale.close()
-    running = serve(http_app(server_for(bot), accepts), f"unix:{path}")
+    running = serve(http_app(server_for(bot), one_token()), f"unix:{path}")
     try:
         wait_started(running)
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
@@ -667,7 +687,7 @@ def test_unix_socket_is_private_and_needs_the_token(bot, tmp_path):
 def test_unix_socket_does_not_replace_a_regular_file(bot, tmp_path, caplog):
     path = tmp_path / "mcp.sock"
     path.write_text("not a socket")
-    assert serve(http_app(server_for(bot), accepts), f"unix:{path}") is None
+    assert serve(http_app(server_for(bot), one_token()), f"unix:{path}") is None
     assert path.read_text() == "not a socket"
     assert "cannot listen" in caplog.text
 
@@ -688,7 +708,7 @@ def relay_params(tmp_path, listen, token):
 
 def test_stdio_relay_reaches_the_bridge_on_its_unix_socket(bot, tmp_path):
     path = tmp_path / "mcp.sock"
-    running = serve(http_app(server_for(bot), accepts), f"unix:{path}")
+    running = serve(http_app(server_for(bot), one_token()), f"unix:{path}")
 
     async def through_relay(params):
         async with Client(stdio_client(params)) as client:
@@ -714,7 +734,7 @@ def test_stdio_relay_waits_for_a_call_longer_than_five_seconds(bot, tmp_path):
         return "done"
 
     server.add_tool(slow, structured_output=False)
-    running = serve(http_app(server, accepts), f"unix:{path}")
+    running = serve(http_app(server, one_token()), f"unix:{path}")
 
     async def through_relay(params):
         async with Client(stdio_client(params)) as client:
@@ -730,7 +750,7 @@ def test_stdio_relay_waits_for_a_call_longer_than_five_seconds(bot, tmp_path):
 
 def test_stdio_relay_exits_when_stdin_closes(bot, tmp_path):
     path = tmp_path / "mcp.sock"
-    running = serve(http_app(server_for(bot), accepts), f"unix:{path}")
+    running = serve(http_app(server_for(bot), one_token()), f"unix:{path}")
     try:
         wait_started(running)
         params = relay_params(tmp_path, f"unix:{path}", TOKEN)
@@ -782,7 +802,7 @@ def test_stdio_relay_says_why_and_exits_when_there_is_no_bridge(tmp_path):
 
 def test_stdio_relay_exits_when_the_bridge_stops(bot, tmp_path):
     path = tmp_path / "mcp.sock"
-    running = serve(http_app(server_for(bot), accepts), f"unix:{path}")
+    running = serve(http_app(server_for(bot), one_token()), f"unix:{path}")
     try:
         wait_started(running)
         relay = start_relay(relay_params(tmp_path, f"unix:{path}", TOKEN))
@@ -807,7 +827,7 @@ def test_stdio_relay_exits_when_the_bridge_stops(bot, tmp_path):
 
 def test_stdio_relay_exits_when_the_bridge_stops_and_the_next_message_is_a_notification(bot, tmp_path):
     path = tmp_path / "mcp.sock"
-    running = serve(http_app(server_for(bot), accepts), f"unix:{path}")
+    running = serve(http_app(server_for(bot), one_token()), f"unix:{path}")
     try:
         wait_started(running)
         relay = start_relay(relay_params(tmp_path, f"unix:{path}", TOKEN))
