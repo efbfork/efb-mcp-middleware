@@ -182,6 +182,7 @@ def test_no_key_is_logged_even_if_an_agent_gives_the_link_to_a_tool(efb, caplog)
     for tool, name in (("get_media", "message"), ("locate", "ref"), ("get_messages", "before")):
         assert signature not in str(call(efb, token, tool, **{name: URL + target}).content)
     call(efb, token, "search_messages", query=URL + target)
+    call(efb, token, URL + target)  # a tool by that name does not exist, which the SDK logs
     own = ("httpcore", "httpx", "mcp.client")  # the test's side
     lines = [record.getMessage() for record in caplog.records if not record.name.startswith(own)]
     assert not [line for line in lines if signature in line or token in line]

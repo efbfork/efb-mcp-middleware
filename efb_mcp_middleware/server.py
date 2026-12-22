@@ -81,11 +81,12 @@ logging.getLogger(TransportSecurityMiddleware.__module__).addFilter(shortened)
 
 def without_key(record: logging.LogRecord) -> bool:
     """Drops the lines with a key: at DEBUG, sse_starlette logs each answer and peewee each value an agent asks for.
-    uvicorn's request log is off here, but another server in the EFB process can turn it on for both."""
+    The SDK logs the name of a tool that does not exist. uvicorn's request log is off here, but another server in the
+    EFB process can turn it on for both."""
     return not KEY.search(record.getMessage())
 
 
-for name in ("sse_starlette.sse", "peewee", "uvicorn.access"):
+for name in ("sse_starlette.sse", "peewee", "uvicorn.access", "mcp.server.mcpserver.server"):
     logging.getLogger(name).addFilter(without_key)
 
 
