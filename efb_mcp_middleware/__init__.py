@@ -71,6 +71,10 @@ class McpBridgeMiddleware(Middleware):
             add_command(coordinator.master.bot_manager, Command(tokens, reader.tz, config["public_host"]))
         except Exception as error:  # noqa: BLE001 - ETM's internals; without them the bridge still serves the tokens it has
             log.error("MCP bridge: no /mcp command in Telegram: %s: %s", type(error).__name__, error)
-        app = http_app(build(reader, sender, Media(reader)), tokens.accepts, config["public_host"], verify)
+        # A unix socket has no URL of its own; this is the one it is called by through curl or an ssh forward.
+        local = "127.0.0.1:8766" if listen.startswith("unix:") else listen
+        url = f"https://{config['public_host']}" if config["public_host"] else f"http://{local}"
+        server = build(reader, sender, Media(reader, url=url))
+        app = http_app(server, tokens.accepts, config["public_host"], verify)
         if serve(app, listen):
             log.info("MCP bridge: starting on %s", listen if listen.startswith("unix:") else f"http://{listen}/mcp")

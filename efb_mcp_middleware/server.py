@@ -1,5 +1,5 @@
-"""The MCP server: eight tools over Streamable HTTP on a local port or unix socket, behind the bearer tokens managed with
-/mcp or, if configured, a Cloudflare Access token."""
+"""The MCP server: eight tools over Streamable HTTP, and the files of messages to download, on a local port or unix
+socket, behind the bearer tokens managed with /mcp or, if configured, a Cloudflare Access token."""
 
 from __future__ import annotations
 
@@ -16,11 +16,12 @@ import jwt
 import uvicorn
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.server.transport_security import TransportSecuritySettings
+from mcp.server.transport_security import TransportSecurityMiddleware, TransportSecuritySettings
 from pydantic import Field
-from starlette.responses import PlainTextResponse
+from starlette.requests import Request
+from starlette.responses import PlainTextResponse, Response, StreamingResponse
 
-from .media import Media
+from .media import Media, Unavailable
 from .read import Reader
 from .send import Sender, SendError
 
@@ -47,6 +48,9 @@ From = Annotated[str | None, Field(alias="from", description='"me", "others" or 
 # Tool calls running at once. Each holds one of ETM's database connections (8 by default) while it reads, and
 # forwarding needs the rest.
 CONCURRENT_CALLS = 3
+CHUNK = 256 * 1024  # bytes of a download held at once
+# On every answer about a file. A proxy that kept one would serve it without the token check.
+FILE_HEADERS = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
 
 
 def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
@@ -145,10 +149,35 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
 
     @tool
     def get_media(message: str, max_side: Annotated[int, Field(ge=64, le=2048)] = 1024) -> list:
-        """The picture of a photo, sticker or animation message (its first frame), shrunk to fit max_side; for
-        other kinds only a description. A picture that never reached Telegram (the text says its
+        """The picture of a photo, sticker, animation (its first frame) or picture file, shrunk to fit max_side; for
+        other kinds only a description. The description of any file has its size and the url of the original: GET it
+        with the same Authorization header as this server. A picture that never reached Telegram (the text says its
         download failed) comes from a backup server, if it is stored there."""
         return media.get(message, max_side)
+
+    @server.custom_route("/media/{message}", methods=["GET"])
+    async def download(request: Request) -> Response:
+        """The original file of a message, read and sent piece by piece. Its type is not told here, so that a browser
+        never opens what somebody sent."""
+
+        def opened():
+            with calls:  # not while the file is sent: that needs no database connection
+                return media.open(request.path_params["message"])
+
+        try:
+            source, size = await anyio.to_thread.run_sync(opened)
+        except ValueError as error:
+            return PlainTextResponse(str(error), 404, headers=FILE_HEADERS)
+        except Unavailable as error:
+            return PlainTextResponse(str(error), error.status, headers=FILE_HEADERS)
+
+        async def pieces():
+            with source:
+                while request.method != "HEAD" and (piece := await anyio.to_thread.run_sync(source.read, CHUNK)):
+                    yield piece
+
+        headers = {**FILE_HEADERS, **({"Content-Length": size} if size else {})}
+        return StreamingResponse(pieces(), headers=headers, media_type="application/octet-stream")
 
     @tool
     def send_message(
@@ -186,15 +215,15 @@ def access_verifier(team: str, aud: str, emails: list[str]):
 
 
 def http_app(server: MCPServer, verify_token, public_host: str | None = None, verify_access=None):
-    """The server's ASGI app at /mcp; every HTTP request must carry ``Authorization: Bearer <token>`` with a token
-    ``verify_token`` accepts at that moment, or, if ``verify_access`` is given, a ``Cf-Access-Jwt-Assertion`` it
-    accepts. ``public_host`` is a further Host (and, over https, Origin) to allow, the name a reverse proxy or tunnel
-    forwards."""
+    """The server's ASGI app, with /mcp and /media/<message id>; every HTTP request must carry
+    ``Authorization: Bearer <token>`` with a token ``verify_token`` accepts at that moment, or, if ``verify_access`` is
+    given, a ``Cf-Access-Jwt-Assertion`` it accepts. ``public_host`` is a further Host (and, over https, Origin) to
+    allow, the name a reverse proxy or tunnel forwards."""
     hosts = [*LOCAL, public_host] if public_host else LOCAL
     origins = [f"http://{host}" for host in LOCAL] + ([f"https://{public_host}"] if public_host else [])
-    app = server.streamable_http_app(
-        transport_security=TransportSecuritySettings(allowed_hosts=hosts, allowed_origins=origins)
-    )
+    security = TransportSecuritySettings(allowed_hosts=hosts, allowed_origins=origins)
+    app = server.streamable_http_app(transport_security=security)
+    hosts_check = TransportSecurityMiddleware(security)  # the SDK applies it to /mcp only
     if verify_access and not access_log.isEnabledFor(logging.INFO):
         # EFB's default logging drops INFO: write the "Access user" line to stderr ourselves, only then, so that
         # under --verbose or a logging config that enables it the line is not written twice.
@@ -217,6 +246,8 @@ def http_app(server: MCPServer, verify_token, public_host: str | None = None, ve
                 return await deny(scope, receive, send)
             if claims:
                 access_log.info("Access user %s: %s", claims.get("email"), scope["method"])
+            if refusal := await hosts_check.validate_request(Request(scope)):
+                return await refusal(scope, receive, send)
         await app(scope, receive, send)
 
     return guarded

@@ -9,8 +9,9 @@ login.
 - Reads the messages that [EFB Telegram Master](https://github.com/Ovler-Young/efb-telegram-master) (ETM) has
   already logged, through ETM's own database connection. It keeps no copy and creates no tables.
 - Eight tools: `list_chats`, `get_chat`, `get_messages`, `search_messages`, `locate` (by Telegram link, message id,
-  slave message id or time), `get_updates`, `get_media` (photos, stickers and the first frame of animations, as
-  images) and `send_message`.
+  slave message id or time), `get_updates`, `get_media` (photos, stickers, pictures sent as files and the first frame of
+  animations, as images) and `send_message`.
+- Any file of a message (document, video, audio, voice, original picture) can be [downloaded](#download-files) over HTTP.
 - `list_chats` shows every chat in the log with the Telegram topic it is bridged to, and lists one topic group. With
   `topic_group`, `get_messages`, `search_messages` and `get_updates` read all chats of the group at once. A chat can
   also be given as the `t.me/c` link of its topic.
@@ -173,6 +174,25 @@ environment that runs EFB):
 
 Any other MCP client that can start a stdio server command connects the same way.
 
+### Download files
+
+For a message with a file, `get_media` also gives the file's type, its size in bytes and a `url`,
+`/media/<message id>` on the bridge. A GET there returns the original file, behind the same check as `/mcp`:
+
+```bash
+printf 'header = "Authorization: Bearer %s"\n' "$(cat ~/.config/efb-mcp/token)" |
+  curl -K - --fail-with-body -o file 'https://<public host>/media/<message id>'
+```
+
+- The `url` starts with `https://<public_host>` if that is set, else with the address in `listen`. For a unix socket it is
+  `http://127.0.0.1:8766`: use `curl --unix-socket /path/to/efb-mcp.sock` on the EFB host, or the forward shown above.
+- The download needs the header, so a client that cannot send it, such as claude.ai, sees only the pictures.
+- The answer is 404 for a wrong id, a chat outside `chats` or a message without a file, 410 if the file has expired or the
+  bot that holds it is gone, and 503 if it can work later. The text says which. With a local Bot API server, the first
+  request for a large file may get 503 while that server is still fetching it.
+- The type is always `application/octet-stream`; `get_media` tells the real one. Nothing is kept on the EFB host by the
+  bridge. Without a local Bot API server, Telegram gives bots only files up to 20 MB.
+
 ## Public HTTPS (Cloudflare Access)
 
 Off by default. A Cloudflare tunnel gives the bridge a public HTTPS name, with a Cloudflare Access application in front
@@ -183,7 +203,7 @@ of it. There are two ways in:
 - **A token**, for a client that can send a header. The path is made public in Access, and the bridge's own token check
   is then the only protection there.
 
-`/mcp` is one or the other. On a public path Access no longer signs requests, so OAuth does not work there.
+Each path is one or the other. On a public path Access no longer signs requests, so OAuth does not work there.
 
 For OAuth, Cloudflare Access is the OAuth server and your identity provider does the login; the bridge adds no OAuth
 server or consent page of its own. It only checks the signed `Cf-Access-Jwt-Assertion` header that Access adds to each
@@ -205,14 +225,14 @@ so the bridge writes this one line to stderr itself (the journal under systemd);
    tunnel's `Host`; there is no need for `httpHostHeader` in the tunnel.
 4. Give an OAuth client `https://<public host>/mcp`. For calls with a token, go on with the next step.
 5. First check on the EFB host that the bridge answers 401 to a request without a token. Then edit the application and
-   add the path pattern `/mcp` under Destinations > Public path overrides > Manage public paths. It covers exactly
-   `/mcp`, with every HTTP method; all other paths stay behind the login. Do not use a Bypass policy instead: it opens
-   the whole host. From outside, a request to `/mcp` without a token now gets the bridge's plain `Unauthorized` and no
-   longer Access's own answer.
+   add the path patterns `/mcp` and, for [downloads](#download-files), `/media/*` under Destinations > Public path
+   overrides > Manage public paths. They cover exactly `/mcp` and everything below `/media/`, with every HTTP method; all
+   other paths stay behind the login. Do not use a Bypass policy instead: it opens the whole host. From outside, a
+   request to either without a token now gets the bridge's plain `Unauthorized` and no longer Access's own answer.
 
 If a client on a public `/mcp` offers a sign-in, its token is missing or wrong; the sign-in cannot work there.
 
-To put `/mcp` back behind the login, remove the override. To undo everything, delete the tunnel route, the DNS record and
+To put a path back behind the login, remove its override. To undo everything, delete the tunnel route, the DNS record and
 the Access application, and remove the four settings.
 
 ## Disable and undo

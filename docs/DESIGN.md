@@ -15,7 +15,7 @@ EFB 进程
       ├─ ETM 的 bot 上的 `/mcp` 命令：管理员新建、更换、撤销 token
       └─ MCP server 线程（asyncio，Streamable HTTP，127.0.0.1:<port>/mcp 或 unix socket，Bearer token（可以有多个）；可选再收 Cloudflare Access 的 JWT）
            ├─ 读：ETM 的模型和连接（`efb_telegram_master.db` 的 `database`），只做查询
-           ├─ 看图：ETM 的 bot_manager.get_file；没发到 Telegram 的图从备份服务器下载
+           ├─ 看图和下载文件（`/media/<消息 ID>`）：ETM 的 bot_manager.get_file；没发到 Telegram 的图从备份服务器下载
            └─ 发：coordinator.send_message → slave，再回显到 master
 ```
 
@@ -84,13 +84,24 @@ ID 约定：
 | `search_messages` | `query`、`chat?`、`from?`、`since?`、`until?`（时间或消息 ID）、`limit=30`、`topic_group?` | 命中的消息，从新到旧；不给时间范围时只搜最近 7 天。带 `has_more` 和翻页游标 |
 | `locate` | `ref`、`chat?`、`context=10` | 定位到的消息，加上前后各 `context` 条 |
 | `get_updates` | `since`（游标或时间）、`chats?`、`topic_group?` | 各聊天从 `since` 起的新消息（含合并消息后来追加的子消息），以及新的游标。一次最多约 100 条，`has_more` 为真就用返回的游标再调一次 |
-| `get_media` | `message`、`max_side=1024` | 图片或贴纸：MCP `ImageContent`，按 `max_side` 缩放，GIF 取第一帧；其他类型只给元数据。没发到 Telegram 的图从备份服务器取，没存就说明没存；合并消息不带 `#n` 时逐张返回 |
+| `get_media` | `message`、`max_side=1024` | 图片或贴纸（包括当文件发的图片和 GIF）：MCP `ImageContent`，按 `max_side` 缩放，GIF 取第一帧；其他类型只给元数据。有文件的消息都带类型、大小和下载地址。没发到 Telegram 的图从备份服务器取，没存就说明没存；合并消息不带 `#n` 时逐张返回 |
 | `send_message` | `chat`、`text?`、`image?`（base64 或本机路径）、`reply_to?` | 发送结果、新消息 ID |
 
 同时给聊天和话题组时，聊天必须在这个组里。话题组按聊天现在所在的话题算，`chats` 配置之外的聊天不会出现在组里。
 
 按话题组翻页和单个聊天一样，按（时间, `master_msg_id`）排序。索引只在单个聊天内有这个顺序，跨聊天时 PostgreSQL 要把范围内的行全读出来再排序：
 最忙的组 30 天约 8.3 万行，只排 ID 也要 8.7 秒。所以从起点先读 1 小时，不够一批就把范围加倍，直到够一批或到 30 天为止；实测第一页 0.12 秒。
+
+**下载原文件**：`GET /media/<消息 ID>` 返回消息的原文件，和 `/mcp` 用同一个检查（token 或 Access，再加 Host），`get_media` 给出完整地址。
+不走 MCP 结果，是因为 base64 会让文件大三分之一，而且客户端对一次结果的大小有限制。
+
+- 路径里只能是消息 ID，`#n` 和 `.jpg` 之类的后缀都是 404：Cloudflare 默认按后缀缓存，缓存下来的文件会绕过检查。关于文件的回答都带 `Cache-Control: private, no-store`。
+- 类型一律是 `application/octet-stream`，免得浏览器直接打开别人发来的网页或脚本；真正的类型看 `get_media`。
+- 边读边发，每次 256 KB，不在磁盘上留副本。查到文件后就归还数据库连接和 `CONCURRENT_CALLS` 的名额，发送时都不占用。
+- 失败时说明原因：没有这条消息、聊天不可读或没有文件是 404，文件过期或持有它的 bot 已不在是 410，可以稍后再试的是 503。
+  本地 Bot API 服务器要把整个文件取完才回答，大文件第一次可能超过 ETM 的 15 秒超时（生产环境上 87 MB 的文件遇到过，158 MB 的用了 12 秒），再试就好。
+- 文件的 URL 和本地路径里有 bot token，不写进任何回答和本插件的日志。
+- 当文件发的图片按 ETM 记的种类（Image、Animation）或 MIME 类型认，因为不少行没有 MIME 类型。它们的内容不可信，所以 Pillow 只认几种常见格式（遇到 EPS 它会去运行 Ghostscript）。
 
 `locate` 的 `ref` 可以是以下几种：
 - Telegram 链接：`t.me/c/<id>/<msg>` 或 `t.me/c/<id>/<topic>/<msg>`，换算成 `-100<id>.<msg>`（只有 `-100` 开头的超级群才有这种链接）；
@@ -186,7 +197,7 @@ socket 文件（路径上若是别的文件则报错，不删）。token 和 Hos
 
 公网 HTTPS（可选，默认关）：隧道加 Cloudflare Access，每个路径二选一：留在 Access 后面用 OAuth 登录，或者在 Access 里设成公开、带 token 直接调用。
 
-直接调用：在 Access 应用的 destination 上给 `/mcp` 加公开路径（public path override）。这个路径从此不经过登录，桥自己的 token 检查是唯一的保护，所以加之前要先确认桥对没有
+直接调用：在 Access 应用的 destination 上给 `/mcp` 加公开路径（public path override），要下载文件就再加 `/media/*`。这些路径从此不经过登录，桥自己的 token 检查是唯一的保护，所以加之前要先确认桥对没有
 token 的请求回 401。其他路径仍在登录后面；不要用 Bypass 策略，它会放开整个域名。公开路径上 Access 不再签发 JWT，所以 OAuth 在那里用不了。
 
 OAuth：Cloudflare Access 做 OAuth 服务器（Managed OAuth）和登录，桥不写 OAuth 服务器、不发 OAuth token、没有授权页，
@@ -209,14 +220,15 @@ OAuth：Cloudflare Access 做 OAuth 服务器（Managed OAuth）和登录，桥�
 
 ## 7. 不做的事
 
-- 不另存消息，也不另存媒体。ETM 没记下的消息（例如 ETM 上线前的），这里也查不到。
+- 不另存消息，也不另存媒体，下载的文件只是转发。ETM 没记下的消息（例如 ETM 上线前的），这里也查不到。
 - 不做语音转文字、OCR，也不调用任何模型。图片交给 Agent 自己看。
 - 不分权限：每个 token 和每个 Access 登录能做的事都一样。多个 token 只是为了能单独更换和撤销。
 
 ## 8. 风险
 
 - **数据库压力**：所有查询都带 `LIMIT` 和时间范围，并且走 ETM 的连接，跟转发共用一个连接池。慢查询的处理见 §3。
-- **file_id 失效**：Telegram 的 `file_id` 和发出它的 bot 绑定，所以用 `file_bot_id` 去取；取不到时返回“图片已不可取”，不报错。
+- **file_id 失效**：Telegram 的 `file_id` 和发出它的 bot 绑定，所以用 `file_bot_id` 去取；取不到时 `get_media` 照样返回描述，并写明原因（过期、bot 已不在、稍后再试）。
+- **下载的带宽和内存**：同时下载的数量不限，每个下载在内存里只有一小块。要看的图片会整个读进内存再缩小。
 - **隐私**：Agent 能读到 `chats` 范围内的所有内容，包括私聊。需要的话把 `chats` 收窄到群。
 
 ## 9. 测试

@@ -2,6 +2,7 @@
 
 import base64
 import datetime
+import functools
 import io
 import json
 import logging
@@ -12,8 +13,11 @@ import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
+import tracemalloc
 import types
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import anyio
@@ -23,11 +27,14 @@ import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from efb_telegram_master.db import MsgLog, MsgLogMember, SlaveChatInfo, TopicAssoc, database
+from efb_telegram_master.outbound import RequiredSenderUnavailableError
 from mcp import Client
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from peewee import SqliteDatabase
 from PIL import Image
+from playhouse.pool import PooledSqliteDatabase
+from telegram.error import BadRequest
 
 from efb_mcp_middleware import media
 from efb_mcp_middleware.media import Media
@@ -54,7 +61,8 @@ def accepts(token):
 
 
 class FakeBotManager:
-    """Serves each file id from a local file, as a local Bot API server does, or fails for unknown ids."""
+    """Serves each file id from a local file, as a local Bot API server does, or from a URL, and fails for unknown ids
+    or with the error given instead of a file."""
 
     def __init__(self, files):
         self.files, self.asked = files, []
@@ -62,15 +70,19 @@ class FakeBotManager:
     def get_file(self, file_id, *, sender_bot_id=None):
         self.asked.append((file_id, sender_bot_id))
         if file_id not in self.files:
-            raise RuntimeError("Bad Request: wrong file_id")
-        return types.SimpleNamespace(file_path=str(self.files[file_id]))
+            raise BadRequest("Wrong file_id or the file is temporarily unavailable")
+        file = self.files[file_id]
+        if isinstance(file, Exception):
+            raise file
+        size = file.stat().st_size if isinstance(file, Path) and file.exists() else None
+        return types.SimpleNamespace(file_path=str(file), file_size=size)
 
 
 def now():
     return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
 
 
-def add(master_id, text, minutes_ago, media_type="Text", file_id=None, mime=None, misc=None, who="10001"):
+def add(master_id, text, minutes_ago, media_type="Text", file_id=None, mime=None, misc=None, who="10001", kind=None):
     MsgLog.create(
         master_msg_id=master_id,
         slave_message_id=f"s{master_id}",
@@ -80,7 +92,7 @@ def add(master_id, text, minutes_ago, media_type="Text", file_id=None, mime=None
         media_type=media_type,
         mime=mime,
         file_id=file_id,
-        msg_type="Image" if file_id else "Text",
+        msg_type=kind or ("Image" if file_id else "Text"),
         pickle=misc and pickle.dumps(misc),
         sent_to="blueset.telegram",
         time=now() - datetime.timedelta(minutes=minutes_ago),
@@ -105,13 +117,16 @@ def bot(tmp_path):
     )
     add("-1001.1", "hello world", 30)
     add("-1001.2", "a photo", 20, "Photo", "photo-id", "image/jpeg", {"file_bot_id": "777"})
-    add("-1001.3", "", 10, "Document", "doc-id", "application/pdf")
+    add("-1001.3", "", 10, "Document", "doc-id", "application/pdf", kind="File")
+    pdf = tmp_path / "file_7.pdf"
+    pdf.write_bytes(b"%PDF-1.7 " + bytes(range(256)) * 9)
     gif = tmp_path / "anim.gif"
     red, blue = Image.new("RGB", (40, 20), "red"), Image.new("RGB", (40, 20), "blue")
     red.save(gif, "GIF", save_all=True, append_images=[blue])
     add("-1001.4", "", 5, "Animation", "gif-id", "image/gif")
     add("-1001.5", "", 4, "Photo", "expired-id", "image/jpeg")
-    yield FakeBotManager({"photo-id": picture(tmp_path / "big.png", (2000, 1000), "green"), "gif-id": gif})
+    big = picture(tmp_path / "big.png", (2000, 1000), "green")
+    yield FakeBotManager({"photo-id": big, "gif-id": gif, "doc-id": pdf})
     database.close()
 
 
@@ -171,6 +186,8 @@ def test_each_tool_answers_in_its_shape(bot):
         "id": "-1001.3",
         "type": "Document",
         "mime": "application/pdf",
+        "size": 2313,
+        "url": "http://127.0.0.1:8766/media/-1001.3",
     }
 
 
@@ -221,11 +238,37 @@ def test_an_unavailable_file_is_described_and_its_url_never_shown(bot, monkeypat
 
     monkeypatch.setattr(media.urllib.request, "urlopen", fail)
     server = server_for(bot)
-    for message in ("-1001.2", "-1001.5"):  # a failed download; a file id Telegram no longer knows
+    for message, reason in (("-1001.2", "try again later"), ("-1001.5", "may have expired")):
         result = call(server, "get_media", {"message": message})
-        assert "can no longer be fetched" in answer(result)["error"]
+        assert reason in answer(result)["error"]
         assert TOKEN not in result.content[0].text
     assert TOKEN not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("fmt", "mime", "kind"),
+    [
+        ("JPEG", "image/jpeg", "Image"),
+        ("PNG", None, "Image"),
+        ("GIF", "image/gif", "Animation"),
+        ("PNG", "image/png", "File"),
+    ],
+)
+def test_get_media_shows_a_picture_sent_as_a_file(bot, tmp_path, fmt, mime, kind):
+    frames = {"save_all": True, "append_images": [Image.new("RGB", (600, 300), "red")]} if fmt == "GIF" else {}
+    bot.files["file-id"] = picture(tmp_path / "file", (600, 300), "blue", fmt, **frames)
+    add("-1001.6", "", 3, "Document", "file-id", mime, kind=kind)
+    image, about = colors(call(server_for(bot), "get_media", {"message": "-1001.6", "max_side": 64}).content)
+    assert image == "blue"
+    assert (about["type"], about["size"]) == ("Document", bot.files["file-id"].stat().st_size)
+
+
+def test_a_picture_file_that_cannot_be_shown_can_still_be_downloaded(bot, tmp_path):
+    bot.files["file-id"] = tmp_path / "file"
+    bot.files["file-id"].write_text("in a format nothing here reads")
+    add("-1001.6", "", 3, "Document", "file-id", "image/heic", kind="File")
+    about = answer(call(server_for(bot), "get_media", {"message": "-1001.6"}))
+    assert "cannot be shown" in about["error"] and about["url"].endswith("/media/-1001.6")
 
 
 def stored(path):
@@ -275,7 +318,9 @@ def test_get_media_gives_each_stored_picture_of_a_merged_message(bot, tmp_path):
     def about(n, md5, **error):
         return {"id": f"-1001.7#{n}", "type": "Photo", "mime": None, "md5": md5, **error}
 
-    photo = {"type": "Photo", "mime": "image/jpeg"}
+    size = bot.files["photo-id"].stat().st_size
+    url = "http://127.0.0.1:8766/media/-1001.7"
+    photo = {"type": "Photo", "mime": "image/jpeg", "size": size, "url": url}
     failed = about(3, "gone", error="the picture cannot be fetched from the backup server")
     absent = about(
         4, "never-kept", error="not stored: the picture never reached Telegram and the backup server has no copy"
@@ -321,6 +366,115 @@ def test_http_needs_the_token_and_a_local_host(bot):
         assert anyio.run(over_http) == TOOLS
     finally:
         running.should_exit = True
+
+
+@pytest.fixture
+def bridge(bot):
+    """The running bridge: ``get`` a path of it, with the token unless told otherwise."""
+    port = free_port()
+    reader = Reader()
+    media_of_bot = Media(reader, bot, f"http://127.0.0.1:{port}")
+    server = build(reader, Sender(), media_of_bot)
+    running = serve(http_app(server, accepts), f"127.0.0.1:{port}")
+    wait_started(running)
+
+    def get(path, token=TOKEN, **headers):
+        return httpx.get(f"{media_of_bot.url}{path}", headers={"Authorization": f"Bearer {token}", **headers})
+
+    yield types.SimpleNamespace(get=get, url=media_of_bot.url, server=server, reader=reader)
+    running.should_exit = True
+
+
+@pytest.fixture
+def telegram_files(tmp_path):
+    """Telegram's file server, with the bot's token in each URL, as it has it."""
+    folder = tmp_path / "served" / f"bot{TOKEN}"
+    folder.mkdir(parents=True)
+
+    class Quiet(SimpleHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(folder.parent)))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield folder, f"http://127.0.0.1:{server.server_port}/bot{TOKEN}"
+    server.shutdown()
+    server.server_close()
+
+
+def test_a_file_is_downloaded_as_it_is_from_the_url_get_media_gives(bot, bridge, telegram_files, caplog):
+    folder, address = telegram_files
+    video = os.urandom(700_000)
+    (folder / "video.mp4").write_bytes(video)
+    bot.files["video-id"] = f"{address}/video.mp4"
+    add("-1001.6", "", 3, "Video", "video-id", "video/mp4", kind="Video")
+    with caplog.at_level(logging.DEBUG):
+        for message, content in (("-1001.3", bot.files["doc-id"].read_bytes()), ("-1001.6", video)):
+            about = answer(call(bridge.server, "get_media", {"message": message}))
+            path = about["url"].removeprefix(bridge.url)
+            got = bridge.get(path)
+            assert (got.status_code, got.content) == (200, content)
+            assert got.headers["content-length"] == str(len(content))
+            assert got.headers["cache-control"] == "private, no-store"
+            assert got.headers["content-type"] == "application/octet-stream"
+            assert httpx.get(about["url"]).status_code == bridge.get(path, token="wrong").status_code == 401
+            assert bridge.get(path, Host="evil.example").status_code == 421
+            head = httpx.head(about["url"], headers={"Authorization": f"Bearer {TOKEN}"})
+            assert (head.headers["content-length"], head.content) == (str(len(content)), b"")
+    for secret in (TOKEN, str(bot.files["doc-id"])):
+        assert secret not in "".join(r.getMessage() for r in caplog.records if r.name.startswith("efb_mcp"))
+
+
+def test_a_download_that_is_refused_says_why(bot, bridge):
+    bridge.reader.chats = [QQ]
+    add("-1002.1", "", 3, "Document", "doc-id", "application/pdf", kind="File")
+    MsgLog.update(slave_origin_uid="milkice.qq private_2").where(MsgLog.master_msg_id == "-1002.1").execute()
+    bot.files["gone-id"] = RequiredSenderUnavailableError("Saved media acquisition bot is unavailable.")
+    bot.files["slow-id"] = TimeoutError(f"https://api.telegram.org/bot{TOKEN}/getFile")
+    bot.files["lost-id"] = Path(__file__).parent / TOKEN  # deleted between Telegram's answer and the read
+    for n, name in ((6, "gone-id"), (7, "slow-id"), (8, "lost-id")):
+        add(f"-1001.{n}", "", 3, "Document", name, "application/pdf", kind="File")
+    for message, status, reason in (
+        ("-1001.3.jpg", 404, "Not a message id"),
+        ("-1001.3%231", 404, "Not a message id"),
+        ("-1001.3%20", 404, "Not a message id"),
+        ("%2e%2e%2fmcp", 404, ""),
+        ("-1001.999", 404, "No message"),
+        ("-1002.1", 404, "No message"),
+        ("-1001.1", 404, "has no file"),
+        ("-1001.5", 410, "may have expired"),
+        ("-1001.6", 410, "bot that holds the file is gone"),
+        ("-1001.7", 503, "try again later"),
+        ("-1001.8", 503, "try again later"),
+    ):
+        got = bridge.get(f"/media/{message}")
+        assert (got.status_code, reason in got.text) == (status, True), (message, got.status_code, got.text)
+        assert TOKEN not in got.text
+        assert not reason or got.headers["cache-control"] == "private, no-store"
+
+
+def test_a_large_file_is_sent_in_pieces_without_a_database_connection(bot, bridge, tmp_path):
+    size = 64 * 1024 * 1024
+    bot.files["doc-id"] = tmp_path / "large.bin"
+    with bot.files["doc-id"].open("wb") as file:
+        file.truncate(size)
+    database.close()
+    # One connection for everybody: a second user fails at once while a first one keeps it.
+    database.initialize(PooledSqliteDatabase(str(tmp_path / "tgdata.db"), max_connections=1, check_same_thread=False))
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    tracemalloc.start()
+    try:
+        with httpx.stream("GET", f"{bridge.url}/media/-1001.3", headers=headers) as got:
+            pieces = got.iter_bytes()
+            received = len(next(pieces))
+            chats = call(bridge.server, "list_chats", {})  # while the rest of the file waits
+            assert not chats.is_error, chats.content
+            received += sum(map(len, pieces))
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert received == size
+    assert peak < 16 * 1024 * 1024
 
 
 TEAM, AUD, PUBLIC = "team.example.com", "aud-tag", "efb.example.org"
