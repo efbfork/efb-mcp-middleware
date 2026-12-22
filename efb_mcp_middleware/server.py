@@ -223,8 +223,9 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         other kinds only a description. The description of any file has its size and a url of the file, to GET as it
         is, for example with curl, or to give to the user to open. With a key in it, the url needs no header and works
         for an hour; it is private, because it opens the file for anyone who has it. If it stops working, call again.
-        A picture that never reached Telegram (the text says its download failed) comes from a backup server, if it is
-        stored there; copy then says whether its url gives the original file or a re-encoded copy of the picture."""
+        A QQ picture comes from a backup server if it is stored there, also one that never reached Telegram (the text
+        says its download failed). copy says what the url of a picture gives: the original file, a re-encoded copy, or
+        telegram: Telegram's copy, which it has usually compressed or converted."""
         request = context.request_context.request
         return media.get(message, max_side, request and request.scope.get("media_key"))
 

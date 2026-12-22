@@ -16,7 +16,7 @@ EFB 进程
       └─ MCP server 线程（asyncio，Streamable HTTP，127.0.0.1:<port>/mcp 或 unix socket，Bearer token（可以有多个）或 OAuth 登录；可选再收 Cloudflare Access 的 JWT）
            ├─ OAuth 登录：SDK 的授权服务器路由，加上自己的存储和批准页
            ├─ 读：ETM 的模型和连接（`efb_telegram_master.db` 的 `database`），只做查询
-           ├─ 看图和下载文件（`/media/<消息 ID>`）：ETM 的 bot_manager.get_file；没发到 Telegram 的图从备份服务器下载
+           ├─ 看图和下载文件（`/media/<消息 ID>`）：ETM 的 bot_manager.get_file；QQ 图片先从备份服务器下载
            └─ 发：coordinator.send_message → slave，再回显到 master
 ```
 
@@ -64,6 +64,12 @@ EFB 进程
   `url` 是备份服务器上的地址，服务器上没有这张图时不写。只有 `get_media` 和 `/media` 读它，ETM 不用它。
   地址是 `<基地址>/<2 位>/<2 位>/<原图的 MD5>`。基地址取往那里上传图片的 `qqimg.fallback` 中间件 `config.yaml` 里的
   `server_base_url`，只记这一处，启动时读；读不到就不从备份服务器取任何图，EFB 照常运行。
+- **Telegram 里也有的 QQ 图片**：Telegram 会压缩照片、转换 GIF 和贴纸，下载失败的只有一张灰图，所以先找备份服务器上的那份。
+  MD5 查同一个中间件的 `qqimg.fallback/queue.sqlite`：表 `image_sighting`，按 `chat_module_id`、`chat_uid`（合起来是 `slave_origin_uid`）和
+  `msg_uid`（即 `slave_message_id`；合并消息的这一列就是第一条子消息的 ID，Telegram 的图也只属于它）查 `md5`。
+  - 这是别的插件的私有表，它在转发消息的路上写。所以只读打开、查完就关、最多等 0.5 秒；读会挡住写，所以指定用索引，没有索引就报错而不是扫全表。
+  - 文件、表、记录缺失或被锁住，服务器没有这张图或 10 秒内不回答，都改用 Telegram 的那份，只记日志。
+  - 一条消息查到几个不同的 MD5 时分不清是哪张，也用 Telegram 的。微信图片和不是图片的文件不查。
 
 这是一个独立插件，不改 ETM，也不依赖 digest 插件。展开合并消息、拼链接卡片、查作者名这几段在本插件里自己实现，
 可以参考 digest 插件的 `rows.py`。
@@ -87,7 +93,7 @@ ID 约定：
 | `search_messages` | `query`、`chat?`、`from?`、`since?`、`until?`（时间或消息 ID）、`limit=30`、`topic_group?` | 命中的消息，从新到旧；不给时间范围时只搜最近 7 天。带 `has_more` 和翻页游标 |
 | `locate` | `ref`、`chat?`、`context=10` | 定位到的消息，加上前后各 `context` 条 |
 | `get_updates` | `since`（游标或时间）、`chats?`、`topic_group?` | 各聊天从 `since` 起的新消息（含合并消息后来追加的子消息），以及新的游标。一次最多约 100 条，`has_more` 为真就用返回的游标再调一次 |
-| `get_media` | `message`、`max_side=1024` | 图片或贴纸（包括当文件发的图片和 GIF）：MCP `ImageContent`，按 `max_side` 缩放，GIF 取第一帧；其他类型只给元数据。有文件的消息都带类型、大小和下载链接（1 小时内有效）。没发到 Telegram 的图从备份服务器取，同样带大小和链接，并标明是原图（`original`）还是重新编码过的副本（`re-encoded`），没存就说明没存；合并消息不带 `#n` 时逐张返回 |
+| `get_media` | `message`、`max_side=1024` | 图片或贴纸（包括当文件发的图片和 GIF）：MCP `ImageContent`，按 `max_side` 缩放，GIF 取第一帧；其他类型只给元数据。有文件的消息都带类型、大小和下载链接（1 小时内有效）。QQ 图片先从备份服务器取，没发到 Telegram 的也一样，没存就说明没存。图片都用 `copy` 标明链接给的是哪一份：原图（`original`，MD5 相同）、重新编码过的副本（`re-encoded`）还是 Telegram 的（`telegram`，多半压缩或转换过）；合并消息不带 `#n` 时逐张返回 |
 | `send_message` | `chat`、`text?`、`image?`（base64 或本机路径）、`reply_to?` | 发送结果、新消息 ID |
 
 同时给聊天和话题组时，聊天必须在这个组里。话题组按聊天现在所在的话题算，`chats` 配置之外的聊天不会出现在组里。
@@ -95,7 +101,7 @@ ID 约定：
 按话题组翻页和单个聊天一样，按（时间, `master_msg_id`）排序。索引只在单个聊天内有这个顺序，跨聊天时 PostgreSQL 要把范围内的行全读出来再排序：
 最忙的组 30 天约 8.3 万行，只排 ID 也要 8.7 秒。所以从起点先读 1 小时，不够一批就把范围加倍，直到够一批或到 30 天为止；实测第一页 0.12 秒。
 
-**下载原文件**：`GET /media/<消息 ID>` 返回消息的原文件（没发到 Telegram 的图是备份服务器上的那份，合并消息里的某一张用 `?part=<n>`），和 `/mcp` 用同一个检查（token、登录或 Access，再加 Host），或者用 `get_media` 给出的带 `key` 的链接，不需要请求头。
+**下载原文件**：`GET /media/<消息 ID>` 返回消息的原文件（备份服务器上有的 QQ 图片给那一份，合并消息里没发到 Telegram 的某一张用 `?part=<n>`），和 `/mcp` 用同一个检查（token、登录或 Access，再加 Host），或者用 `get_media` 给出的带 `key` 的链接，不需要请求头。
 不走 MCP 结果，是因为 base64 会让文件大三分之一，而且客户端对一次结果的大小有限制。
 
 链接是 `/media/<消息 ID>?key=<编号>.<到期时间>.<签名>`，因为用 OAuth 登录的客户端不会把 token 交给 Agent，claude.ai 也加不了请求头。

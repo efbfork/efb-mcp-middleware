@@ -11,8 +11,9 @@ locally; the optional [Cloudflare section](#public-https-cloudflare-access) puts
 - Eight tools: `list_chats`, `get_chat`, `get_messages`, `search_messages`, `locate` (by Telegram link, message id,
   slave message id or time), `get_updates`, `get_media` (photos, stickers, pictures sent as files and the first frame of
   animations, as images) and `send_message`.
-- Any file of a message (document, video, audio, voice, original picture) can be [downloaded](#download-files) over HTTP,
-  and so can a picture that never reached Telegram, if a [backup server](#pictures-that-never-reached-telegram) has it.
+- Any file of a message (document, video, audio, voice, picture) can be [downloaded](#download-files) over HTTP. A QQ
+  picture comes from a [backup server](#original-qq-pictures) if that has it, usually as the original, even if the
+  picture never reached Telegram.
 - `list_chats` shows every chat in the log with the Telegram topic it is bridged to, and lists one topic group. With
   `topic_group`, `get_messages`, `search_messages` and `get_updates` read all chats of the group at once. A chat can
   also be given as the `t.me/c` link of its topic.
@@ -215,8 +216,8 @@ Any other MCP client that can start a stdio server command connects the same way
 ### Download files
 
 For a message with a file, `get_media` also gives the file's type, its size in bytes and a `url` on the bridge,
-`/media/<message id>?key=<key>`. A GET there returns the original file. The key takes the place of the header, so the
-link works for every client, whether it has a token or signed in with only the URL:
+`/media/<message id>?key=<key>`. A GET there returns the file. The key takes the place of the header, so the link
+works for every client, whether it has a token or signed in with only the URL:
 
 ```bash
 curl --fail-with-body -o file 'https://<public host>/media/<message id>?key=<key>'
@@ -251,14 +252,28 @@ curl --fail-with-body -o file 'https://<public host>/media/<message id>?key=<key
 - The type is always `application/octet-stream`; `get_media` tells the real one. Nothing is kept on the EFB host by the
   bridge. Without a local Bot API server, Telegram gives bots only files up to 20 MB.
 
-#### Pictures that never reached Telegram
+#### Original QQ pictures
 
-For a picture whose download failed, the message log may have the address of a copy on a backup server. `get_media` shows
-that copy and gives its `size`, a `url` on the bridge and `copy`: `original` if the file has the picture's own MD5, else
-`re-encoded`.
+Telegram compresses photos and converts GIFs and stickers, and of a QQ picture whose download failed it has only a grey
+placeholder or a text. If a backup server has the picture, `get_media` shows that file and gives its `size`, and `url`
+downloads it. For every picture, `copy` says what the `url` gives:
 
-- In a merged message each such picture has its own `url`, `/media/<message id>?part=<n>&key=<key>`. A link for one part
-  opens neither another part nor the whole message. With the header, `/media/<message id>?part=<n>` does the same.
+| `copy` | The file |
+|---|---|
+| `original` | has the MD5 of the picture in QQ |
+| `re-encoded` | the backup server's copy of the same picture, encoded again |
+| `telegram` | Telegram's copy: usually compressed or converted, for a picture sent as a file mostly unchanged. WeChat pictures always come from there |
+
+- The picture's MD5 comes from the message log or, for one that Telegram has too, from the `image_sighting` table in the
+  profile's `qqimg.fallback/queue.sqlite`, where the middleware that uploads QQ pictures notes each one. The bridge only
+  reads that table, for well under a millisecond, and never without its index, so that it does not hold up new messages.
+- If the table cannot be read within half a second, or the backup server does not have the picture or does not answer
+  within 10 seconds, you get Telegram's copy. The `url` decides this again at each download, so a file can differ from
+  what `get_media` said: compare its MD5 with `md5` if it has to be the original.
+- If the table has several pictures for one message, nothing tells which one it is, and you get Telegram's copy.
+- In a merged message each picture that never reached Telegram has its own `url`,
+  `/media/<message id>?part=<n>&key=<key>`. A link for one part opens neither another part nor the whole message. With
+  the header, `/media/<message id>?part=<n>` does the same.
 - The bridge fetches a picture only from `server_base_url` in the profile's `qqimg.fallback/config.yaml`, the settings of
   the middleware that uploads QQ pictures there, and only as `<server_base_url>/<2 hex>/<2 hex>/<32 hex>`. It follows no
   redirect and never tells the address. It reads the setting when EFB starts; without it, no picture is fetched from a

@@ -12,6 +12,7 @@ import os
 import pickle
 import shutil
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -192,6 +193,31 @@ def nas(tmp_path):
         yield types.SimpleNamespace(url=url, asked=asked, keep=functools.partial(keep, tmp_path / "nas", url))
 
 
+# The table as the qqimg.fallback middleware makes it in its queue.sqlite.
+SIGHTINGS = """CREATE TABLE image_sighting (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, md5 TEXT NOT NULL, appid TEXT NOT NULL DEFAULT '',
+    fileid TEXT NOT NULL DEFAULT '', fileid_time INTEGER, chat_module_id TEXT NOT NULL DEFAULT '',
+    chat_uid TEXT NOT NULL DEFAULT '', msg_uid TEXT NOT NULL DEFAULT '', seen_at REAL NOT NULL,
+    UNIQUE(md5, fileid, chat_module_id, chat_uid, msg_uid));
+CREATE INDEX idx_sighting_msg ON image_sighting(chat_module_id, chat_uid, msg_uid);"""
+
+
+def sighted(path, *rows):
+    """Note pictures in the queue file at ``path``, made if it is not there: (message, MD5) or with a file id too."""
+    new = not path.exists()
+    with contextlib.closing(sqlite3.connect(path)) as queue, queue:
+        if new:
+            queue.executescript(SIGHTINGS)
+        for message, md5, *fileid in rows:
+            row = (md5, *(fileid or [""]), *QQ.split(" "), f"s{message}")
+            queue.execute(
+                "INSERT INTO image_sighting (md5, fileid, chat_module_id, chat_uid, msg_uid, seen_at)"
+                " VALUES (?, ?, ?, ?, ?, 0)",
+                row,
+            )
+    return path
+
+
 def call(server, name, arguments):
     async def run():
         async with Client(server) as client:
@@ -365,10 +391,10 @@ def test_get_media_gives_the_stored_picture_of_a_message_without_one_in_telegram
     assert colors(result.content) == ["blue", {**about, "url": url, "copy": "original"}]
     assert Image.open(io.BytesIO(base64.b64decode(result.content[0].data))).size == (64, 32)
     assert bot.asked == []
-    # With a file in Telegram too, the url is that file's, and the stored picture is only shown.
+    # With a file in Telegram too, the stored picture takes its place.
     add("-1001.7", "", 2, "Photo", "photo-id", "image/jpeg", {"images": {(QQ, "s-1001.7"): copy}})
     shown = colors(call(server_for(bot, nas.url), "get_media", {"message": "-1001.7"}).content)
-    assert shown[2:] == ["blue", {"id": "-1001.7", "type": "Photo", "mime": None, "md5": copy["md5"]}]
+    assert shown == ["blue", {**about, "id": "-1001.7", "url": url.replace(".6", ".7"), "copy": "original"}]
 
 
 def test_get_media_gives_each_stored_picture_of_a_merged_message(bot, nas):
@@ -393,7 +419,7 @@ def test_get_media_gives_each_stored_picture_of_a_merged_message(bot, nas):
         return about(n, record["md5"], size=size, url=f"{url}?part={n}", copy=copy)
 
     size = bot.files["photo-id"].stat().st_size
-    photo = {"type": "Photo", "mime": "image/jpeg", "size": size, "url": url}
+    photo = {"type": "Photo", "mime": "image/jpeg", "size": size, "url": url, "copy": "telegram"}
     not_stored = "not stored: the picture never reached Telegram and the backup server has no copy"
     failed, absent = about(3, gone["md5"], error=not_stored), about(4, "never-kept", error=not_stored)
     second, sixth = kept(2, red, "red", "original"), kept(6, blue, "blue", "re-encoded")
@@ -425,6 +451,91 @@ def test_a_picture_only_on_the_backup_server_has_a_url_that_gives_it_whole(bot, 
         assert got.headers["content-type"] == "application/octet-stream"
     for path in ("-1001.7", "-1001.7?part=1", "-1001.7?part=3", "-1001.7?part=0", "-1001.7?part=x", "-1001.6?part=2"):
         assert bridge.get(f"/media/{path}").status_code == 404, path
+
+
+def test_the_backup_servers_copy_of_a_qq_picture_goes_before_telegrams(bot, nas, bridge, tmp_path):
+    original, second, smaller = png("red", (300, 200)), png("blue"), png("blue", (30, 20))
+    kept = {content: nas.keep(content)["md5"] for content in (original, second)}
+    reencoded = nas.keep(smaller, md5="0f" * 16)["md5"]
+    children = [{"origin_uid": QQ, "source_id": id, "status": "active"} for id in ("s-1001.7", "p2")]
+    merged = {"aggregate": {"children": children}, "images": {(QQ, "p2"): nas.keep(second)}}
+    add("-1001.7", "", 2, "Photo", "photo-id", "image/jpeg", merged)
+    add("-1001.8", "", 2, "Document", "photo-id", None)
+    add("-1001.9", "", 2, "Photo", "photo-id", "image/jpeg")
+    add("-1001.10", "", 2, "Photo", "photo-id", "image/jpeg")
+    MsgLog.update(slave_origin_uid="blueset.wechat group_1").where(MsgLog.master_msg_id == "-1001.10").execute()
+    bridge.media.backup = nas.url
+    bridge.media.sightings = sighted(
+        tmp_path / "queue #1.sqlite",
+        ("-1001.2", kept[original]),
+        ("-1001.2", kept[original], "file-id"),  # the same picture noted twice
+        ("-1001.3", kept[original]),
+        ("-1001.7", kept[original]),
+        ("-1001.8", reencoded),
+        ("-1001.9", kept[original]),
+        ("-1001.9", kept[second]),
+        ("-1001.10", kept[original]),
+    )
+
+    def downloads(message):
+        """What get_media shows and says of a message, and the file from the url it gives."""
+        shown, about = colors(call(bridge.server, "get_media", {"message": message}).content)
+        got = bridge.get(about["url"].removeprefix(bridge.url))
+        assert got.status_code == 200 and about["size"] == len(got.content) == int(got.headers["content-length"])
+        return shown, about["copy"], got.content
+
+    for message, color, content in (
+        ("-1001.2", "red", original),
+        ("-1001.7#1", "red", original),
+        ("-1001.7#2", "blue", second),
+    ):
+        assert downloads(message) == (color, "original", content), message
+    assert downloads("-1001.8") == ("blue", "re-encoded", smaller)
+    assert bot.asked == []
+    # Two pictures noted for one message: nothing tells which it is. And no other channel's pictures are looked up.
+    telegrams = bot.files["photo-id"].read_bytes()
+    assert downloads("-1001.9") == downloads("-1001.10") == ("green", "telegram", telegrams)
+    assert bridge.get("/media/-1001.3").content == bot.files["doc-id"].read_bytes()  # not a picture
+
+
+def test_telegrams_copy_is_given_when_the_original_cannot_be_had(bot, nas, bridge, tmp_path, monkeypatch):
+    monkeypatch.setattr(media, "BACKUP_WAIT", 0.5)
+    telegrams = bot.files["photo-id"].read_bytes()
+    kept = nas.keep(png("red"))["md5"]
+    bridge.media.sightings = queue = sighted(tmp_path / "queue.sqlite", ("-1001.2", kept))
+
+    def given(copy="telegram"):
+        started = time.monotonic()
+        about = answer(call(bridge.server, "get_media", {"message": "-1001.2"}))
+        got = bridge.get("/media/-1001.2")
+        assert time.monotonic() - started < 4
+        assert (got.status_code, got.content) == (200, telegrams)
+        assert about["copy"] == copy and about["size"] == len(telegrams) and "error" not in about
+
+    with socket.create_server(("127.0.0.1", 0)) as silent:  # takes the connection and never answers
+        for base in (f"http://127.0.0.1:{silent.getsockname()[1]}", f"http://127.0.0.1:{free_port()}"):
+            bridge.media.backup = base
+            given()
+    bridge.media.backup = nas.url
+    assert answer(call(bridge.server, "get_media", {"message": "-1001.2"}))["copy"] == "original"
+    asked = len(nas.asked)
+    with contextlib.closing(sqlite3.connect(queue, isolation_level=None)) as writer:
+        writer.execute("BEGIN EXCLUSIVE")
+        given()
+        writer.execute("ROLLBACK")
+        writer.execute("DROP INDEX idx_sighting_msg")  # reading the whole table would hold up its writer
+        given()
+        writer.execute("DROP TABLE image_sighting")
+        given()
+    bridge.media.sightings = tmp_path / "absent.sqlite"
+    given()
+    assert not bridge.media.sightings.exists()
+    bridge.media.sightings = sighted(tmp_path / "other.sqlite", ("-1001.1", kept))
+    given()
+    assert len(nas.asked) == asked
+    sighted(bridge.media.sightings, ("-1001.2", hashlib.md5(telegrams).hexdigest()))  # not on the server
+    given("original")
+    assert len(nas.asked) == asked + 2
 
 
 def test_only_the_backup_server_is_asked_for_a_picture_and_its_address_is_never_told(bot, nas, bridge, caplog):

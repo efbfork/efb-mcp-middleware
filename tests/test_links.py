@@ -16,7 +16,7 @@ from test_oauth import HOST, URL, browser, restart
 from test_oauth import Client as OAuthClient
 from test_oauth import efb as efb  # noqa: PLC0414 - a fixture, as are the next two
 from test_oauth import later as later  # noqa: PLC0414
-from test_server import QQ, add, file_server, keep, png
+from test_server import QQ, add, file_server, keep, png, sighted
 from test_server import bot as bot  # noqa: PLC0414
 
 from efb_mcp_middleware import server
@@ -170,6 +170,9 @@ def test_a_link_to_a_picture_on_the_backup_server_opens_only_its_part(efb, tmp_p
             f"/media/-1001.7?part=2&{part}",
         ):
             assert ask(efb, refused).status_code == 401, refused
+        # The original of a photo in Telegram, by the MD5 that the same middleware noted.
+        sighted(config.with_name("queue.sqlite"), (PHOTO, images[QQ, "p1"]["md5"]))
+        assert ask(efb, link(efb, token, PHOTO)).content == pictures[1]
 
 
 def test_a_link_lasts_an_hour(efb, later):

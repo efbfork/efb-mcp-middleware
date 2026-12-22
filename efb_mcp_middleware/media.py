@@ -1,5 +1,5 @@
-"""Files of logged messages, fetched from Telegram through ETM's bots, or from the backup server for pictures that never
-reached Telegram: pictures shrunk for an agent to look at, and any file as it is, to download."""
+"""Files of logged messages, fetched from Telegram through ETM's bots, or from the backup server for QQ pictures that it
+has: pictures shrunk for an agent to look at, and any file as it is, to download."""
 
 from __future__ import annotations
 
@@ -10,11 +10,13 @@ import logging
 import os
 import pickle
 import re
+import sqlite3
 import subprocess
 import tempfile
 import urllib.error
 import urllib.request
 from collections.abc import Callable
+from pathlib import Path
 from typing import BinaryIO
 from urllib.parse import urlsplit
 
@@ -39,6 +41,13 @@ FORMATS = ("JPEG", "PNG", "GIF", "WEBP", "BMP", "TIFF")
 BACKUP_FILE = r"/[0-9a-fA-F]{2}/[0-9a-fA-F]{2}/[0-9a-fA-F]{32}"
 NOT_STORED = "not stored: the picture never reached Telegram and the backup server has no copy"
 
+# The MD5 of a QQ message's picture, in the table where the qqimg.fallback middleware notes each one it sees. That
+# middleware writes there while a message waits, and a read holds up its write, so without the index there is no read.
+SIGHTED = """SELECT DISTINCT md5 FROM image_sighting INDEXED BY idx_sighting_msg
+    WHERE chat_module_id = ? AND chat_uid = ? AND msg_uid = ? LIMIT 2"""
+# Seconds to wait for that table, and for the backup server, before Telegram's copy is given.
+TABLE_WAIT, BACKUP_WAIT = 0.5, 10
+
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args):  # no answer may send the request on to another address
@@ -59,13 +68,21 @@ class Unavailable(Exception):
 
 class Media:
     """``url`` is where agents reach the bridge, ``backup`` the base address of the backup server's pictures; without
-    it none is fetched."""
+    it none is fetched. ``sightings`` is the SQLite file of the qqimg.fallback middleware."""
 
-    def __init__(self, reader: Reader, bot_manager=None, url: str = "http://127.0.0.1:8766", backup: str | None = None):
+    def __init__(
+        self,
+        reader: Reader,
+        bot_manager=None,
+        url: str = "http://127.0.0.1:8766",
+        backup: str | None = None,
+        sightings: Path | None = None,
+    ):
         self.reader = reader
         self._bot_manager = bot_manager
         self.url = url
         self.backup = backup
+        self.sightings = sightings
 
     @property
     def bot_manager(self):
@@ -73,8 +90,8 @@ class Media:
 
     def get(self, message: str, max_side: int = 1024, key: Callable[[str], str] | None = None) -> list:
         """The message's picture shrunk to fit ``max_side`` and a description, or only the description, which has the
-        size and download URL of a file; the same again for each picture that never reached Telegram. ``key`` makes the
-        key with which the URL needs no header."""
+        size and download URL of a file; the same again for each picture that never reached Telegram. The backup
+        server's copy of a picture goes before Telegram's. ``key`` makes the key with which the URL needs no header."""
         row_id, n = parse_message_id(message)
         with connection_scope(database):
             row = self.reader.row(row_id)
@@ -88,13 +105,26 @@ class Media:
             return stored
         if not has_file:
             return [about, *stored]
+        url = self._link(f"/media/{row.master_msg_id}", key)
+        original = self._original(row)
+        if original:
+            try:
+                with self._from_backup(original["url"], BACKUP_WAIT) as source:
+                    data = source.read()
+            except Exception as error:  # noqa: BLE001 - whatever it is, Telegram has a copy
+                log.info("MCP bridge: Telegram's copy of %s is given (%s)", message, type(error).__name__)
+            else:
+                return [*_kept(data, {**about, "mime": None, "md5": original["md5"]}, url, max_side), *stored]
         try:
             file = self._file(row)
-            about |= {"size": file.file_size, "url": self._link(f"/media/{row.master_msg_id}", key)}
+            about |= {"size": file.file_size, "url": url}
             if not _is_picture(row):
                 return [about, *stored]
             with _open(file.file_path) as source:
-                picture = _still(source.read(), max_side)
+                data = source.read()
+            same = original and hashlib.md5(data).hexdigest() == original["md5"].lower()
+            about["copy"] = "original" if same else "telegram"
+            picture = _still(data, max_side)
         except Unavailable as error:
             return [{**about, "error": str(error)}, *stored]
         except Exception as error:  # noqa: BLE001 - a broken download or a format nothing here reads
@@ -111,7 +141,8 @@ class Media:
         merged, pictures = _pictures(row)
         result = []
         for i, image in pictures.items():
-            if n not in (None, i):
+            # The Telegram file of a message, if it has one, is its first part's: get() gives the better of the two.
+            if n not in (None, i) or row.file_id and i == 1:
                 continue
             part = f"{row.master_msg_id}#{i}" if merged else message
             about = {"id": part, "type": "Photo", "mime": None, "md5": image["md5"]}
@@ -121,28 +152,21 @@ class Media:
                 try:
                     with self._from_backup(image["url"]) as source:
                         data = source.read()
-                    # The Telegram file of a message, if it has one, is its first part's, and the url given for that.
-                    if not (row.file_id and i == 1):
-                        target = f"/media/{row.master_msg_id}" + (f"?part={i}" if merged else "")
-                        copy = "original" if hashlib.md5(data).hexdigest() == image["md5"].lower() else "re-encoded"
-                        about |= {"size": len(data), "url": self._link(target, key), "copy": copy}
-                    result.append(ImageResult(data=_still(data, max_side), format="jpeg"))
-                except Exception as error:  # noqa: BLE001 - a failed download or a broken file; the others still count
+                except Exception as error:  # noqa: BLE001 - a failed download; the others still count
                     log.warning("MCP bridge: stored picture of %s not available (%s)", part, type(error).__name__)
-                    about["error"] = (
-                        "the picture cannot be shown; download the file from its url"
-                        if "url" in about
-                        else str(error)
-                        if isinstance(error, Unavailable)
-                        else "the picture cannot be fetched from the backup server"
-                    )
+                    known = isinstance(error, Unavailable)
+                    about["error"] = str(error) if known else "the picture cannot be fetched from the backup server"
+                else:
+                    target = f"/media/{row.master_msg_id}" + (f"?part={i}" if merged else "")
+                    result += _kept(data, about, self._link(target, key), max_side)
+                    continue
             result.append(about)
         return result
 
     def open(self, message: str, part: int | None = None) -> tuple[BinaryIO, str | None]:
         """The file of a message, or of part ``part`` of a merged one, to read and close, and its size in bytes if
-        known: Telegram's, or the backup server's for a picture that never reached Telegram. ``message`` is the plain
-        id only, without #n. The database connection is given back before either is asked."""
+        known: the backup server's for a picture that it has, else Telegram's. ``message`` is the plain id only, without
+        #n. The database connection is given back before either is asked."""
         if parse_message_id(message)[0] != message:
             raise ValueError(f"Not a message id: {message!r}")
         with connection_scope(database):
@@ -150,7 +174,11 @@ class Media:
         if row is None:
             raise ValueError(f"No message {message}")
         if row.file_id and part in (None, 1):
-            source = _open(self._file(row).file_path)
+            source, original = None, self._original(row)
+            if original:
+                with contextlib.suppress(Unavailable):
+                    source = self._from_backup(original["url"], BACKUP_WAIT)
+            source = source or _open(self._file(row).file_path)
         else:
             merged, pictures = _pictures(row)
             # A merged message as a whole has no picture of its own, only its parts have.
@@ -164,13 +192,36 @@ class Media:
             return source, str(os.fstat(source.fileno()).st_size)
         return source, source.headers["Content-Length"]
 
-    def _from_backup(self, address: str) -> BinaryIO:
+    def _original(self, row) -> dict | None:
+        """The MD5 and the backup server's address of the picture that Telegram has a copy of, if they are known: from
+        the message log, or for a QQ picture from the sightings, which do not tell whether the server has it."""
+        if not (self.backup and _is_picture(row)):
+            return None
+        logged = _pictures(row)[1].get(1, {})
+        if "url" in logged:
+            return logged
+        channel, _, chat = row.slave_origin_uid.partition(" ")
+        if channel != "milkice.qq" or not self.sightings:
+            return None
+        try:
+            file = f"{self.sightings.absolute().as_uri()}?mode=ro"
+            with contextlib.closing(sqlite3.connect(file, uri=True, timeout=TABLE_WAIT)) as table:
+                found = table.execute(SIGHTED, (channel, chat, row.slave_message_id)).fetchall()
+        except sqlite3.Error as error:
+            log.warning("MCP bridge: the original of %s not looked up (%s)", row.master_msg_id, error)
+            return None
+        if len(found) != 1:  # with several, nothing tells which of them this one is
+            return None
+        md5 = found[0][0]
+        return {"md5": md5, "url": f"{self.backup}/{md5[:2]}/{md5[2:4]}/{md5}"}
+
+    def _from_backup(self, address: str, wait: float = 60) -> BinaryIO:
         """The picture at the address the message log has for it, fetched only if it is one of the backup server's."""
         if not (self.backup and re.fullmatch(re.escape(self.backup) + BACKUP_FILE, address)):
             log.warning("MCP bridge: a picture's address is not on the backup server; not fetched")
             raise Unavailable("the picture's recorded address is not on the backup server, so it is not fetched", 404)
         try:
-            return _backup_server.open(address, timeout=60)
+            return _backup_server.open(address, timeout=wait)
         except Exception as error:  # noqa: BLE001 - its text may name the address, so it goes no further
             if isinstance(error, urllib.error.HTTPError) and error.code == 404:
                 raise Unavailable(NOT_STORED, 404) from None
@@ -212,6 +263,17 @@ def _pictures(row) -> tuple[bool, dict[int, dict]]:
         keys = {i: (c["origin_uid"], c["source_id"]) for i, c in children if c["status"] == "active"}
     images = misc.get("images", {})
     return bool(aggregate), {i: images[key] for i, key in keys.items() if key in images}
+
+
+def _kept(data: bytes, about: dict, url: str, max_side: int) -> list:
+    """The backup server's copy of a picture, whose MD5 ``about`` has, to look at, and its description."""
+    copy = "original" if hashlib.md5(data).hexdigest() == about["md5"].lower() else "re-encoded"
+    about = {**about, "size": len(data), "url": url, "copy": copy}
+    try:
+        return [ImageResult(data=_still(data, max_side), format="jpeg"), about]
+    except Exception as error:  # noqa: BLE001 - a broken file or a format nothing here reads
+        log.warning("MCP bridge: stored picture of %s not shown (%s)", about["id"], type(error).__name__)
+        return [{**about, "error": "the picture cannot be shown; download the file from its url"}]
 
 
 def _open(path: str) -> BinaryIO:
