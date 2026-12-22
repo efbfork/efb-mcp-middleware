@@ -394,10 +394,8 @@ def test_get_media_gives_each_stored_picture_of_a_merged_message(bot, nas):
 
     size = bot.files["photo-id"].stat().st_size
     photo = {"type": "Photo", "mime": "image/jpeg", "size": size, "url": url}
-    failed = about(3, gone["md5"], error="the picture cannot be fetched from the backup server")
-    absent = about(
-        4, "never-kept", error="not stored: the picture never reached Telegram and the backup server has no copy"
-    )
+    not_stored = "not stored: the picture never reached Telegram and the backup server has no copy"
+    failed, absent = about(3, gone["md5"], error=not_stored), about(4, "never-kept", error=not_stored)
     second, sixth = kept(2, red, "red", "original"), kept(6, blue, "blue", "re-encoded")
     every = ["green", {"id": "-1001.7", **photo}, "red", second, failed, absent, "blue", sixth]
     assert get("-1001.7") == every
@@ -466,7 +464,7 @@ def test_only_the_backup_server_is_asked_for_a_picture_and_its_address_is_never_
             refused("-1001.201", {"url": redirecting + name}, 503, "try again later")
         assert elsewhere_asked == []
         bridge.media.backup = nas.url
-        refused("-1001.202", {"url": f"{nas.url}/ab/ab/{'ab' * 16}"}, 503, "try again later")  # not there
+        refused("-1001.202", {"url": f"{nas.url}/ab/ab/{'ab' * 16}"}, 404, "not stored")
     bridge.media.backup = away = f"http://127.0.0.1:{free_port()}"
     refused("-1001.203", {"url": away + name}, 503, "try again later")
     bridge.media.backup = None

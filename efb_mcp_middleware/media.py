@@ -12,6 +12,7 @@ import pickle
 import re
 import subprocess
 import tempfile
+import urllib.error
 import urllib.request
 from collections.abc import Callable
 from typing import BinaryIO
@@ -36,6 +37,7 @@ PICTURES = {"Photo", "Sticker", "Animation", "VideoSticker"}
 FORMATS = ("JPEG", "PNG", "GIF", "WEBP", "BMP", "TIFF")
 # What follows the backup server's base address in a picture's: the file's name is the MD5 of the original.
 BACKUP_FILE = r"/[0-9a-fA-F]{2}/[0-9a-fA-F]{2}/[0-9a-fA-F]{32}"
+NOT_STORED = "not stored: the picture never reached Telegram and the backup server has no copy"
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -114,7 +116,7 @@ class Media:
             part = f"{row.master_msg_id}#{i}" if merged else message
             about = {"id": part, "type": "Photo", "mime": None, "md5": image["md5"]}
             if "url" not in image:
-                about["error"] = "not stored: the picture never reached Telegram and the backup server has no copy"
+                about["error"] = NOT_STORED
             else:
                 try:
                     with self._from_backup(image["url"]) as source:
@@ -130,6 +132,8 @@ class Media:
                     about["error"] = (
                         "the picture cannot be shown; download the file from its url"
                         if "url" in about
+                        else str(error)
+                        if isinstance(error, Unavailable)
                         else "the picture cannot be fetched from the backup server"
                     )
             result.append(about)
@@ -168,6 +172,8 @@ class Media:
         try:
             return _backup_server.open(address, timeout=60)
         except Exception as error:  # noqa: BLE001 - its text may name the address, so it goes no further
+            if isinstance(error, urllib.error.HTTPError) and error.code == 404:
+                raise Unavailable(NOT_STORED, 404) from None
             log.warning("MCP bridge: the backup server did not give a picture (%s)", type(error).__name__)
             raise Unavailable("the backup server does not give the picture now; try again later", 503) from None
 
