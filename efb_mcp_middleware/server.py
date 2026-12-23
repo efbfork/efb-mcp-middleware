@@ -225,8 +225,9 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         for an hour; it is private, because it opens the file for anyone who has it. If it stops working, call again.
         A QQ picture comes from a backup server if it is stored there, also one that never reached Telegram (the text
         says its download failed). copy says what the url of a picture gives: the original file, a re-encoded copy, or
-        telegram: Telegram's copy, which it has usually compressed or converted. In a merged message each picture has
-        its own id with #n; the id without it gives the first that Telegram has and all that never reached it."""
+        telegram: Telegram's copy, which it has usually compressed or converted. In a merged message, or one for an
+        album upload, each picture has its own id with #n; the id without it gives the first that Telegram has and all
+        that never reached it."""
         request = context.request_context.request
         return media.get(message, max_side, request and request.scope.get("media_key"))
 
