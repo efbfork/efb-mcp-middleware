@@ -13,6 +13,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor, wait
 from zoneinfo import ZoneInfo
 
+from efb_telegram_master.aggregate import member_message
 from efb_telegram_master.db import MsgLog, MsgLogMember, SlaveChatInfo, TopicAssoc, database
 from efb_telegram_master.db_runtime import connection_scope
 from ehforwarderbot import coordinator
@@ -115,6 +116,30 @@ def find_row(row_id: str, scope=None) -> MsgLog | None:
     where = (MsgLog.master_msg_id == row_id) | (MsgLog.master_msg_id_alt == row_id)
     query = MsgLog.select().where(where).order_by((MsgLog.master_msg_id == row_id).desc())
     return (query if scope is None else query.where(scope)).limit(1).first()
+
+
+def part_files(row: MsgLog, aggregate: dict) -> dict[int, MsgLog]:
+    """The Telegram files of a merged message's active parts by part number, each as the row it would have as a message
+    of its own. ETM keeps the file of a picture with its part; where it has kept none, the message's file is that of a
+    photo to which text was added, its first part."""
+    if not row.file_id:
+        return {}
+    files, kept = {}, False
+    for n, child in enumerate(aggregate["children"], 1):
+        part = member_message(child)
+        kept = kept or bool(part.file_id)
+        if part.file_id and child["status"] == "active":
+            files[n] = MsgLog(
+                master_msg_id=row.master_msg_id,
+                slave_origin_uid=child["origin_uid"],
+                slave_message_id=child["source_id"],
+                msg_type=part.type.name,
+                media_type=part.type_telegram.value,
+                mime=part.mime,
+                file_id=part.file_id,
+                sender_bot_id=part.file_bot_id,
+            )
+    return files if kept else {1: row}
 
 
 def _not_echo():
@@ -477,6 +502,7 @@ class Reader:
             return [(row.time, 0, message)]
         encoded = aggregate["confirmed_text"].encode("utf-16-le")
         spans = {(r["origin_uid"], r["source_id"]): r for r in aggregate["confirmed_ranges"]}
+        files = part_files(row, aggregate)
         items = []
         for n, child in enumerate(aggregate["children"], 1):
             uid = member_uid(child["author_uid"])
@@ -489,10 +515,9 @@ class Reader:
             text = encoded[span["start"] * 2 : span["end"] * 2].decode("utf-16-le").partition("\n")[2]
             me = uid == SELF
             sender = {"uid": uid, "name": "我" if me else child.get("author_name") or uid, "me": me}
-            photo = n == 1 and row.file_id  # a photo's caption aggregate: the photo is the first child's
-            kind = row.msg_type if photo else "Text"
+            kind = files[n].msg_type if n in files else "Text"
             message = self._message(f"{row.master_msg_id}#{n}", row, child["received_time"], sender, kind, text, None)
-            message["media"] = bool(photo)
+            message["media"] = n in files
             items.append((child["received_time"], n, message))
         return items
 
