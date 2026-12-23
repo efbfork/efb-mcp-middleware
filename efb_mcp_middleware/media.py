@@ -147,7 +147,8 @@ class Media:
         for i, image in pictures.items():
             if n not in (None, i) or i in files:  # get() gives the better of the two
                 continue
-            part = f"{row.master_msg_id}#{i}" if merged else message
+            numbered = merged or i > 1
+            part = f"{row.master_msg_id}#{i}" if numbered else message
             about = {"id": part, "type": "Photo", "mime": None, "md5": image["md5"]}
             if "url" not in image:
                 about["error"] = NOT_STORED
@@ -160,7 +161,7 @@ class Media:
                     known = isinstance(error, Unavailable)
                     about["error"] = str(error) if known else "the picture cannot be fetched from the backup server"
                 else:
-                    target = f"/media/{row.master_msg_id}" + (f"?part={i}" if merged else "")
+                    target = f"/media/{row.master_msg_id}" + (f"?part={i}" if numbered else "")
                     result += _kept(data, about, self._link(target, key), max_side)
                     continue
             result.append(about)
@@ -258,17 +259,21 @@ def _is_picture(row: MsgLog) -> bool:
 def _parts(row) -> tuple[bool, dict[int, MsgLog], dict[int, dict]]:
     """Whether the message is a merged one, and by part number (1 for a plain message) the rows of its files in Telegram
     and its pictures that never reached Telegram. The row's pickle has those as ``images``: {(chat, slave message id):
-    {"md5", "url" if the backup server has a copy}}."""
+    {"md5", "url" if the backup server has a copy}}. The pictures of an album upload that have no part of their
+    own are there as <id of the card>_<n> and are numbered after the parts; not those of a recalled card."""
     misc = pickle.loads(bytes(row.pickle)) if row.pickle else {}
     aggregate = misc.get("aggregate")
     files = {1: row} if row.file_id else {}
-    keys = {1: (row.slave_origin_uid, row.slave_message_id)}
+    parts, recalled = {1: (row.slave_origin_uid, row.slave_message_id)}, set()
     if aggregate:
         files = part_files(row, aggregate)
-        children = enumerate(aggregate["children"], 1)
-        keys = {i: (c["origin_uid"], c["source_id"]) for i, c in children if c["status"] == "active"}
+        parts = {i: (c["origin_uid"], c["source_id"]) for i, c in enumerate(aggregate["children"], 1)}
+        recalled = {(c["origin_uid"], c["source_id"]) for c in aggregate["children"] if c["status"] != "active"}
     images = misc.get("images", {})
-    return bool(aggregate), files, {i: images[key] for i, key in keys.items() if key in images}
+    pictures = {i: images[key] for i, key in parts.items() if key in images and key not in recalled}
+    others = {key: image for key, image in images.items() if key not in parts.values()}
+    others = [image for (chat, id), image in others.items() if (chat, id.rpartition("_")[0]) not in recalled]
+    return bool(aggregate), files, pictures | dict(enumerate(others, len(parts) + 1))
 
 
 def _kept(data: bytes, about: dict, url: str, max_side: int) -> list:

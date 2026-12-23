@@ -452,6 +452,33 @@ def test_get_media_gives_each_stored_picture_of_a_merged_message(bot, nas):
     assert get("-1001.7#5") == [{"id": "-1001.7#5", "type": "Text", "mime": None}]  # recalled
 
 
+@pytest.mark.parametrize("merged", [False, True])
+def test_pictures_of_an_album_upload_without_a_part_of_their_own_are_each_given_once(bot, nas, bridge, merged):
+    bridge.media.backup = nas.url
+    contents = {color: png(color, (30, 20)) for color in ("red", "green", "blue")}
+    card = "s-1001.7"  # Its first picture is in Telegram; a recalled part keeps its number and is not given.
+    children = [member("before"), member(card), member("gone", status="removed")] if merged else []
+    images = {(QQ, card): nas.keep(contents["red"]), (QQ, f"{card}_2"): nas.keep(contents["green"])}
+    images |= {(QQ, f"{card}_3"): nas.keep(contents["blue"])}
+    if merged:
+        images |= {(QQ, "gone"): {"md5": "ab" * 16}, (QQ, "gone_2"): {"md5": "cd" * 16}}
+    misc = {"images": images} | ({"aggregate": {"children": children}} if merged else {})
+    if merged:
+        add("-1001.7", "", 2, misc=misc)
+        numbers = ["#2", "#4", "#5"]
+    else:
+        add("-1001.7", "", 2, "Photo", "photo-id", "image/jpeg", misc)
+        numbers = ["", "#2", "#3"]
+    every = colors(call(bridge.server, "get_media", {"message": "-1001.7"}).content)
+    assert every[::2] == ["red", "green", "blue"]
+    assert [about["id"] for about in every[1::2]] == [f"-1001.7{number}" for number in numbers]
+    for about, content in zip(every[1::2], contents.values(), strict=True):
+        one = about["id"] if "#" in about["id"] else f"{about['id']}#1"  # The id without a number gives all of them.
+        single = colors(call(bridge.server, "get_media", {"message": one}).content)
+        assert single[1]["md5"] == about["md5"] and len(single) == 2 and about["copy"] == "original"
+        assert bridge.get(single[1]["url"].removeprefix(bridge.url)).content == content
+
+
 def test_each_picture_of_a_merged_message_is_listed_and_given_by_its_own_id(bot, nas, bridge, tmp_path):
     bot.files |= {f"{color}-id": picture(tmp_path / color, (30, 20), color) for color in ("red", "blue")}
     children = [
