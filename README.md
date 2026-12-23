@@ -271,9 +271,10 @@ downloads it. For every picture, `copy` says what the `url` gives:
   within 10 seconds, you get Telegram's copy. The `url` decides this again at each download, so a file can differ from
   what `get_media` said: compare its MD5 with `md5` if it has to be the original.
 - If the table has several pictures for one message, nothing tells which one it is, and you get Telegram's copy.
-- In a merged message each picture that never reached Telegram has its own `url`,
+- In a merged message each picture has its own id, `<message id>#<n>`, and its own `url`,
   `/media/<message id>?part=<n>&key=<key>`. A link for one part opens neither another part nor the whole message. With
-  the header, `/media/<message id>?part=<n>` does the same.
+  the header, `/media/<message id>?part=<n>` does the same. The id without `#<n>` gives the first picture that Telegram
+  has and every one that never reached it. A photo to which text was added is `#1` and has the `url` of the message.
 - The bridge fetches a picture only from `server_base_url` in the profile's `qqimg.fallback/config.yaml`, the settings of
   the middleware that uploads QQ pictures there, and only as `<server_base_url>/<2 hex>/<2 hex>/<32 hex>`. It follows no
   redirect and never tells the address. It reads the setting when EFB starts; without it, no picture is fetched from a

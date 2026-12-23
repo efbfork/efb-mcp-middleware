@@ -29,8 +29,13 @@ import httpx2
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
+from efb_telegram_master import queued_log
 from efb_telegram_master.db import MsgLog, MsgLogMember, SlaveChatInfo, TopicAssoc, database
+from efb_telegram_master.message import ETMMsg
+from efb_telegram_master.msg_type import TGMsgType
 from efb_telegram_master.outbound import RequiredSenderUnavailableError
+from ehforwarderbot.chat import ChatMember, GroupChat
+from ehforwarderbot.constants import MsgType
 from mcp import Client
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
@@ -103,6 +108,23 @@ def add(master_id, text, minutes_ago, media_type="Text", file_id=None, mime=None
         sent_to="blueset.telegram",
         time=now() - datetime.timedelta(minutes=minutes_ago),
     )
+
+
+def member(source_id, kind="Text", tg_kind="Text", file_id=None, mime=None, bot_id=None, status="active"):
+    """A part of a merged message as ETM keeps it, with the file in Telegram if the part has kept its own."""
+    group = GroupChat(module_id="milkice.qq", uid="group_1", with_self=False)
+    message = ETMMsg(type=MsgType[kind], chat=group, author=ChatMember(group, uid="10001"), uid=source_id, mime=mime)
+    message.type_telegram, message.file_id, message.file_bot_id = TGMsgType(tg_kind), file_id, bot_id
+    return {
+        "origin_uid": QQ,
+        "source_id": source_id,
+        "author_uid": "milkice.qq 10001 group_1",
+        "author_name": "Bob",
+        "snapshot": queued_log.encode(message, None),
+        "received_time": now(),
+        "reply": None,
+        "status": status,
+    }
 
 
 def picture(path, size, color, fmt="PNG", **save):
@@ -400,8 +422,7 @@ def test_get_media_gives_the_stored_picture_of_a_message_without_one_in_telegram
 def test_get_media_gives_each_stored_picture_of_a_merged_message(bot, nas):
     red, blue = nas.keep(png("red")), nas.keep(png("blue"), md5="0f" * 16)  # blue: a re-encoded copy
     gone = {"md5": "ee" * 16, "url": f"{nas.url}/ee/ee/{'ee' * 16}"}
-    children = [{"origin_uid": QQ, "source_id": f"p{n}", "status": "active"} for n in range(1, 7)]
-    children[4]["status"] = "removed"
+    children = [member(f"p{n}", status="removed" if n == 5 else "active") for n in range(1, 7)]
     images = {(QQ, "p2"): red, (QQ, "p3"): gone, (QQ, "p4"): {"md5": "never-kept"}, (QQ, "p5"): red, (QQ, "p6"): blue}
     add("-1001.7", "", 2, "Photo", "photo-id", "image/jpeg", {"aggregate": {"children": children}, "images": images})
     server = server_for(bot, nas.url)
@@ -431,12 +452,68 @@ def test_get_media_gives_each_stored_picture_of_a_merged_message(bot, nas):
     assert get("-1001.7#5") == [{"id": "-1001.7#5", "type": "Text", "mime": None}]  # recalled
 
 
+def test_each_picture_of_a_merged_message_is_listed_and_given_by_its_own_id(bot, nas, bridge, tmp_path):
+    bot.files |= {f"{color}-id": picture(tmp_path / color, (30, 20), color) for color in ("red", "blue")}
+    children = [
+        member("s-1001.7#1"),
+        member("s-1001.7#2", "Image", "Photo", "red-id", "image/jpeg"),
+        member("s-1001.7#3", "Image", "Photo", "photo-id", "image/jpeg", status="removed"),
+        member("s-1001.7#4"),
+        member("s-1001.7#5", "Animation", "Animation", "gif-id", "image/gif", "777"),
+        member("s-1001.7#6", "Image", "Photo", "blue-id", "image/jpeg"),
+    ]
+    text = "Bob: 06:31\nwords before\nwords after"
+    ranges = [
+        {"origin_uid": QQ, "source_id": f"s-1001.7#{n}", "start": start, "end": end}
+        for n, start, end in ((1, 0, 23), (2, 23, 23), (4, 23, 35), (5, 35, 35), (6, 35, 35))
+    ]
+    merged = {"children": children, "confirmed_text": text, "confirmed_ranges": ranges}
+    add("-1001.7", text, 2, "Photo", "red-id", "image/jpeg", {"aggregate": merged})
+    original = png("blue", (300, 200))
+    bridge.media.backup = nas.url
+    bridge.media.sightings = sighted(tmp_path / "queue.sqlite", ("-1001.7#6", nas.keep(original)["md5"]))
+
+    def listed(message, tool="get_messages", **arguments):
+        found = answer(call(bridge.server, tool, {"chat": QQ, **arguments}))["messages"]
+        parts = [(m, m["id"].partition("#")) for m in found]
+        return [(n, m["type"], m["text"], m.get("media", False)) for m, (id, _, n) in parts if id == message]
+
+    words = ("4", "text", "words after", False)
+    assert listed("-1001.7") == [
+        ("1", "text", "words before", False),
+        ("2", "image", "", True),
+        words,
+        ("5", "animation", "", True),
+        ("6", "image", "", True),
+    ]
+    assert listed("-1001.7", "search_messages", query="WORDS after") == [words]
+    # A photo to which text was added has its file only with the whole message: it is the first part's.
+    photo = {"aggregate": merged | {"children": [member("s-1001.7#1"), member("s-1001.7#4")]}}
+    add("-1001.8", text, 1, "Photo", "red-id", "image/jpeg", photo)
+    assert listed("-1001.8") == [("1", "image", "words before", True), ("2", "text", "words after", False)]
+
+    def given(message):
+        shown, about = colors(call(bridge.server, "get_media", {"message": message}).content)
+        got = bridge.get(about["url"].removeprefix(bridge.url))
+        assert got.status_code == 200 and about["url"].endswith(f"?part={about['id'][-1]}")
+        return shown, about["id"], about["type"], about["copy"], got.content
+
+    red, gif = (bot.files[id].read_bytes() for id in ("red-id", "gif-id"))
+    assert given("-1001.7#2") == given("-1001.7") == ("red", "-1001.7#2", "Photo", "telegram", red)
+    assert given("-1001.7#5") == ("red", "-1001.7#5", "Animation", "telegram", gif)
+    assert set(bot.asked) == {("red-id", None), ("gif-id", "777")}
+    assert given("-1001.7#6") == ("blue", "-1001.7#6", "Photo", "original", original)
+    for n in (1, 3):  # text, and a recalled picture
+        assert answer(call(bridge.server, "get_media", {"message": f"-1001.7#{n}"}))["type"] == "Text"
+        assert bridge.get(f"/media/-1001.7?part={n}").status_code == 404
+
+
 def test_a_picture_only_on_the_backup_server_has_a_url_that_gives_it_whole(bot, nas, bridge):
     bridge.media.backup = nas.url
     single, part = png("red", (300, 200)) + os.urandom(600_000), png("blue")
     unreadable = b"in a format nothing here reads"
     add("-1001.8", "[Image download failed]", 1, misc={"images": {(QQ, "s-1001.8"): nas.keep(unreadable)}})
-    children = [{"origin_uid": QQ, "source_id": f"p{n}", "status": "active"} for n in (1, 2)]
+    children = [member("p1"), member("p2")]
     images = {(QQ, "s-1001.6"): nas.keep(single)}
     add("-1001.6", "[Image download failed]", 3, misc={"images": images})
     merged = {"aggregate": {"children": children}, "images": {(QQ, "p2"): nas.keep(part)}}
@@ -457,7 +534,7 @@ def test_the_backup_servers_copy_of_a_qq_picture_goes_before_telegrams(bot, nas,
     original, second, smaller = png("red", (300, 200)), png("blue"), png("blue", (30, 20))
     kept = {content: nas.keep(content)["md5"] for content in (original, second)}
     reencoded = nas.keep(smaller, md5="0f" * 16)["md5"]
-    children = [{"origin_uid": QQ, "source_id": id, "status": "active"} for id in ("s-1001.7", "p2")]
+    children = [member("s-1001.7"), member("p2")]
     merged = {"aggregate": {"children": children}, "images": {(QQ, "p2"): nas.keep(second)}}
     add("-1001.7", "", 2, "Photo", "photo-id", "image/jpeg", merged)
     add("-1001.8", "", 2, "Document", "photo-id", None)

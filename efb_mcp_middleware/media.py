@@ -28,7 +28,7 @@ from mcp.server.mcpserver.utilities.types import Image as ImageResult
 from PIL import Image, ImageOps, UnidentifiedImageError
 from telegram.error import BadRequest, InvalidToken
 
-from .read import Reader, parse_message_id
+from .read import Reader, parse_message_id, part_files
 
 log = logging.getLogger(__name__)
 
@@ -90,23 +90,27 @@ class Media:
 
     def get(self, message: str, max_side: int = 1024, key: Callable[[str], str] | None = None) -> list:
         """The message's picture shrunk to fit ``max_side`` and a description, or only the description, which has the
-        size and download URL of a file; the same again for each picture that never reached Telegram. The backup
-        server's copy of a picture goes before Telegram's. ``key`` makes the key with which the URL needs no header."""
+        size and download URL of a file; the same again for each picture that never reached Telegram. A merged message
+        without #n gives the first of its files in Telegram. The backup server's copy of a picture goes before
+        Telegram's. ``key`` makes the key with which the URL needs no header."""
         row_id, n = parse_message_id(message)
         with connection_scope(database):
             row = self.reader.row(row_id)
             if row is None:
                 raise ValueError(f"No message {message}")
-        # In a merged message only the first part can be a photo; the parts after it are text.
-        has_file = bool(row.file_id) and n in (None, 1)
-        about = {"id": message, "type": row.media_type if has_file else "Text", "mime": row.mime if has_file else None}
+        _, files, pictures = _parts(row)
         stored = self._stored(row, message, n, max_side, key)
-        if stored and not has_file:
-            return stored
-        if not has_file:
-            return [about, *stored]
-        url = self._link(f"/media/{row.master_msg_id}", key)
-        original = self._original(row)
+        part = min(files, default=1) if n is None else n
+        file = files.get(part)
+        if file is None:
+            return stored or [{"id": message, "type": "Text", "mime": None}]
+        about = {"id": message, "type": file.media_type, "mime": file.mime}
+        target = f"/media/{row.master_msg_id}"
+        if file is not row:  # one of several files that the message can have
+            about["id"] = f"{row.master_msg_id}#{part}"
+            target += f"?part={part}"
+        url = self._link(target, key)
+        original = self._original(file, pictures.get(part, {}))
         if original:
             try:
                 with self._from_backup(original["url"], BACKUP_WAIT) as source:
@@ -116,11 +120,11 @@ class Media:
             else:
                 return [*_kept(data, {**about, "mime": None, "md5": original["md5"]}, url, max_side), *stored]
         try:
-            file = self._file(row)
-            about |= {"size": file.file_size, "url": url}
-            if not _is_picture(row):
+            given = self._file(file)
+            about |= {"size": given.file_size, "url": url}
+            if not _is_picture(file):
                 return [about, *stored]
-            with _open(file.file_path) as source:
+            with _open(given.file_path) as source:
                 data = source.read()
             same = original and hashlib.md5(data).hexdigest() == original["md5"].lower()
             about["copy"] = "original" if same else "telegram"
@@ -138,11 +142,10 @@ class Media:
 
     def _stored(self, row, message: str, n: int | None, max_side: int, key) -> list:
         """The pictures of the message, or of its part #n, that never reached Telegram, each with its description."""
-        merged, pictures = _pictures(row)
+        merged, files, pictures = _parts(row)
         result = []
         for i, image in pictures.items():
-            # The Telegram file of a message, if it has one, is its first part's: get() gives the better of the two.
-            if n not in (None, i) or row.file_id and i == 1:
+            if n not in (None, i) or i in files:  # get() gives the better of the two
                 continue
             part = f"{row.master_msg_id}#{i}" if merged else message
             about = {"id": part, "type": "Photo", "mime": None, "md5": image["md5"]}
@@ -173,15 +176,16 @@ class Media:
             row = self.reader.row(message)
         if row is None:
             raise ValueError(f"No message {message}")
-        if row.file_id and part in (None, 1):
-            source, original = None, self._original(row)
+        merged, files, pictures = _parts(row)
+        number = min(files, default=1) if part is None else part
+        if number in files:
+            source, original = None, self._original(files[number], pictures.get(number, {}))
             if original:
                 with contextlib.suppress(Unavailable):
                     source = self._from_backup(original["url"], BACKUP_WAIT)
-            source = source or _open(self._file(row).file_path)
+            source = source or _open(self._file(files[number]).file_path)
         else:
-            merged, pictures = _pictures(row)
-            # A merged message as a whole has no picture of its own, only its parts have.
+            # A merged message without a file in Telegram has no picture of its own, only its parts have.
             image = pictures.get(part if part is not None else None if merged else 1)
             if image is None:
                 raise ValueError(f"Message {message} has no file in Telegram")
@@ -192,12 +196,12 @@ class Media:
             return source, str(os.fstat(source.fileno()).st_size)
         return source, source.headers["Content-Length"]
 
-    def _original(self, row) -> dict | None:
+    def _original(self, row, logged: dict) -> dict | None:
         """The MD5 and the backup server's address of the picture that Telegram has a copy of, if they are known: from
-        the message log, or for a QQ picture from the sightings, which do not tell whether the server has it."""
+        the message log, which has ``logged`` for it, or for a QQ picture from the sightings, which do not tell whether
+        the server has it."""
         if not (self.backup and _is_picture(row)):
             return None
-        logged = _pictures(row)[1].get(1, {})
         if "url" in logged:
             return logged
         channel, _, chat = row.slave_origin_uid.partition(" ")
@@ -251,18 +255,20 @@ def _is_picture(row: MsgLog) -> bool:
     return row.media_type in PICTURES or row.media_type == "Document" and kind
 
 
-def _pictures(row) -> tuple[bool, dict[int, dict]]:
-    """Whether the message is a merged one, and its pictures that never reached Telegram by part number (1 for a plain
-    message). The row's pickle has them as ``images``: {(chat, slave message id): {"md5", "url" if the backup server
-    has a copy}}."""
+def _parts(row) -> tuple[bool, dict[int, MsgLog], dict[int, dict]]:
+    """Whether the message is a merged one, and by part number (1 for a plain message) the rows of its files in Telegram
+    and its pictures that never reached Telegram. The row's pickle has those as ``images``: {(chat, slave message id):
+    {"md5", "url" if the backup server has a copy}}."""
     misc = pickle.loads(bytes(row.pickle)) if row.pickle else {}
     aggregate = misc.get("aggregate")
+    files = {1: row} if row.file_id else {}
     keys = {1: (row.slave_origin_uid, row.slave_message_id)}
     if aggregate:
+        files = part_files(row, aggregate)
         children = enumerate(aggregate["children"], 1)
         keys = {i: (c["origin_uid"], c["source_id"]) for i, c in children if c["status"] == "active"}
     images = misc.get("images", {})
-    return bool(aggregate), {i: images[key] for i, key in keys.items() if key in images}
+    return bool(aggregate), files, {i: images[key] for i, key in keys.items() if key in images}
 
 
 def _kept(data: bytes, about: dict, url: str, max_side: int) -> list:

@@ -16,7 +16,7 @@ from test_oauth import HOST, URL, browser, restart
 from test_oauth import Client as OAuthClient
 from test_oauth import efb as efb  # noqa: PLC0414 - a fixture, as are the next two
 from test_oauth import later as later  # noqa: PLC0414
-from test_server import QQ, add, file_server, keep, png, sighted
+from test_server import QQ, add, file_server, keep, member, png, sighted
 from test_server import bot as bot  # noqa: PLC0414
 
 from efb_mcp_middleware import server
@@ -141,10 +141,10 @@ def test_a_link_to_a_picture_on_the_backup_server_opens_only_its_part(efb, tmp_p
         config.write_text(f'server_base_url: "{base}/"\n')
         restart(efb)
         images = {(QQ, f"p{n}"): keep(tmp_path / "nas", base, content) for n, content in pictures.items()}
-        children = [{"origin_uid": QQ, "source_id": f"p{n}", "status": "active"} for n in pictures]
+        children = [member(f"p{n}") for n in pictures]
         add("-1001.7", "", 3, misc={"aggregate": {"children": children}, "images": images})
         # A photo in Telegram with a second picture that is not: the whole message has a url, the photo's.
-        children = [{"origin_uid": QQ, "source_id": source, "status": "active"} for source in ("p9", "p2")]
+        children = [member("p9"), member("p2")]
         misc = {"aggregate": {"children": children}, "images": images}
         add("-1001.8", "", 2, "Photo", "photo-id", "image/jpeg", misc)
         token = efb.token("/mcp new")
