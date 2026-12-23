@@ -419,6 +419,14 @@ def test_get_media_gives_the_stored_picture_of_a_message_without_one_in_telegram
     assert shown == ["blue", {**about, "id": "-1001.7", "url": url.replace(".6", ".7"), "copy": "original"}]
 
 
+def test_get_media_calls_a_stored_video_a_video(bot, nas):
+    contents = png("red"), b"\0\0\0\x18ftypmp42\0\0\0\0mp42isom", b"\0\0\0\x14ftypqt  \0\0\0\0qt  "
+    images = {(QQ, f"s-1001.6_{n}"): nas.keep(content) for n, content in enumerate(contents, 1)}
+    add("-1001.6", "an album upload", 3, misc={"images": images})
+    shown = colors(call(server_for(bot, nas.url), "get_media", {"message": "-1001.6"}).content)
+    assert [about["type"] for about in shown if about != "red"] == ["Photo", "Video", "Video"]
+
+
 def test_get_media_gives_each_stored_picture_of_a_merged_message(bot, nas):
     red, blue = nas.keep(png("red")), nas.keep(png("blue"), md5="0f" * 16)  # blue: a re-encoded copy
     gone = {"md5": "ee" * 16, "url": f"{nas.url}/ee/ee/{'ee' * 16}"}
