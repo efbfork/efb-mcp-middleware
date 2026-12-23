@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import BinaryIO
 from urllib.parse import urlsplit
 
+import magic
 from efb_telegram_master.db import MsgLog, database
 from efb_telegram_master.db_runtime import connection_scope
 from efb_telegram_master.outbound import RequiredSenderUnavailableError
@@ -161,6 +162,8 @@ class Media:
                     known = isinstance(error, Unavailable)
                     about["error"] = str(error) if known else "the picture cannot be fetched from the backup server"
                 else:
+                    if magic.from_buffer(data, mime=True).startswith("video/"):  # an album can hold videos too
+                        about["type"] = "Video"
                     target = f"/media/{row.master_msg_id}" + (f"?part={i}" if numbered else "")
                     result += _kept(data, about, self._link(target, key), max_side)
                     continue

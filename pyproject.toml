@@ -9,6 +9,7 @@ dependencies = [
     "ehforwarderbot>=2.1.1",
     "mcp>=2.3,<3",
     "pillow",
+    "python-magic",
     "ruamel.yaml",
     "starlette",
     "uvicorn",
