@@ -163,12 +163,16 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
     calls = threading.BoundedSemaphore(CONCURRENT_CALLS)
     wide_search = anyio.Lock()  # held by a search over several chats: each can keep a processor busy
 
-    async def in_thread(call):
-        """What ``call`` returns, run in a worker thread as one of the calls."""
+    async def in_thread(call, wait=None):
+        """What ``call`` returns, run in a worker thread as one of the calls, after at most ``wait`` seconds."""
 
         def run():
-            with calls:
+            if not calls.acquire(timeout=wait):
+                raise ValueError("Nothing was searched: other calls are still running. Try again in a few minutes")
+            try:
                 return call()
+            finally:
+                calls.release()
 
         return await anyio.to_thread.run_sync(run)
 
@@ -244,12 +248,12 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
 
         async def in_turn():
             if chat:
-                return await in_thread(search)
+                return await in_thread(search, max(1, running.left()))
             # The wait takes no place among the calls. If it uses up the time, the search only says so.
             with anyio.move_on_after(running.left()) as waiting:
                 await wide_search.acquire()
             try:
-                return await in_thread(search)
+                return await in_thread(search, max(1, running.left()))
             finally:
                 if not waiting.cancelled_caught:
                     wide_search.release()

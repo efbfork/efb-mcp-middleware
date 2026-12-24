@@ -49,7 +49,7 @@ from efb_mcp_middleware import media, read
 from efb_mcp_middleware.media import Media
 from efb_mcp_middleware.read import Reader
 from efb_mcp_middleware.send import Sender
-from efb_mcp_middleware.server import access_verifier, build, http_app, serve
+from efb_mcp_middleware.server import CONCURRENT_CALLS, access_verifier, build, http_app, serve
 from efb_mcp_middleware.tokens import Tokens
 
 QQ = "milkice.qq group_1"
@@ -345,6 +345,44 @@ def test_searches_over_several_chats_take_turns_and_hold_up_no_other_call(bot, m
     assert all(a["messages"] == [] and a["has_more"] and "busy" in a["incomplete"] for a in waited)
     found = answer(call(server, "search_messages", {"query": "hello"}))
     assert [m["id"] for m in found["messages"]] == ["-1001.1"] and "incomplete" not in found
+
+
+def test_a_search_ends_in_time_while_other_calls_hold_all_places(bot, monkeypatch):
+    monkeypatch.setattr(read, "SEARCH_TIME", 2)
+    reader = Reader()
+    holding, go_on = threading.Semaphore(0), threading.Event()
+
+    def list_chats(*args):
+        holding.release()
+        go_on.wait(10)
+        return {}
+
+    reader.list_chats = list_chats
+    server = build(reader, Sender(), Media(reader, bot))
+    everywhere, one_chat = {"query": "hello"}, {"query": "hello", "chat": QQ}
+    refused = []
+
+    async def run():
+        async with Client(server) as client, anyio.create_task_group() as group:
+
+            async def search(arguments):
+                refused.append(await client.call_tool("search_messages", arguments))
+
+            for _ in range(CONCURRENT_CALLS):
+                group.start_soon(client.call_tool, "list_chats", {})
+            for _ in range(CONCURRENT_CALLS):
+                assert await anyio.to_thread.run_sync(holding.acquire, True, 5)
+            with anyio.fail_after(5):  # one search over several chats also waits for the other's turn to end
+                async with anyio.create_task_group() as searches:
+                    for arguments in (everywhere, everywhere, one_chat):
+                        searches.start_soon(search, arguments)
+            go_on.set()
+
+    anyio.run(run)
+    assert all(result.is_error and "Nothing was searched" in result.content[0].text for result in refused)
+    for arguments in (everywhere, one_chat):
+        found = answer(call(server, "search_messages", arguments))
+        assert [m["id"] for m in found["messages"]] == ["-1001.1"] and "incomplete" not in found
 
 
 def test_get_media_shrinks_a_photo_fetched_by_its_owner_bot(bot):
