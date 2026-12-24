@@ -1,10 +1,14 @@
 """The read layer against ETM's own models on SQLite."""
 
+import contextlib
 import datetime
 import itertools
 import pickle
+import tempfile
 import threading
+import time
 import types
+from concurrent.futures import ThreadPoolExecutor
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -12,10 +16,11 @@ from efb_telegram_master.db import MsgLog, MsgLogMember, SlaveChatInfo, TopicAss
 from ehforwarderbot import coordinator
 from ehforwarderbot.message import LinkAttribute
 from peewee import SqliteDatabase
+from playhouse.pool import PooledPostgresqlDatabase
 from telegram.error import BadRequest, TimedOut
 
 from efb_mcp_middleware import read
-from efb_mcp_middleware.read import Reader, parse_message_id
+from efb_mcp_middleware.read import Reader, Running, parse_message_id
 
 QQ = "milkice.qq group_1"
 WX = "blueset.wechat friend_2"
@@ -273,13 +278,122 @@ def test_search_cursor_resumes_inside_aggregates_and_same_second_rows(reader):
 
 
 def test_search_cursor_after_scan_cap_is_the_last_row_read(reader, monkeypatch):
-    monkeypatch.setattr(read, "BATCH", 2)
     monkeypatch.setattr(read, "MAX_SCAN", 3)
     t = yesterday(9, 0)
     rows = [add(QQ, t - n * datetime.timedelta(minutes=1), "needle", who=who) for n, who in enumerate("ABAAABA")]
     ids, cursors = search_pages(reader, "needle", from_="B", limit=10)
     assert ids == [rows[1], rows[5]]
-    assert cursors == [rows[3]]
+    assert cursors == [rows[2], rows[5]]
+
+
+@pytest.mark.parametrize("arguments", [{"query": "张三"}, {"query": "word", "from_": "nobody"}])
+def test_search_over_several_chats_reads_no_row_twice(reader, monkeypatch, arguments):
+    """Neither a member's name, which is only in the headings of merged messages, nor a sender without a match."""
+    monkeypatch.setattr(read, "BATCH", 2)
+    for n in range(8):
+        aggregate(QQ, [child(QQ, "10001", "张三", "word", now() - datetime.timedelta(hours=9 * n + 1), f"n{n}")])
+    ranges = []
+    execute = database.obj.execute_sql
+
+    def execute_sql(sql, params=None):
+        if "LIKE" in sql:
+            ranges.append([value for value in params if isinstance(value, datetime.datetime)])
+        return execute(sql, params)
+
+    monkeypatch.setattr(database.obj, "execute_sql", execute_sql)
+    start = now() - datetime.timedelta(days=5)
+    result = reader.search_messages(**arguments, since=start.isoformat() + "Z")
+    assert result["messages"] == [] and not result["has_more"] and "incomplete" not in result
+    assert all(low < high <= low + datetime.timedelta(days=1) for low, high in ranges)
+    assert [high for _, high in ranges[1:]] == [low for low, _ in ranges[:-1]] and ranges[-1][0] == start
+
+
+class Short(Running):
+    """A search whose time is up after so many queries."""
+
+    def __init__(self, queries):
+        super().__init__()
+        self.queries = queries
+
+    def left(self):
+        self.queries -= 1
+        return self.queries + 1
+
+
+@pytest.mark.parametrize("queries", [1, 2, 3])
+@pytest.mark.parametrize("arguments", [{"limit": 50}, {"limit": 2}, {"chat": QQ, "limit": 50}])
+def test_a_search_cut_short_goes_on_where_it_stopped(reader, monkeypatch, queries, arguments):
+    monkeypatch.setattr(read, "BATCH", 2)
+    t = now() - datetime.timedelta(hours=1, minutes=30)
+    for chat in (QQ, WX):
+        aggregate(chat, [child(chat, "10001", "张三", f"hit {n}", t, f"{chat}{n}") for n in range(3)])
+        for hours in (0, 0, 3, 3, 30, 60, 61, 100):
+            add(chat, t - datetime.timedelta(hours=hours), "hit")
+    whole, _ = search_pages(reader, "hit", **arguments)
+    assert len(whole) == (11 if "chat" in arguments else 22)
+
+    # Nothing was read: the answer says so, and its cursor leaves out the parts of a merged message it has given.
+    merged = next(message for message in whole if message.endswith("#3"))
+    for until, given in ((None, []), (merged, [merged[:-1] + "2", merged[:-1] + "1"])):
+        page = reader.search_messages("hit", until=until, running=Short(0), **arguments)
+        assert next(iter(page)) == "incomplete" and "busy" in page["incomplete"]
+        ids = [m["id"] for m in page["messages"]]
+        assert ids == given and page["has_more"]
+        while page["has_more"]:
+            page = reader.search_messages(
+                "hit", since=page["since"], until=page["cursor"], running=Short(queries), **arguments
+            )
+            ids += [m["id"] for m in page["messages"]]
+            assert page["has_more"] or "incomplete" not in page
+            assert (
+                len(page["messages"]) == arguments["limit"] or not page["has_more"] or "back to" in page["incomplete"]
+            )
+        assert ids == whole[whole.index(until) + 1 if until else 0 :]
+
+
+@pytest.fixture
+def postgres():
+    """An empty PostgreSQL behind ETM's kind of pool, with one connection, and its address."""
+    pytest.importorskip("psycopg2")
+    pgserver = pytest.importorskip("pgserver")
+    with tempfile.TemporaryDirectory(prefix="efb-mcp-postgres-") as folder:
+        server = pgserver.get_server(folder)
+        host = server.get_uri().partition("host=")[2]
+        pool = PooledPostgresqlDatabase("postgres", host=host, user="postgres", max_connections=1)
+        database.initialize(pool)
+        with pool:
+            pool.create_tables([MsgLog, MsgLogMember, SlaveChatInfo, TopicAssoc])
+        yield server.get_uri()
+        pool.close_all()
+        server.cleanup()
+
+
+def test_a_query_ends_when_its_time_is_up_or_it_is_stopped(postgres, monkeypatch):
+    def connection():
+        with database.obj:
+            return database.execute_sql("SELECT pg_backend_pid(), current_setting('statement_timeout')").fetchone()
+
+    def waits():
+        cursor.execute("SELECT count(*) FROM pg_locks WHERE NOT granted")
+        return cursor.fetchone() != (0,)
+
+    before = connection()
+    other = pytest.importorskip("psycopg2").connect(postgres)
+    with contextlib.closing(other), other.cursor() as cursor, ThreadPoolExecutor() as threads:
+        cursor.execute("LOCK TABLE msglog")  # every search has to wait
+        monkeypatch.setattr(read, "SEARCH_TIME", 0.5)
+        assert "busy" in Reader().search_messages("x")["incomplete"]
+        assert not waits() and connection() == before
+
+        monkeypatch.setattr(read, "SEARCH_TIME", 20)
+        running = Running()
+        search = threads.submit(Reader().search_messages, "x", running=running)
+        while not waits() and not search.done():
+            time.sleep(0.01)
+        running.stop()
+        assert "busy" in search.result(timeout=2)["incomplete"]
+        assert not waits() and connection() == before
+    assert "incomplete" not in Reader().search_messages("x")
 
 
 def test_locate_each_kind(reader, chat_with_aggregate):

@@ -20,6 +20,7 @@ import threading
 import time
 import tracemalloc
 import types
+from concurrent.futures import ThreadPoolExecutor
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -44,7 +45,7 @@ from PIL import ExifTags, Image
 from playhouse.pool import PooledSqliteDatabase
 from telegram.error import BadRequest
 
-from efb_mcp_middleware import media
+from efb_mcp_middleware import media, read
 from efb_mcp_middleware.media import Media
 from efb_mcp_middleware.read import Reader
 from efb_mcp_middleware.send import Sender
@@ -304,6 +305,46 @@ def test_refusals_come_back_as_error_results(bot):
     assert wrong.is_error and "Not a message id" in wrong.content[0].text
     too_long = call(server, "search_messages", {"query": "x", "since": "2020-01-01"})
     assert too_long.is_error and "30 days" in too_long.content[0].text
+
+
+def test_searches_over_several_chats_take_turns_and_hold_up_no_other_call(bot, monkeypatch):
+    monkeypatch.setattr(read, "SEARCH_TIME", 2)
+    reader = Reader()
+    search, running, go_on = reader.search_messages, threading.Event(), threading.Event()
+
+    def search_messages(query, *args):
+        if query == "first":
+            running.set()
+            go_on.wait(20)
+        return search(query, *args)
+
+    reader.search_messages = search_messages
+    server = build(reader, Sender(), Media(reader, bot))
+    waited = []
+
+    async def run():
+        async with Client(server) as client, anyio.create_task_group() as group:
+
+            async def wait_for_a_turn():
+                waited.append(answer(await client.call_tool("search_messages", {"query": "hello"})))
+
+            group.start_soon(client.call_tool, "search_messages", {"query": "first"})
+            await anyio.to_thread.run_sync(running.wait, 5)
+            for _ in range(3):  # as many as there are calls at once
+                group.start_soon(wait_for_a_turn)
+            found = answer(await client.call_tool("search_messages", {"query": "hello", "chat": QQ}))
+            assert [m["id"] for m in found["messages"]] == ["-1001.1"]
+            assert not (await client.call_tool("list_chats", {})).is_error
+            assert not waited
+            with anyio.fail_after(10):  # the time of a search runs while it waits
+                while len(waited) < 3:
+                    await anyio.sleep(0.05)
+            go_on.set()
+
+    anyio.run(run)
+    assert all(a["messages"] == [] and a["has_more"] and "busy" in a["incomplete"] for a in waited)
+    found = answer(call(server, "search_messages", {"query": "hello"}))
+    assert [m["id"] for m in found["messages"]] == ["-1001.1"] and "incomplete" not in found
 
 
 def test_get_media_shrinks_a_photo_fetched_by_its_owner_bot(bot):
@@ -1124,6 +1165,45 @@ def send(relay, id, method, params=None):
 
 
 HELLO = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}
+
+
+@pytest.mark.parametrize("way", ["cancel notice", "lost connection", "lost connection, protocol 2026-07-28"])
+def test_a_search_is_stopped_when_its_client_gives_up(bridge, way):
+    started, stopped = threading.Event(), threading.Event()
+
+    def search_messages(*args):
+        started.set()
+        while not args[-1].stopped and args[-1].left() > 0:
+            time.sleep(0.01)
+        if args[-1].stopped:
+            stopped.set()
+
+    bridge.reader.search_messages = search_messages
+    headers = {"Authorization": f"Bearer {TOKEN}", "Accept": "application/json, text/event-stream"}
+    search = {"name": "search_messages", "arguments": {"query": "x"}}
+    with httpx.Client(headers=headers, timeout=20) as http, ThreadPoolExecutor() as threads:
+
+        def post(method, params, **id):
+            return http.post(f"{bridge.url}/mcp", json={"jsonrpc": "2.0", "method": method, "params": params, **id})
+
+        if way.endswith("2026-07-28"):
+            meta = {"protocolVersion": "2026-07-28", "clientInfo": HELLO["clientInfo"], "clientCapabilities": {}}
+            search["_meta"] = {f"io.modelcontextprotocol/{key}": value for key, value in meta.items()}
+            method = {"Mcp-Method": "tools/call", "Mcp-Name": "search_messages"}
+            http.headers.update({"Mcp-Protocol-Version": "2026-07-28", **method})
+        else:
+            session = post("initialize", HELLO, id=1).headers["Mcp-Session-Id"]
+            http.headers.update({"Mcp-Protocol-Version": HELLO["protocolVersion"], "Mcp-Session-Id": session})
+            post("notifications/initialized", {})
+        if way == "cancel notice":
+            threads.submit(post, "tools/call", search, id=2)
+            assert started.wait(5)
+            post("notifications/cancelled", {"requestId": 2})
+        else:
+            http.timeout = 1
+            with pytest.raises(httpx.ReadTimeout):
+                post("tools/call", search, id=2)
+        assert started.is_set() and stopped.wait(2)
 
 
 def test_stdio_relay_says_why_and_exits_when_there_is_no_bridge(tmp_path):

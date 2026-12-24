@@ -10,14 +10,16 @@ import datetime
 import logging
 import pickle
 import re
+import threading
 from concurrent.futures import ThreadPoolExecutor, wait
+from time import monotonic
 from zoneinfo import ZoneInfo
 
 from efb_telegram_master.aggregate import member_message
 from efb_telegram_master.db import MsgLog, MsgLogMember, SlaveChatInfo, TopicAssoc, database
 from efb_telegram_master.db_runtime import connection_scope
 from ehforwarderbot import coordinator
-from peewee import SQL, Select, fn
+from peewee import SQL, OperationalError, PostgresqlDatabase, Select, fn
 from peewee import Tuple as Key
 from telegram.error import BadRequest, Forbidden
 from telegram.helpers import escape_markdown
@@ -31,6 +33,10 @@ MAX_SCAN = 2000  # rows one call reads at most
 WINDOW = datetime.timedelta(days=30)  # the longest time range one call reads
 RECENT = datetime.timedelta(days=7)  # default range of search, list_chats activity and get_chat members
 SLICE = datetime.timedelta(hours=1)  # the first time range read when the rows of several chats are put in order
+# The longest time range one query of a search over several chats reads. For one of weeks PostgreSQL may read the whole
+# table instead of using the index.
+SEARCH_SLICE = datetime.timedelta(days=1)
+SEARCH_TIME = 10  # seconds a search may take, waiting included: forwarding needs the same database and processors
 NEAR = datetime.timedelta(minutes=10)  # locate by time without a chat looks this far either side
 # ETM keeps appending children to an aggregate while they arrive within its idle window, so an aggregate grows long
 # after its row's time (the longest seen spanned 1.8 h); get_updates re-reads rows this far behind its cursor.
@@ -186,6 +192,51 @@ def _in_order(clauses, start, stop, later: bool, limit: int, several: bool) -> l
         reach *= 2
 
 
+class Running:
+    """A search while it runs. Its time counts from here, and another thread can stop it."""
+
+    def __init__(self):
+        self.end = monotonic() + SEARCH_TIME
+        self.stopped = False
+        self.connection = None  # PostgreSQL's, while a query of the search runs on it
+        self.lock = threading.Lock()
+
+    def left(self) -> float:
+        return self.end - monotonic()
+
+    def stop(self) -> None:
+        """End the query that runs now, if any, and let no other start."""
+        with self.lock:  # rows() needs it to go on, so a late cancel cannot reach the connection's next query
+            self.stopped = True
+            if self.connection:
+                self.connection.cancel()
+
+    def rows(self, query: Select) -> list[MsgLog] | None:
+        """The rows of ``query``, or None if the search was stopped or its time was up before it had them. SQLite cannot
+        limit the time of a query, so there one that has started runs to its end."""
+        milliseconds = int(self.left() * 1000)
+        if milliseconds < 1:  # 0 would mean no limit
+            return None
+        postgres = isinstance(database.obj, PostgresqlDatabase)
+        try:
+            with database.atomic():
+                if postgres:  # for this transaction only: the connection goes back to the pool shared with forwarding
+                    database.execute_sql("SELECT set_config('statement_timeout', %s, true)", (str(milliseconds),))
+                with self.lock:
+                    if self.stopped:
+                        return None
+                    self.connection = database.connection() if postgres else None
+                try:
+                    return list(query)
+                finally:
+                    with self.lock:
+                        self.connection = None
+        except OperationalError as error:
+            if getattr(error.orig, "pgcode", None) != "57014":  # query_canceled, by the time limit or by stop()
+                raise
+            return None
+
+
 class Reader:
     def __init__(self, timezone: str = "Asia/Shanghai", chats: list[str] | tuple[str, ...] = ("*",)):
         self.tz = ZoneInfo(timezone)
@@ -339,13 +390,16 @@ class Reader:
         return {"messages": page[::-1] if descending else page, "has_more": cursor is not None, "cursor": cursor}
 
     def search_messages(
-        self, query: str, chat=None, from_=None, since=None, until=None, limit=30, topic_group=None
+        self, query: str, chat=None, from_=None, since=None, until=None, limit=30, topic_group=None, running=None
     ) -> dict:
         """Messages containing ``query`` (case ignored) of all chats, ``chat`` or ``topic_group``, newest first, in
         ``since``..``until`` (default: the last 7 days; at most 30 days). ``until`` is a time or a message id; while
-        ``has_more``, pass ``cursor`` as ``until`` with the same ``since`` to get the next page."""
+        ``has_more``, pass ``cursor`` as ``until`` with the same ``since`` to get the next page. ``incomplete`` is there
+        only if the search ended before the page was full and the range read: after SEARCH_TIME or MAX_SCAN rows, or
+        because ``running`` was stopped."""
         if not query.strip():
             raise ValueError("Empty query")
+        running = running or Running()
         needle = query.lower()
         names: dict = {}
         found: list[dict] = []
@@ -363,25 +417,45 @@ class Reader:
             start = self._utc(since) if since else end - RECENT
             if end - start > WINDOW:
                 raise ValueError("Search at most 30 days at a time")
-            clauses = [MsgLog.time >= start, _beyond(end, anchor, later=False), MsgLog.text.contains(query)]
-            clauses += [_not_echo(), self._within(chats)]
+            clauses = [MsgLog.text.contains(query), _not_echo(), self._within(chats)]
             if below and end >= start:
                 take(self.row(anchor), below)
-            scanned, last, exhausted = 0, None, False
-            while len(found) <= limit and scanned < MAX_SCAN:
-                select = MsgLog.select().where(*clauses)
-                if last is not None:
-                    select = select.where(_beyond(last.time, last.master_msg_id, later=False))
-                batch = list(select.order_by(MsgLog.time.desc(), MsgLog.master_msg_id.desc()).limit(BATCH))
-                scanned += len(batch)
-                for last in batch:
-                    take(last)
-                if len(batch) < BATCH:
-                    exhausted = True
+            # Within one chat the index gives the order, and a query stops at its LIMIT. Over several chats a query reads
+            # every row of its time range, so go back in ranges that do not overlap, each read by one query.
+            several = chats is None or len(chats) > 1
+            reach = SLICE if several else WINDOW
+            edge = (end, anchor)  # everything from here on has been read
+            scanned, exhausted = 0, False
+            while len(found) <= limit and scanned < MAX_SCAN and not exhausted:
+                low = max(start, edge[0] - reach)
+                size = MAX_SCAN - scanned if several else BATCH
+                select = MsgLog.select().where(MsgLog.time >= low, _beyond(*edge, later=False), *clauses)
+                batch = running.rows(select.order_by(MsgLog.time.desc(), MsgLog.master_msg_id.desc()).limit(size))
+                if batch is None:
                     break
+                scanned += len(batch)
+                for row in batch:
+                    take(row)
+                if len(batch) == size:
+                    edge = (row.time, row.master_msg_id)
+                elif low > start:
+                    edge, reach = (low, None), min(2 * reach, SEARCH_SLICE)
+                else:
+                    exhausted = True
         self._name(found, names)
-        cursor = found[limit - 1]["id"] if len(found) > limit else None if exhausted else last.master_msg_id
+        cursor, incomplete = None, {}
+        if len(found) > limit:
+            cursor = found[limit - 1]["id"]
+        elif not exhausted:
+            cursor = edge[1] or _cursor(edge[0])
+            if edge == (end, anchor):
+                why = "The database is busy, so no more messages were searched. In a few minutes, call again"
+            else:
+                why = f"Only messages back to {self._out(edge[0])} were searched; older ones may match too. Call again"
+            less = "search less: name a chat or a topic_group, or give a later since."
+            incomplete = {"incomplete": f"{why} with cursor as until, or {less}"}
         return {
+            **incomplete,
             "messages": found[:limit],
             "has_more": cursor is not None,
             "cursor": cursor,
