@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import functools
 import hmac
+import inspect
 import logging
 import os
 import re
@@ -16,6 +17,7 @@ import threading
 import time
 from typing import Annotated
 
+import anyio
 import anyio.to_thread
 import jwt
 import uvicorn
@@ -32,7 +34,7 @@ from starlette.responses import PlainTextResponse, Response, StreamingResponse
 
 from .media import Media, Unavailable
 from .oauth import MAX_BODY, OAuth
-from .read import Reader
+from .read import Reader, Running
 from .send import Sender, SendError
 from .tokens import Tokens
 
@@ -122,6 +124,34 @@ class Links:
         return hmac.compare_digest(signature, self.sign(target, number, expires, identity))
 
 
+async def unless_given_up(request: Request | None, stop, work):
+    """What ``work`` returns. When the client gives up, ``work`` is cancelled and ``stop`` called: cancelling alone waits
+    for the thread that runs a query. The SDK cancels a call for a cancel notice, but for a lost connection only from
+    protocol 2026-07-28 on, so that is looked for here too."""
+    result = error = None
+
+    async def watch():
+        try:
+            while not (request and await request.is_disconnected()):
+                await anyio.sleep(0.5)
+            group.cancel_scope.cancel()
+        finally:  # also when cancelled: by the SDK, or below, when there is nothing left to stop
+            with anyio.CancelScope(shield=True):
+                # A limiter of its own, so that it does not wait while other calls take up all threads.
+                await anyio.to_thread.run_sync(stop, limiter=anyio.CapacityLimiter(1))
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(watch)
+        try:
+            result = await work()
+        except Exception as raised:  # noqa: BLE001 - raised again below, because the group would wrap it
+            error = raised
+        group.cancel_scope.cancel()
+    if error:
+        raise error
+    return result
+
+
 def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
     server = MCPServer(
         "efb",
@@ -131,17 +161,28 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
     )
 
     calls = threading.BoundedSemaphore(CONCURRENT_CALLS)
+    wide_search = anyio.Lock()  # held by a search over several chats: each can keep a processor busy
+
+    async def in_thread(call):
+        """What ``call`` returns, run in a worker thread as one of the calls."""
+
+        def run():
+            with calls:
+                return call()
+
+        return await anyio.to_thread.run_sync(run)
 
     def tool(fn):
-        """Register ``fn``; the SDK runs it in a worker thread. A refusal becomes an error result for the agent."""
+        """Register ``fn``, which runs in a worker thread unless it is async. A refusal becomes an error result for the
+        agent."""
 
         @functools.wraps(fn)
-        def run(**kwargs):
+        async def run(**kwargs):
             if "from" in kwargs:  # a Python keyword, so the function takes it as from_
                 kwargs["from_"] = kwargs.pop("from")
+            call = functools.partial(fn, **kwargs)
             try:
-                with calls:
-                    return fn(**kwargs)
+                return await (call() if inspect.iscoroutinefunction(fn) else in_thread(call))
             except (ValueError, SendError) as error:
                 # The SDK logs this text, and an agent may have given a link where a message id belongs.
                 raise ToolError(KEY.sub("key=...", str(error))) from None
@@ -182,8 +223,9 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         return reader.get_messages(chat, before, after, from_, limit, topic_group)
 
     @tool
-    def search_messages(
+    async def search_messages(
         query: str,
+        context: Context,
         chat: TopicOrChat | None = None,
         from_: From = None,
         since: Time | None = None,
@@ -193,8 +235,26 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
     ) -> dict:
         """Messages containing query (case ignored), newest first, between since and until: by default the last 7
         days, at most 30 days per call. While has_more, call again with the same arguments, since as this call
-        returned it, and cursor as until for the next page."""
-        return reader.search_messages(query, chat, from_, since, until, limit, topic_group)
+        returned it, and cursor as until for the next page. A search that takes too long is stopped, and incomplete
+        then says how far it got. Name the chat if you know it: searches over several chats wait for each other."""
+        running = Running()
+        search = functools.partial(
+            reader.search_messages, query, chat, from_, since, until, limit, topic_group, running
+        )
+
+        async def in_turn():
+            if chat:
+                return await in_thread(search)
+            # The wait takes no place among the calls. If it uses up the time, the search only says so.
+            with anyio.move_on_after(running.left()) as waiting:
+                await wide_search.acquire()
+            try:
+                return await in_thread(search)
+            finally:
+                if not waiting.cancelled_caught:
+                    wide_search.release()
+
+        return await unless_given_up(context.request_context.request, running.stop, in_turn)
 
     @tool
     def locate(
