@@ -1,5 +1,6 @@
-"""Files of logged messages, fetched from Telegram through ETM's bots, or from the backup server for QQ pictures that it
-has: pictures shrunk for an agent to look at, and any file as it is, to download."""
+"""Files of logged messages, fetched from Telegram through ETM's bots, from the backup server for QQ pictures that it
+has, or from the folder of the QQ Zone mirror for its posts: pictures shrunk for an agent to look at, and any file as it
+is, to download."""
 
 from __future__ import annotations
 
@@ -37,6 +38,7 @@ from mcp.server.mcpserver.utilities.types import Image as ImageResult
 from PIL import Image, ImageOps, UnidentifiedImageError
 from telegram.error import BadRequest, InvalidToken
 
+from . import qzone
 from .read import FAILED_PICTURE, Reader, moved_parts, other_pictures, parse_message_id, part_files
 
 log = logging.getLogger(__name__)
@@ -50,6 +52,7 @@ FORMATS = ("JPEG", "PNG", "GIF", "WEBP", "BMP", "TIFF")
 BACKUP_FILE = r"/[0-9a-fA-F]{2}/[0-9a-fA-F]{2}/[0-9a-fA-F]{32}"
 NOT_STORED = "not stored: the picture never reached Telegram and the backup server has no copy"
 NOT_KNOWN = "not found: the download of the picture failed and no copy of it is known"
+NOT_SAVED = "not saved: there is no copy of this file of the QQ Zone post; its message in Telegram may still show it"
 # The text the QQ slave gives a file, which is the only place that has its name. The sender chose the name, so of one with
 # slashes only the end is taken: somebody may save the file under it.
 SENT_FILE = re.compile(r"Sent a file\n(?:.*[/\\])?([^/\\\n]+)")
@@ -74,7 +77,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_backup_server = urllib.request.build_opener(_NoRedirect)
+_no_redirect = urllib.request.build_opener(_NoRedirect)
 
 
 class Unavailable(Exception):
@@ -91,7 +94,9 @@ class Parts(NamedTuple):
 
     merged: bool
     files: dict[int, MsgLog]  # the rows of its files in Telegram
-    pictures: dict[int, dict]  # what the message log has of its other pictures, {} for one it only says has failed
+    # What the message log has of its other pictures, {} for one it only says has failed. For a picture or video of a QQ
+    # Zone post: {"saved": the names its file can have}.
+    pictures: dict[int, dict]
     ids: dict[int, tuple[str, str]]  # chat and slave message id of every part
     gone: set[int]  # recalled, or moved to a message of their own
     moved: dict[int, str]  # the ids of the messages that the moved ones are in
@@ -109,7 +114,8 @@ class Download(NamedTuple):
 
 class Media:
     """``url`` is where agents reach the bridge, ``backup`` the base address of the backup server's pictures; without
-    it none is fetched. ``sightings`` is the SQLite file of the qqimg.fallback middleware."""
+    it none is fetched. ``sightings`` is the SQLite file of the qqimg.fallback middleware, ``saved`` the folder with the
+    files of QQ Zone posts."""
 
     def __init__(
         self,
@@ -118,12 +124,14 @@ class Media:
         url: str = "http://127.0.0.1:8766",
         backup: str | None = None,
         sightings: Path | None = None,
+        saved: qzone.Saved | None = None,
     ):
         self.reader = reader
         self._bot_manager = bot_manager
         self.url = url
         self.backup = backup
         self.sightings = sightings
+        self.saved = saved
         self._one_query = threading.Lock()
 
     @property
@@ -174,7 +182,8 @@ class Media:
     def _look_up(self, row_id: str) -> tuple[MsgLog, Parts] | None:
         with connection_scope(database):
             row = self.reader.row(row_id)
-        return None if row is None else (row, _parts(row))
+            saved = qzone.files(row) if row else []
+        return None if row is None else (row, _parts(row, saved))
 
     def _asked(self, message: str, look_up: Callable) -> tuple[MsgLog, Parts, int | None, dict]:
         """The row of the message id ``message``, its parts, the number of the one asked for, if the id has one, and {}.
@@ -255,9 +264,12 @@ class Media:
         return self.url + target + (f"{'&' if '?' in target else '?'}key={key(target)}" if key else "")
 
     def _stored(self, message: str, row: MsgLog, parts: Parts, i: int, max_side: int | None, key) -> list:
-        """Part ``i`` as _part() gives it, for a picture that never reached Telegram."""
+        """Part ``i`` as _part() gives it, for a picture that never reached Telegram, or a file of a QQ Zone post."""
         image, numbered = parts.pictures[i], parts.merged or i > 1
         part = f"{row.master_msg_id}#{i}" if numbered else message
+        url = self._link(f"/media/{row.master_msg_id}" + (f"?part={i}" if numbered else ""), key)
+        if "saved" in image:
+            return self._of_post(part, image["saved"], url, max_side)
         about = {"id": part, "type": "Photo", "mime": None}
         with self._one_query:  # the parts of describe() together take one database connection, not one each
             later = self.reader.sent_later(*parts.ids[i])
@@ -285,20 +297,39 @@ class Media:
             return [about]
         if magic.from_buffer(data, mime=True).startswith("video/"):  # an album can hold videos too
             about["type"] = "Video"
-        target = f"/media/{row.master_msg_id}" + (f"?part={i}" if numbered else "")
-        return _kept(data, {**about, **known}, self._link(target, key), max_side)
+        return _kept(data, {**about, **known}, url, max_side)
+
+    def _of_post(self, part: str, names: list[str], url: str, max_side: int | None) -> list:
+        """The picture or video of a QQ Zone post that is saved under one of ``names``, as _part() gives it. Of a video
+        no more than the start is read: it is only described, and can be large."""
+        about = {"id": part, "type": "Video" if names[0].endswith(".mp4") else "Photo", "mime": None}
+        try:
+            with self._from_mirror(names, BACKUP_WAIT) as source:
+                size = source.headers["Content-Length"]
+                data, sides = _start(source)
+                mime = magic.from_buffer(data, mime=True)
+                video = mime.startswith("video/")
+                if max_side and not video:
+                    data += source.read()
+        except Unavailable as error:
+            return [{**about, "error": str(error)}]
+        except Exception as error:  # noqa: BLE001 - a download that was cut
+            log.warning("MCP bridge: file of the post %s not available (%s)", part, type(error).__name__)
+            return [{**about, "error": "the file cannot be read now; try again later"}]
+        about |= {"type": "Video" if video else "Photo", "mime": mime, **({"size": int(size)} if size else {}), **sides}
+        about |= {"url": url, "copy": "mirror"}
+        return _shown(data, about, max_side) if max_side and not video else [about]
 
     def open(self, message: str, part: int | None = None) -> Download:
         """The file of a message, or of part ``part`` of a merged one: the backup server's for a picture that it has,
-        else Telegram's. ``message`` is the plain id only, without #n. The database connection is given back before
-        either is asked."""
+        else Telegram's, and for a QQ Zone post the saved one. ``message`` is the plain id only, without #n. The database
+        connection is given back before any of them is asked."""
         if parse_message_id(message)[0] != message:
             raise ValueError(f"Not a message id: {message!r}")
-        with connection_scope(database):
-            row = self.reader.row(message)
-        if row is None:
+        found = self._look_up(message)
+        if found is None:
             raise ValueError(f"No message {message}")
-        parts = _parts(row)
+        parts = found[1]
         number = min(parts.files, default=1) if part is None else part
         source = original = None
         if number in parts.files:
@@ -314,9 +345,12 @@ class Media:
             if image is None:
                 raise ValueError(f"Message {message} has no file in Telegram")
             image = image or self._sighted(*parts.ids[number])
-            if "url" not in image:
+            if "saved" in image:
+                source = self._from_mirror(image["saved"])
+            elif "url" in image:
+                source = self._from_backup(image["url"])
+            else:
                 raise ValueError(f"Neither Telegram nor the backup server has this picture of message {message}")
-            source = self._from_backup(image["url"])
         if isinstance(source, io.BufferedReader):
             size = os.fstat(source.fileno()).st_size
         else:
@@ -377,12 +411,38 @@ class Media:
             log.warning("MCP bridge: a picture's address is not on the backup server; not fetched")
             raise Unavailable("the picture's recorded address is not on the backup server, so it is not fetched", 404)
         try:
-            return _backup_server.open(address, timeout=wait)
+            return _no_redirect.open(address, timeout=wait)
         except Exception as error:  # noqa: BLE001 - its text may name the address, so it goes no further
             if isinstance(error, urllib.error.HTTPError) and error.code == 404:
                 raise Unavailable(NOT_STORED, 404) from None
             log.warning("MCP bridge: the backup server did not give a picture (%s)", type(error).__name__)
             raise Unavailable("the backup server does not give the picture now; try again later", 503) from None
+
+    def _from_mirror(self, names: list[str], wait: float = 60) -> BinaryIO:
+        """The first of these files that is in the folder of the QQ Zone mirror. It is only read, by GET."""
+        if not self.saved:
+            raise Unavailable("no files of QQ Zone posts are saved here; the message in Telegram may show it", 404)
+
+        def get(name: str):
+            try:
+                return _no_redirect.open(self.saved.request(name), timeout=wait)
+            except urllib.error.HTTPError as refusal:
+                return refusal
+
+        folder = False
+        try:
+            for name in names:
+                answer = get(name)
+                if answer.status == 200:
+                    return answer
+                if answer.status != 404:
+                    raise answer
+            folder = get("").status != 404  # it is not found either while the server's disk is not mounted
+        except Exception as error:  # noqa: BLE001 - its text may name the address, so it goes no further
+            log.warning("MCP bridge: the server with the files of QQ Zone posts gave none (%s)", type(error).__name__)
+        if folder:
+            raise Unavailable(NOT_SAVED, 404)
+        raise Unavailable("the server with the files of QQ Zone posts does not give them now; try again later", 503)
 
     def _fetched(self, address: str, wait: float, max_side: int | None) -> tuple[bytes, dict]:
         """The backup server's picture at ``address`` and its size, or without ``max_side`` what _start() gives of it."""
@@ -417,11 +477,12 @@ def _is_picture(row: MsgLog) -> bool:
     return row.media_type in PICTURES or row.media_type == "Document" and kind
 
 
-def _parts(row) -> Parts:
+def _parts(row, saved: list[list[str]]) -> Parts:
     """The parts of a message. The row's pickle has pictures that never reached Telegram as ``images``: {(chat, slave
     message id): {"md5", "url" if the backup server has a copy}}. The pictures of an album upload that have no part of
     their own are there as <id of the card>_<n> and are numbered after the parts; not those of a recalled card. A picture
-    that failed since those were written has only its text."""
+    that failed since those were written has only its text. ``saved`` has the files of a QQ Zone post, of which the row
+    knows nothing."""
     misc = pickle.loads(bytes(row.pickle)) if row.pickle else {}
     aggregate = misc.get("aggregate")
     files = {1: row} if row.file_id else {}
@@ -438,6 +499,8 @@ def _parts(row) -> Parts:
     pictures = {i: images.get(key, {}) for i, key in ids.items() if (key in images or i in failed) and i not in gone}
     more = other_pictures(images, ids, gone)
     pictures |= {i: images[key] for i, key in more.items()}
+    pictures |= {i: {"saved": file} for i, file in enumerate(saved, 1)}
+    ids |= dict.fromkeys(range(1, len(saved) + 1), ids[1])
     return Parts(bool(aggregate), files, pictures, ids | more, gone, moved_parts(aggregate), names)
 
 
@@ -447,7 +510,11 @@ def _kept(data: bytes, about: dict, url: str, max_side: int | None) -> list:
     if max_side is None:
         return [{**about, "url": url, "copy": "backup"}]
     copy = "original" if hashlib.md5(data).hexdigest() == about["md5"].lower() else "re-encoded"
-    about = {**about, "url": url, "copy": copy}
+    return _shown(data, {**about, "url": url, "copy": copy}, max_side)
+
+
+def _shown(data: bytes, about: dict, max_side: int) -> list:
+    """A picture to look at, and its description ``about``."""
     try:
         return [ImageResult(data=_still(data, max_side), format="jpeg"), about]
     except Exception as error:  # noqa: BLE001 - a broken file or a format nothing here reads

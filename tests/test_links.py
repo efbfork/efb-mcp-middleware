@@ -9,6 +9,7 @@ import anyio
 import httpx
 import httpx2
 import pytest
+from efb_telegram_master.db import database
 from ehforwarderbot import coordinator
 from mcp import Client as McpClient
 from mcp.client.streamable_http import streamable_http_client
@@ -16,10 +17,10 @@ from test_oauth import HOST, URL, browser, restart
 from test_oauth import Client as OAuthClient
 from test_oauth import efb as efb  # noqa: PLC0414 - a fixture, as are the next two
 from test_oauth import later as later  # noqa: PLC0414
-from test_server import QQ, add, file_server, keep, member, png, sighted
+from test_server import MIRROR_LOGIN, QQ, add, file_server, keep, member, png, sighted, zone_picture, zone_post
 from test_server import bot as bot  # noqa: PLC0414
 
-from efb_mcp_middleware import server
+from efb_mcp_middleware import qzone, server
 
 DOCUMENT, PHOTO = "-1001.3", "-1001.2"
 
@@ -132,6 +133,19 @@ def test_a_key_opens_nothing_but_its_file(efb):
     assert ask(efb, target, Host="evil.example").status_code == 421
     assert ask(efb, target, Origin="https://evil.example").status_code == 403
     assert works(efb, target) and works(efb, other)
+
+
+def test_a_picture_of_a_qq_zone_post_comes_from_the_folder_in_the_mirrors_config(efb, tmp_path):
+    database.create_tables([qzone.QzonePost, qzone.QzoneAuthor])
+    zone_post("-1001.7", tmp_path / "zone", {"p0.jpg": png("red")}, pic={"picdata": [zone_picture()]})
+    user, password = MIRROR_LOGIN.split(":")
+    (tmp_path / "password").write_text(f"{password}\n")
+    with file_server(tmp_path / "zone", login=MIRROR_LOGIN) as base:
+        config = tmp_path / "profiles" / "default" / "qzone.mirror" / "config.yaml"
+        config.parent.mkdir()
+        config.write_text(f"saved_url: {base}/\nsaved_user: {user}\nsaved_password_file: {tmp_path / 'password'}\n")
+        restart(efb)
+        assert ask(efb, link(efb, efb.token("/mcp new"), "-1001.7")).content == png("red")
 
 
 def test_a_link_to_a_picture_on_the_backup_server_opens_only_its_part(efb, tmp_path):

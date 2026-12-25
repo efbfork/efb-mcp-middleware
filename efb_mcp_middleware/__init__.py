@@ -19,6 +19,7 @@ from ruamel.yaml import YAML
 
 from .media import Media
 from .oauth import OAuth
+from .qzone import Saved
 from .read import Reader, parse_message_id
 from .send import Sender
 from .server import LOCAL, access_verifier, build, http_app, serve
@@ -61,6 +62,22 @@ def backup_server() -> str | None:
     except Exception as error:  # noqa: BLE001 - another plugin's file; everything else works without it
         log.warning(
             "MCP bridge: no server_base_url of qqimg.fallback (%s), so no picture is fetched from the backup server",
+            type(error).__name__,
+        )
+        return None
+
+
+def saved_posts() -> Saved | None:
+    """The folder with the files of QQ Zone posts, from the config of the qzone.mirror middleware. None without it."""
+    profile = utils.get_config_path(McpBridgeMiddleware.middleware_id).parent.parent
+    try:
+        config = YAML(typ="safe").load(profile / "qzone.mirror" / "config.yaml")
+        return Saved(config["saved_url"].rstrip("/"), config.get("saved_user"), config.get("saved_password_file"))
+    except FileNotFoundError:
+        return None
+    except Exception as error:  # noqa: BLE001 - another plugin's file; everything else works without it
+        log.warning(
+            "MCP bridge: no saved_url of qzone.mirror (%s), so no pictures of QQ Zone posts are given",
             type(error).__name__,
         )
         return None
@@ -116,7 +133,8 @@ class McpBridgeMiddleware(Middleware):
         except Exception as error:  # noqa: BLE001 - ETM's internals; without them the bridge still serves the tokens it has
             log.error("MCP bridge: no /mcp command in Telegram: %s: %s", type(error).__name__, error)
         sightings = tokens.path.parent.with_name("qqimg.fallback") / "queue.sqlite"
-        server = build(reader, sender, Media(reader, url=url, backup=backup_server(), sightings=sightings))
+        media = Media(reader, url=url, backup=backup_server(), sightings=sightings, saved=saved_posts())
+        server = build(reader, sender, media)
         app = http_app(server, tokens, config["public_host"], verify, oauth)
         if serve(app, listen):
             log.info("MCP bridge: starting on %s", listen if listen.startswith("unix:") else f"http://{listen}/mcp")

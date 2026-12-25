@@ -16,7 +16,7 @@ EFB 进程
       └─ MCP server 线程（asyncio，Streamable HTTP，127.0.0.1:<port>/mcp 或 unix socket，Bearer token（可以有多个）或 OAuth 登录；可选再收 Cloudflare Access 的 JWT）
            ├─ OAuth 登录：SDK 的授权服务器路由，加上自己的存储和批准页
            ├─ 读：ETM 的模型和连接（`efb_telegram_master.db` 的 `database`），只做查询
-           ├─ 看图和下载文件（`/media/<消息 ID>`）：ETM 的 bot_manager.get_file；QQ 图片先从备份服务器下载
+           ├─ 看图和下载文件（`/media/<消息 ID>`）：ETM 的 bot_manager.get_file；QQ 图片先从备份服务器下载，空间动态的从镜像存文件的目录下载
            └─ 发：coordinator.send_message → slave，再回显到 master
 ```
 
@@ -95,6 +95,14 @@ EFB 进程
     QQ 不给出内容的原动态，照它给的那句话写，作者只有 QQ 号。只有图片的动态没有文字。
   - 只读在 Telegram 里有消息的动态，因为都从 `msglog` 的行出发。
   - 这是别的插件的表，所以每次先看表在不在；不在时这些消息和 ETM 记的一样，没有文字。
+  - 图片和视频：`msglog` 没有记它们在 Telegram 里的 `file_id`，所以 `get_media` 和 `/media` 从镜像存文件的 WebDAV 目录取。
+    文件名照镜像 README 里的约定：`<前 2 位>/<key 的 SHA-256>-<位置>.jpg` 或 `.mp4`，位置从 `raw` 里数出来，顺序也和镜像发的一样：
+    分享卡片的图 `c0`，自己的视频 `v0`、图片 `p0`、`p1`……，转发的原动态的 `ov0`、`o0`……。带视频的图先找 `.mp4`，没有再找 `.jpg`。
+    拿 631 条真实动态和镜像自己的 `render()` 比过，1017 个文件的名字和顺序全部相同。
+  - 目录的地址和登录取镜像 `config.yaml` 里的 `saved_url`、`saved_user`、`saved_password_file`，只记那一处，启动时读；密码文件和镜像一样每次现读。
+    那个账号可能有写权限，所以这里只发 GET，也不跟随重定向。
+  - 文件 404 时再 GET 一次目录：目录也是 404，说明服务器的磁盘没挂上，回答稍后再试；目录在，才说这个文件没存。
+  - 视频只给描述和链接，只读开头 64 KB：可能很大，不整个读进 EFB 的内存。
 - **没发到 Telegram 的图**：`pickle['images']` 按源消息记下图片，`{(slave_origin_uid, slave 消息 ID): {"md5": …, "url": …}}`，
   `url` 是备份服务器上的地址，服务器上没有这张图时不写。ETM 不用它。
   它是事后批量补的，新下载失败的图没有这个记录，只有一段固定的文字（`[Image download failed…]`，可能带一行链接）。
@@ -144,7 +152,7 @@ ID 约定：
 | `search_messages` | `query?`、`chat?`、`from?`、`since?`、`until?`（时间或消息 ID）、`limit=30`（最多 200）、`topic_group?`、`type?`、`short=false`；`query`、`chat`、`topic_group`、`from`、`type` 至少给一个 | 命中的消息，从新到旧；不给时间范围时只搜最近 7 天，超过 30 天的只搜最后 30 天。带实际搜的 `since` 和 `until`、`has_more` 和翻页游标，没搜完时还有 `incomplete` |
 | `locate` | `ref`、`chat?`、`context=10`、`short=false` | 定位到的消息，加上前后各 `context` 条；重发过的消息给新的那条，带 `moved_from` |
 | `get_updates` | `since`（游标或时间）、`chats?`、`topic_group?`、`short=false` | 各聊天从 `since` 起的新消息（含合并消息后来追加的子消息），以及新的游标。一次最多约 100 条，`has_more` 为真就用返回的游标再调一次 |
-| `get_media` | `message`（一个 ID 或一组）、`max_side=1024`、`urls_only=false` | 图片或贴纸（包括当文件发的图片和 GIF）：MCP `ImageContent`，按 `max_side` 缩放，GIF 取第一帧；其他类型只给元数据，只有文字的写明只有文字，没有的 `#n` 报错。有文件的消息都带类型、大小和下载链接（1 小时内有效），QQ 发来的文件还带文件名。QQ 图片先从备份服务器取，没发到 Telegram 的也一样，没存就说明没存、值不值得以后再试。图片都用 `copy` 标明链接给的是哪一份：原图（`original`，MD5 相同）、重新编码过的副本（`re-encoded`）还是 Telegram 的（`telegram`，多半压缩或转换过）；合并消息里的图用 `#n` 逐张取，不带时返回 Telegram 里的第一张和所有没发到 Telegram 的。`urls_only` 或者给一组 ID 时不带图，只在 `files` 里列出每个文件的描述和链接（见下面“一次取很多文件”） |
+| `get_media` | `message`（一个 ID 或一组）、`max_side=1024`、`urls_only=false` | 图片或贴纸（包括当文件发的图片和 GIF）：MCP `ImageContent`，按 `max_side` 缩放，GIF 取第一帧；其他类型只给元数据，只有文字的写明只有文字，没有的 `#n` 报错。有文件的消息都带类型、大小和下载链接（1 小时内有效），QQ 发来的文件还带文件名。QQ 图片先从备份服务器取，没发到 Telegram 的也一样，没存就说明没存、值不值得以后再试。图片都用 `copy` 标明链接给的是哪一份：原图（`original`，MD5 相同）、重新编码过的副本（`re-encoded`）还是 Telegram 的（`telegram`，多半压缩或转换过），空间动态的是 `mirror`；合并消息里的图用 `#n` 逐张取，不带时返回 Telegram 里的第一张和所有没发到 Telegram 的。`urls_only` 或者给一组 ID 时不带图，只在 `files` 里列出每个文件的描述和链接（见下面“一次取很多文件”） |
 | `send_message` | `chat`、`text?`、`image?`（base64 或本机路径）、`reply_to?` | 发送结果、新消息 ID |
 
 同时给聊天和话题组时，聊天必须在这个组里。话题组按聊天现在所在的话题算，`chats` 配置之外的聊天不会出现在组里。
@@ -189,11 +197,11 @@ ID 约定：
   记录里没有类型或只有 `application/octet-stream` 时，`mime` 按文件名的后缀给。下载的回答在 `Content-Disposition` 里也带文件名：完整的一份按 RFC 5987 编码，另一份只有 ASCII，因为 curl 只认后者。
 - 边读边发，每次 256 KB，不在磁盘上留副本。查到文件后就归还数据库连接和 `CONCURRENT_CALLS` 的名额，发送时都不占用。
 - 断了可以接着下载：`Range` 要一段字节时回答 206，起点超出文件时是 416；一次要几段、写法不对或带 `If-Range` 的不算，照旧给整个文件（回答里没有 `ETag`，`If-Range` 无从比较）。
-  磁盘上的文件（本地 Bot API 服务器给的）直接跳到起点；从 HTTP 来的（备份服务器、`api.telegram.org`）从头读、丢掉前面的，这些文件都不大。
+  磁盘上的文件（本地 Bot API 服务器给的）直接跳到起点；从 HTTP 来的（备份服务器、空间动态的目录、`api.telegram.org`）从头读、丢掉前面的：图片都不大，视频大一些，也只是多读一遍。
 - 一张图在 Telegram 和备份服务器上都可能有时，不接受 `Range`，总给整个文件：两份内容不同，每次下载又重新决定给哪一份，接上的可能是另一份，而 curl 看不出来。
 - 失败时说明原因：没有这条消息、聊天不可读或没有文件（包括两边都没有这张图）是 404，文件过期或持有它的 bot 已不在是 410，可以稍后再试的是 503（包括备份服务器连不上）。
   本地 Bot API 服务器要把整个文件取完才回答，大文件第一次可能超过 ETM 的 15 秒超时（生产环境上 87 MB 的文件遇到过，158 MB 的用了 12 秒），再试就好。
-- 文件的 URL 和本地路径里有 bot token，不写进任何回答和本插件的日志。备份服务器的地址同样不写。
+- 文件的 URL 和本地路径里有 bot token，不写进任何回答和本插件的日志。备份服务器和空间动态目录的地址、登录同样不写。
 - 消息记录里的地址来自数据库，所以只取基地址下、形如上面那样的（文件名是 32 位十六进制），别的不取（404）；也不跟随重定向，免得回答把请求引到别处。
 - 当文件发的图片按 ETM 记的种类（Image、Animation）或 MIME 类型认，因为不少行没有 MIME 类型。它们的内容不可信，所以 Pillow 只认几种常见格式（遇到 EPS 它会去运行 Ghostscript）。
 

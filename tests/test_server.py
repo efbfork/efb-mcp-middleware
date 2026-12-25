@@ -47,7 +47,7 @@ from PIL import ExifTags, Image
 from playhouse.pool import PooledSqliteDatabase
 from telegram.error import BadRequest
 
-from efb_mcp_middleware import media, read
+from efb_mcp_middleware import media, qzone, read
 from efb_mcp_middleware.media import Media
 from efb_mcp_middleware.read import Reader
 from efb_mcp_middleware.send import Sender
@@ -181,14 +181,18 @@ def server_for(bot_manager, backup=None):
 
 
 @contextlib.contextmanager
-def file_server(folder, asked=None, redirect=None):
+def file_server(folder, asked=None, redirect=None, login=None):
     """A web server of the files under ``folder``, as its address; each path asked for is added to ``asked``. With
-    ``redirect`` it has no file and sends every request on to the same path there."""
+    ``redirect`` it has no file and sends every request on to the same path there. ``login`` is the user:password it
+    wants."""
 
     class Quiet(SimpleHTTPRequestHandler):
         def send_head(self):
             if asked is not None:
                 asked.append(self.path)
+            if login and self.headers["Authorization"] != f"Basic {base64.b64encode(login.encode()).decode()}":
+                self.send_error(401)
+                return None
             if redirect:
                 self.send_response(302)
                 self.send_header("Location", redirect + self.path)
@@ -1111,6 +1115,121 @@ def wait_started(running):
         if running.started:
             return
         time.sleep(0.05)
+
+
+MIRROR_LOGIN = "reader:pass word"
+
+
+def zone_post(message, folder=None, files=None, **raw):
+    """A post that the QQ Zone mirror sent as ``message``, with ``files`` in its folder: their contents by the end of
+    their names, <place>.<ending>."""
+    add(message, "", 3)
+    MsgLog.update(slave_origin_uid="qzone.mirror 20001").where(MsgLog.master_msg_id == message).execute()
+    qzone.QzonePost.insert(key=f"s{message}", uin=20001, time=0, raw=json.dumps(raw)).execute()
+    digest = hashlib.sha256(f"s{message}".encode()).hexdigest()
+    for name, content in (files or {}).items():
+        (folder / digest[:2]).mkdir(parents=True, exist_ok=True)
+        (folder / digest[:2] / f"{digest}-{name}").write_bytes(content)
+
+
+@pytest.fixture
+def mirror(bot, bridge, tmp_path):
+    """The mirror's tables, and its folder on a server that wants a login; ``asked`` has the paths asked of it."""
+    database.create_tables([qzone.QzonePost, qzone.QzoneAuthor])
+    folder, password, asked = tmp_path / "dav" / "zone", tmp_path / "login.env", []
+    folder.mkdir(parents=True)
+    password.write_text(f"QQIMG_WEBDAV_PASSWORD='{MIRROR_LOGIN.partition(':')[2]}'\n")
+    with file_server(folder.parent, asked, login=MIRROR_LOGIN) as url:
+        bridge.media.saved = qzone.Saved(f"{url}/zone", "reader", str(password))
+        yield types.SimpleNamespace(folder=folder, url=url, asked=asked)
+
+
+def zone_picture(size="1", **more):
+    """A picture as QQ Zone's feed has it, or with ``videodata`` one that holds a video."""
+    return {"photourl": {size: {"url": "https://qq.example/1"}}, **more}
+
+
+FILM = {"videourl": "https://qq.example/2"}
+MP4 = b"\0\0\0\x18ftypmp42\0\0\0\0mp42isom" + bytes(200_000)
+
+
+def test_get_media_gives_each_picture_and_video_of_a_qq_zone_post(bridge, mirror):
+    files = {"c0.jpg": png("red"), "p0.jpg": png("blue"), "p2.jpg": png("green"), "o0.jpg": png("blue", (30, 30))}
+    files |= {"v0.mp4": MP4, "p1.mp4": MP4 + b"1", "p1.jpg": png("red"), "ov0.mp4": MP4 + b"2"}
+    of_post = [zone_picture(), {"photourl": {}}, zone_picture(videodata=FILM), zone_picture("0", videodata=FILM)]
+    original = {"cell_video": FILM, "cell_pic": {"picdata": [zone_picture()]}}
+    card = {"picdata": zone_picture()}
+    zone_post(
+        "-1001.7", mirror.folder, files, cell_left_thumb=card, video=FILM, pic={"picdata": of_post}, original=original
+    )
+    in_order = ["c0.jpg", "v0.mp4", "p0.jpg", "p1.mp4", "p2.jpg", "ov0.mp4", "o0.jpg"]
+
+    shown = colors(call(bridge.server, "get_media", {"message": "-1001.7"}).content)
+    assert [color for color in shown if isinstance(color, str)] == ["red", "blue", "green", "blue"]
+    listed = answer(call(bridge.server, "get_media", {"message": "-1001.7", "urls_only": True}))["files"]
+    assert [about["id"] for about in listed] == [f"-1001.7#{n}" for n in range(1, 8)]
+    assert [about for about in shown if isinstance(about, dict)] == [{**listed[0], "id": "-1001.7"}, *listed[1:]]
+    for about, name in zip(listed, in_order, strict=True):
+        content = files[name]
+        kind = ("Video", "video/mp4") if name.endswith("mp4") else ("Photo", "image/png")
+        assert (about["type"], about["mime"]) == kind, name
+        assert (about["size"], about["copy"]) == (len(content), "mirror"), name
+        assert bridge.get(about["url"].removeprefix(bridge.url)).content == content, name
+    assert (listed[0]["width"], listed[0]["height"]) == (40, 20)
+    assert answer(call(bridge.server, "get_media", {"message": "-1001.7#4"})) == listed[3]
+    rest = bridge.get(listed[1]["url"].removeprefix(bridge.url), Range="bytes=150000-")
+    assert (rest.status_code, rest.content) == (206, MP4[150_000:])
+
+
+def test_a_file_of_a_qq_zone_post_that_cannot_be_had_is_said_to_be_missing_or_to_be_tried_later(
+    bridge, mirror, tmp_path, caplog
+):
+    caplog.set_level(logging.DEBUG)
+    zone_post(
+        "-1001.7", mirror.folder, {"p0.jpg": png("red")}, pic={"picdata": [zone_picture(), zone_picture()]}, video=FILM
+    )
+    zone_post("-1001.8", summary={"summary": "words"})
+    said = []
+
+    def given(message, status):
+        result = call(bridge.server, "get_media", {"message": message})
+        got = bridge.get("/media/" + message.replace("#", "?part="))
+        assert got.status_code == status
+        said.extend([got.text, *(block.text for block in result.content if block.type == "text")])
+        return colors(result.content)
+
+    for message in ("-1001.8", "-1001.8#1"):
+        (nothing,) = given(message, 404)
+        assert nothing["note"] == "only text, no picture or file"
+    assert mirror.asked == []
+    film, red, _, second = given("-1001.7", 404)
+    assert (red, film["type"], second["type"]) == ("red", "Video", "Photo")
+    assert all(about["error"].startswith("not saved: ") and "url" not in about for about in (film, second))
+
+    login = bridge.media.saved
+    with file_server(tmp_path / "dav") as elsewhere, file_server(tmp_path, redirect=elsewhere) as redirecting:
+        for wrong in (
+            {"url": f"{mirror.url}/not-mounted"},
+            {"url": f"http://127.0.0.1:{free_port()}/zone"},
+            {"url": f"{redirecting}/zone"},
+            {"user": "somebody"},
+            {"password_file": str(tmp_path / "none")},
+        ):
+            bridge.media.saved = login._replace(**wrong)
+            (about,) = given("-1001.7#2", 503)
+            assert "try again later" in about["error"] and "url" not in about, wrong
+    bridge.media.saved = None
+    (about,) = given("-1001.7#2", 404)
+    assert "no files of QQ Zone posts are saved here" in about["error"]
+    said = "".join(said) + caplog.text
+    assert not [secret for secret in (mirror.url, redirecting, "pass word", "login.env") if secret in said]
+
+
+def test_a_message_of_the_mirror_without_its_tables_has_only_text(bot, bridge):
+    add("-1001.7", "", 3)
+    MsgLog.update(slave_origin_uid="qzone.mirror 20001").where(MsgLog.master_msg_id == "-1001.7").execute()
+    about = answer(call(bridge.server, "get_media", {"message": "-1001.7"}))
+    assert about["note"] == "only text, no picture or file"
 
 
 def test_http_needs_the_token_and_a_local_host(bot):

@@ -1,13 +1,19 @@
 """The posts behind the messages of the QQ Zone mirror (efb-qzone-middleware), from its tables in ETM's database.
 
 ETM logs a mirrored post without its text, at the time it was sent to Telegram. The mirror has the post itself in
-qzone_post, by the row's slave message id. The mirror is another plugin that may not be there, so it is not imported.
+qzone_post, by the row's slave message id, and may use a folder with its pictures and videos. The mirror is another
+plugin that may not be there, so it is not imported.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+from base64 import b64encode
+from pathlib import Path
+from typing import NamedTuple
+from urllib.request import Request
 
 from efb_telegram_master.db import BaseModel, MsgLog, database
 from efb_telegram_master.db_runtime import current_schema
@@ -38,6 +44,26 @@ class QzoneAuthor(BaseModel):
 
     class Meta:
         table_name = "qzone_author"
+
+
+class Saved(NamedTuple):
+    """The folder with the files of the posts, on a WebDAV server, and the login for it, as the mirror's config has
+    them."""
+
+    url: str
+    user: str | None = None
+    password_file: str | None = None  # holds the password, or a line QQIMG_WEBDAV_PASSWORD=<password>
+
+    def request(self, name: str) -> Request:
+        """A GET of a file in the folder, or of the folder itself if ``name`` is empty."""
+        request = Request(f"{self.url}/{name}")
+        if self.user:
+            password = Path(self.password_file).expanduser().read_text("utf-8").strip()
+            if line := re.search(r"^QQIMG_WEBDAV_PASSWORD=(.*)$", password, re.MULTILINE):
+                password = line[1].strip().strip("'\"")
+            login = b64encode(f"{self.user}:{password}".encode()).decode()
+            request.add_unredirected_header("Authorization", f"Basic {login}")
+        return request
 
 
 def installed() -> bool:
@@ -71,6 +97,43 @@ def may_have(words: list[str]):
     )
     # Compared as a value, PostgreSQL looks up the post of each row. For an EXISTS it may read the whole table instead.
     return MsgLog.slave_origin_uid.startswith(CHATS) & (post == 1)
+
+
+def files(row: MsgLog) -> list[list[str]]:
+    """The pictures and videos of the post that a row of the message log stands for, in the post's order, each as the
+    names in the folder that it can have: a picture that holds a video is there as that, or else as a picture. [] for a
+    row that is no post."""
+    if not (row.slave_origin_uid.startswith(CHATS) and installed()):
+        return []
+    found = QzonePost.get_or_none(QzonePost.key == row.slave_message_id)
+    if found is None:
+        return []
+    post = json.loads(found.raw)
+    card, original = post.get("cell_left_thumb") or {}, post.get("original") or {}
+    digest = hashlib.sha256(found.key.encode()).hexdigest()
+
+    def names(place: str, *endings: str) -> list[str]:
+        return [f"{digest[:2]}/{digest}-{place}.{ending}" for ending in endings]
+
+    def video(place: str, data: dict | None, *still: str) -> list[list[str]]:
+        return [names(place, "mp4", *still)] if (data or {}).get("videourl") else []
+
+    def pictures(place: str, data: list | dict | None) -> list[list[str]]:
+        given = []
+        for picture in [data] if isinstance(data, dict) else data or []:  # a shared link has only one
+            sizes = picture.get("photourl") or {}
+            if (sizes.get("1") or sizes.get("0") or {}).get("url"):  # the mirror does not count one without
+                at = f"{place}{len(given)}"
+                given += video(at, picture.get("videodata"), "jpg") or [names(at, "jpg")]
+        return given
+
+    return [
+        *pictures("c", card.get("picdata")),
+        *video("v0", post.get("video")),
+        *pictures("p", (post.get("pic") or {}).get("picdata")),
+        *video("ov0", original.get("cell_video")),
+        *pictures("o", (original.get("cell_pic") or {}).get("picdata")),
+    ]
 
 
 def text(raw: str) -> str:
