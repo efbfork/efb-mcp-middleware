@@ -4,6 +4,7 @@ has: pictures shrunk for an agent to look at, and any file as it is, to download
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import io
 import logging
@@ -13,11 +14,15 @@ import re
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import urllib.error
 import urllib.request
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from itertools import zip_longest
 from pathlib import Path
+from time import monotonic
 from typing import BinaryIO, NamedTuple
 from urllib.parse import urlsplit
 
@@ -54,6 +59,10 @@ SIGHTED = """SELECT DISTINCT md5 FROM image_sighting INDEXED BY idx_sighting_msg
 WAITING = "SELECT next_try_at FROM pending WHERE chat_module_id = ? AND chat_uid = ? AND msg_uid = ?"
 # Seconds to wait for these tables, and for the backup server, before Telegram's copy is given.
 TABLE_WAIT, BACKUP_WAIT = 0.5, 10
+# A call that describes many files gives at most so many, which is as many as one message in Telegram can hold, and asks
+# Telegram and the backup server for so many at once. After so many seconds it starts no more.
+MAX_FILES, AT_ONCE, DESCRIBE_TIME = 50, 4, 30
+START = 64 * 1024  # bytes read at most of a file that is only described
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -100,6 +109,7 @@ class Media:
         self.url = url
         self.backup = backup
         self.sightings = sightings
+        self._one_query = threading.Lock()
 
     @property
     def bot_manager(self):
@@ -110,95 +120,133 @@ class Media:
         size and download URL of a file; the same again for each picture that never reached Telegram, or why it cannot be
         given. A merged message without #n gives the first of its files in Telegram. The backup server's copy of a
         picture goes before Telegram's. ``key`` makes the key with which the URL needs no header."""
-        row_id, n = parse_message_id(message)
+        row, parts, n = self._asked(message, self._look_up)
+        missing = [i for i in parts.pictures if i not in parts.files]
+        numbers = [n] if n else [*sorted(parts.files)[:1], *missing] or [0]  # 0: there is only text
+        return [item for i in numbers for item in self._part(message, row, parts, i, max_side, key)]
+
+    def describe(self, messages: list[str], key: Callable[[str], str] | None = None) -> dict:
+        """The descriptions that get() gives, without the pictures and from no more than the start of each file: in
+        ``files`` one for each id, for a message without #n one for each file or picture in it. ``left`` has the ids to
+        call again with, if there are more than MAX_FILES or DESCRIBE_TIME was up."""
+        look_up = functools.cache(self._look_up)  # many ids can be of one merged message
+        work: list[tuple[str, Callable[[], list] | None]] = []
+        for message in messages:
+            if len(work) >= MAX_FILES:
+                work.append((message, None))
+                continue
+            try:
+                row, parts, n = self._asked(message, look_up)
+            except ValueError as error:
+                work.append((message, lambda about={"id": message, "error": str(error)}: [about]))
+                continue
+            numbers = [n] if n else sorted({*parts.files, *parts.pictures}) or [0]
+            for i in numbers:
+                one_of_several = n is None and i and (parts.merged or len(numbers) > 1)
+                part = f"{row.master_msg_id}#{i}" if one_of_several else message
+                work.append((part, functools.partial(self._part, part, row, parts, i, None, key)))
+        end = monotonic() + DESCRIBE_TIME
+        with ThreadPoolExecutor(AT_ONCE) as pool:
+            jobs = [job for _, job in work[:MAX_FILES]]
+            done = list(pool.map(lambda job: job() if monotonic() < end else None, jobs))
+        left = [part for (part, _), described in zip_longest(work, done) if described is None]
+        return {"files": [about for described in done for about in described or []], "left": left}
+
+    def _look_up(self, row_id: str) -> tuple[MsgLog, Parts] | None:
         with connection_scope(database):
             row = self.reader.row(row_id)
-            if row is None:
-                raise ValueError(f"No message {message}")
-        parts = _parts(row)
-        if n is not None and n not in parts.ids:
+        return None if row is None else (row, _parts(row))
+
+    def _asked(self, message: str, look_up: Callable) -> tuple[MsgLog, Parts, int | None]:
+        """The row of the message id ``message``, its parts, and the number of the one asked for, if the id has one."""
+        row_id, n = parse_message_id(message)
+        found = look_up(row_id)
+        if found is None:
+            raise ValueError(f"No message {message}")
+        if n is not None and n not in found[1].ids:
             raise ValueError(f"No part #{n} in message {row_id}")
-        stored = self._stored(row, parts, message, n, max_side, key)
-        part = min(parts.files, default=1) if n is None else n
-        file = parts.files.get(part)
+        return *found, n
+
+    def _part(self, message: str, row: MsgLog, parts: Parts, i: int, max_side: int | None, key) -> list:
+        """Part ``i`` of the message asked for as ``message``: its picture, if it has one, and its description; without
+        ``max_side`` only the description."""
+        file = parts.files.get(i)
+        if file is None and i in parts.pictures:
+            return self._stored(message, row, parts, i, max_side, key)
         if file is None:
-            note = "this part is no longer in the message" if n in parts.gone else "only text, no picture or file"
-            return stored or [{"id": message, "type": "Text", "mime": None, "note": note}]
+            note = "this part is no longer in the message" if i in parts.gone else "only text, no picture or file"
+            return [{"id": message, "type": "Text", "mime": None, "note": note}]
         about = {"id": message, "type": file.media_type, "mime": file.mime}
         target = f"/media/{row.master_msg_id}"
         if file is not row:  # one of several files that the message can have
-            about["id"] = f"{row.master_msg_id}#{part}"
-            target += f"?part={part}"
+            about["id"] = f"{row.master_msg_id}#{i}"
+            target += f"?part={i}"
         url = self._link(target, key)
-        original = self._original(file, parts.pictures.get(part, {}))
+        original = self._original(file, parts.pictures.get(i, {}))
         if original:
             try:
-                with self._from_backup(original["url"], BACKUP_WAIT) as source:
-                    data = source.read()
+                data, known = self._fetched(original["url"], BACKUP_WAIT, max_side)
             except Exception as error:  # noqa: BLE001 - whatever it is, Telegram has a copy
                 log.info("MCP bridge: Telegram's copy of %s is given (%s)", message, type(error).__name__)
             else:
-                return [*_kept(data, {**about, "mime": None, "md5": original["md5"]}, url, max_side), *stored]
+                return _kept(data, {**about, "mime": None, "md5": original["md5"], **known}, url, max_side)
         try:
             given = self._file(file)
             about |= {"size": given.file_size, "url": url}
             if not _is_picture(file):
-                return [about, *stored]
+                return [about]
             with _open(given.file_path) as source:
+                if max_side is None:
+                    md5 = {"md5": original["md5"]} if original else {}
+                    return [{**about, **md5, **_start(source)[1], "copy": "telegram"}]
                 data = source.read()
             same = original and hashlib.md5(data).hexdigest() == original["md5"].lower()
             about["copy"] = "original" if same else "telegram"
             picture = _still(data, max_side)
         except Unavailable as error:
-            return [{**about, "error": str(error)}, *stored]
+            return [{**about, "error": str(error)}]
         except Exception as error:  # noqa: BLE001 - a broken download or a format nothing here reads
             log.warning("MCP bridge: picture of %s not shown (%s)", message, type(error).__name__)
-            return [{**about, "error": "the picture cannot be shown; download the file from its url"}, *stored]
-        return [ImageResult(data=picture, format="jpeg"), about, *stored]
+            return [{**about, "error": "the picture cannot be shown; download the file from its url"}]
+        return [ImageResult(data=picture, format="jpeg"), about]
 
     def _link(self, target: str, key: Callable[[str], str] | None) -> str:
         """The URL of ``target``, a path that may ask for a part, with a key for exactly that if ``key`` makes them."""
         return self.url + target + (f"{'&' if '?' in target else '?'}key={key(target)}" if key else "")
 
-    def _stored(self, row, parts: Parts, message: str, n: int | None, max_side: int, key) -> list:
-        """The pictures of the message, or of its part #n, that never reached Telegram, each with its description."""
-        result = []
-        for i, image in parts.pictures.items():
-            if n not in (None, i) or i in parts.files:  # get() gives the better of the two
-                continue
-            numbered = parts.merged or i > 1
-            part = f"{row.master_msg_id}#{i}" if numbered else message
-            about = {"id": part, "type": "Photo", "mime": None}
+    def _stored(self, message: str, row: MsgLog, parts: Parts, i: int, max_side: int | None, key) -> list:
+        """Part ``i`` as _part() gives it, for a picture that never reached Telegram."""
+        image, numbered = parts.pictures[i], parts.merged or i > 1
+        part = f"{row.master_msg_id}#{i}" if numbered else message
+        about = {"id": part, "type": "Photo", "mime": None}
+        with self._one_query:  # the parts of describe() together take one database connection, not one each
             later = self.reader.sent_later(*parts.ids[i])
+        if later:
+            about["sent_later_as"] = later
+        try:
+            # The log has an address only for a picture that the server had; one from the sightings is a guess.
+            wait = 60 if image and max_side else BACKUP_WAIT
+            image = image or self._sighted(*parts.ids[i])
+            if image:
+                about["md5"] = image["md5"]
+            if "url" not in image:
+                raise Unavailable(NOT_STORED if image else NOT_KNOWN, 404)
+            data, known = self._fetched(image["url"], wait, max_side)
+        except Exception as error:  # noqa: BLE001 - a failed download; the others still count
+            if isinstance(error, Unavailable):
+                about["error"] = str(error)
+                if error.status == 404 and not later:
+                    about["error"] += f"; {self._outlook(*parts.ids[i])}"
+            else:
+                log.warning("MCP bridge: stored picture of %s not available (%s)", part, type(error).__name__)
+                about["error"] = "the picture cannot be fetched from the backup server"
             if later:
-                about["sent_later_as"] = later
-            try:
-                # The log has an address only for a picture that the server had; one from the sightings is a guess.
-                wait = 60 if image else BACKUP_WAIT
-                image = image or self._sighted(*parts.ids[i])
-                if image:
-                    about["md5"] = image["md5"]
-                if "url" not in image:
-                    raise Unavailable(NOT_STORED if image else NOT_KNOWN, 404)
-                with self._from_backup(image["url"], wait) as source:
-                    data = source.read()
-            except Exception as error:  # noqa: BLE001 - a failed download; the others still count
-                if isinstance(error, Unavailable):
-                    about["error"] = str(error)
-                    if error.status == 404 and not later:
-                        about["error"] += f"; {self._outlook(*parts.ids[i])}"
-                else:
-                    log.warning("MCP bridge: stored picture of %s not available (%s)", part, type(error).__name__)
-                    about["error"] = "the picture cannot be fetched from the backup server"
-                if later:
-                    about["error"] = "not here: the picture came later, in the message sent_later_as"
-                result.append(about)
-                continue
-            if magic.from_buffer(data, mime=True).startswith("video/"):  # an album can hold videos too
-                about["type"] = "Video"
-            target = f"/media/{row.master_msg_id}" + (f"?part={i}" if numbered else "")
-            result += _kept(data, about, self._link(target, key), max_side)
-        return result
+                about["error"] = "not here: the picture came later, in the message sent_later_as"
+            return [about]
+        if magic.from_buffer(data, mime=True).startswith("video/"):  # an album can hold videos too
+            about["type"] = "Video"
+        target = f"/media/{row.master_msg_id}" + (f"?part={i}" if numbered else "")
+        return _kept(data, {**about, **known}, self._link(target, key), max_side)
 
     def open(self, message: str, part: int | None = None) -> tuple[BinaryIO, str | None]:
         """The file of a message, or of part ``part`` of a merged one, to read and close, and its size in bytes if
@@ -291,6 +339,16 @@ class Media:
             log.warning("MCP bridge: the backup server did not give a picture (%s)", type(error).__name__)
             raise Unavailable("the backup server does not give the picture now; try again later", 503) from None
 
+    def _fetched(self, address: str, wait: float, max_side: int | None) -> tuple[bytes, dict]:
+        """The backup server's picture at ``address`` and its size, or without ``max_side`` what _start() gives of it."""
+        with self._from_backup(address, wait) as source:
+            if max_side:
+                data = source.read()
+                return data, {"size": len(data)}
+            size = source.headers["Content-Length"]
+            data, sides = _start(source)
+            return data, {**({"size": int(size)} if size else {}), **sides}
+
     def _file(self, row: MsgLog):
         """Telegram's answer about the row's file, asked by the bot that holds it. Its ``file_path`` contains a bot
         token: it is never logged or returned."""
@@ -339,10 +397,13 @@ def _parts(row) -> Parts:
     return Parts(bool(aggregate), files, pictures, ids | more, gone)
 
 
-def _kept(data: bytes, about: dict, url: str, max_side: int) -> list:
-    """The backup server's copy of a picture, whose MD5 ``about`` has, to look at, and its description."""
+def _kept(data: bytes, about: dict, url: str, max_side: int | None) -> list:
+    """The backup server's copy of a picture, whose MD5 and size ``about`` has, to look at, and its description; without
+    ``max_side`` only the description, and then ``data`` is too little to tell whether the copy is the original."""
+    if max_side is None:
+        return [{**about, "url": url, "copy": "backup"}]
     copy = "original" if hashlib.md5(data).hexdigest() == about["md5"].lower() else "re-encoded"
-    about = {**about, "size": len(data), "url": url, "copy": copy}
+    about = {**about, "url": url, "copy": copy}
     try:
         return [ImageResult(data=_still(data, max_side), format="jpeg"), about]
     except Exception as error:  # noqa: BLE001 - a broken file or a format nothing here reads
@@ -360,6 +421,18 @@ def _open(path: str) -> BinaryIO:
     except Exception as error:  # noqa: BLE001 - its text may name the URL or path, so it goes no further
         log.warning("MCP bridge: a file could not be opened (%s)", type(error).__name__)
         raise Unavailable("the file cannot be downloaded from Telegram now; try again later", 503) from None
+
+
+def _start(source: BinaryIO) -> tuple[bytes, dict]:
+    """The start of a file, and a picture's width and height if START bytes tell them, which they do not for a video or
+    a large WebP."""
+    data = b""
+    while len(data) < START and (more := source.read(8192)):
+        data += more
+        with contextlib.suppress(Exception):  # too little yet, or not a picture
+            width, height = Image.open(io.BytesIO(data), formats=FORMATS).size
+            return data, {"width": width, "height": height}
+    return data, {}
 
 
 def _still(data: bytes, max_side: int) -> bytes:
