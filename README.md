@@ -17,15 +17,20 @@ locally; the optional [Cloudflare section](#public-https-cloudflare-access) puts
 - `list_chats` shows every chat in the log with the Telegram topic it is bridged to, and lists one topic group. With
   `topic_group`, `get_messages`, `search_messages` and `get_updates` read all chats of the group at once. A chat can
   also be given as the `t.me/c` link of its topic, or as only the number in its id, such as that of a QQ group. A chat
-  that does not exist is an error, not an empty answer.
+  that does not exist is an error, not an empty answer. `source` keeps the chats of one channel, such as `milkice.qq`,
+  or with a `-` before it leaves them out.
 - `search_messages` finds messages that contain all words of a query, a phrase in quotes counting as one word. With
   `from` or `type` it also lists what one person wrote in all chats, or only pictures, files, uploads to QQ group albums
   or group announcements, without a query.
-- `from` takes a member's name too. If it fits several people, the error lists them with their uids.
+- `from` takes the name of a member, or of the poster of a QQ Zone post, too. If it fits several people, the error lists
+  them with their uids.
 - Messages about QQ group albums have the [album, the upload and its pictures](#qq-group-albums) as fields, and an old
   id of a message that was sent again [leads to the new one](#messages-that-were-sent-again).
 - `reply_to` is the id of the message that a reply answers. For replies in QQ this needs ETM and the QQ plugin of
   2026-12-25 or later; replies logged before that only quote the message in their text.
+- Where [efb-qzone-middleware](https://github.com/efbfork/efb-qzone-middleware) mirrors QQ Zone posts to Telegram, they
+  are read and searched like messages, with the poster's name and, as `original_time`, the time each was published. The
+  chats of the posters are `qzone.mirror <QQ number>`; `list_chats` with `source` set to `-qzone.mirror` leaves them out.
 - With `short`, `get_messages`, `search_messages`, `locate` and `get_updates` give each message as a row instead of an
   object, in about half the size. 200 messages then normally fit into one answer: Claude Code puts an answer of more
   than 50,000 characters into a file and shows the agent only its start.
@@ -350,9 +355,9 @@ ones:
   the list to `get_media`.
 - `declared_count` is the number of files that QQ states. The older kind of these messages has none. If it is higher than
   the number of `pictures`, some did not arrive.
-- Any message, not only these, can have `original_time`: when it was sent, for one that was delivered late. `time` is
-  when it arrived. ETM notes the original time only for the parts of a merged message, which most texts are, and not for
-  a picture or file in a message of its own.
+- Any message, not only these, can have `original_time`: when it was sent, for one that was delivered late, or when it
+  was published, for a QQ Zone post. `time` is when it arrived. ETM notes the original time only for the parts of a
+  merged message, which most texts are, and not for a picture or file in a message of its own.
 
 ### Messages that were sent again
 

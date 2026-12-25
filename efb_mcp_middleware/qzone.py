@@ -1,0 +1,102 @@
+"""The posts behind the messages of the QQ Zone mirror (efb-qzone-middleware), from its tables in ETM's database.
+
+ETM logs a mirrored post without its text, at the time it was sent to Telegram. The mirror has the post itself in
+qzone_post, by the row's slave message id. The mirror is another plugin that may not be there, so it is not imported.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+
+from efb_telegram_master.db import BaseModel, MsgLog, database
+from efb_telegram_master.db_runtime import current_schema
+from peewee import JOIN, SQL, BigIntegerField, ModelSelect, TextField
+
+CHATS = "qzone.mirror "  # each poster is a chat: qzone.mirror <QQ number>
+MENTION = re.compile(r"@\{uin:\d+,nick:([^}]*)\} ?")
+FACE = re.compile(r"\[em\]e\d+\[/em\]")
+LINK = re.compile(r"\{url:([^}]*?),text:([^}]*)\} ?")
+POSTER = re.compile(r"qzone\.qq\.com/(\d+)/")  # in the address of a post
+# Where a word of a text may not be in the post's JSON as it is: JSON escapes some characters, and text() adds others.
+BREAK = re.compile(r'[\s\x00-\x1f"\\@「」：\[\]]+')
+
+
+class QzonePost(BaseModel):
+    key = TextField(primary_key=True)  # msglog.slave_message_id
+    uin = BigIntegerField()
+    time = BigIntegerField()  # of its publication, Unix seconds
+    raw = TextField()  # its row of the friend feed, as JSON
+
+    class Meta:
+        table_name = "qzone_post"
+
+
+class QzoneAuthor(BaseModel):
+    uin = BigIntegerField(primary_key=True)
+    name = TextField()
+
+    class Meta:
+        table_name = "qzone_author"
+
+
+def installed() -> bool:
+    """Whether the mirror's tables are there."""
+    return {"qzone_post", "qzone_author"} <= set(database.get_tables(schema=current_schema(database.obj)))
+
+
+def names() -> dict[str, str]:
+    """The posters' nicknames by chat id."""
+    return {f"{CHATS}{author.uin}": author.name for author in QzoneAuthor.select().limit(10000)}
+
+
+def posts(row_ids: list[str]) -> ModelSelect:
+    """The posts of these rows of the message log, as (master_msg_id, JSON, Unix time, poster's name or None)."""
+    return (
+        MsgLog.select(MsgLog.master_msg_id, QzonePost.raw, QzonePost.time, QzoneAuthor.name)
+        .join(QzonePost, on=QzonePost.key == MsgLog.slave_message_id)
+        .join(QzoneAuthor, JOIN.LEFT_OUTER, on=QzoneAuthor.uin == QzonePost.uin)
+        .where(MsgLog.master_msg_id.in_(row_ids))
+        .tuples()
+    )
+
+
+def may_have(words: list[str]):
+    """Whether a row of the message log is a post that may have all ``words``. This looks at its whole JSON, of which
+    the text is a small part, so text() has to confirm it."""
+    # A face is [表情] only in the text, so no part of that is looked for. A split's empty ends are left out by this too.
+    pieces = {piece for word in words for piece in BREAK.split(word) if piece not in "表情"}
+    post = QzonePost.select(SQL("1")).where(
+        QzonePost.key == MsgLog.slave_message_id, *(QzonePost.raw.contains(piece) for piece in pieces)
+    )
+    # Compared as a value, PostgreSQL looks up the post of each row. For an EXISTS it may read the whole table instead.
+    return MsgLog.slave_origin_uid.startswith(CHATS) & (post == 1)
+
+
+def text(raw: str) -> str:
+    """The text of a post: the note about an album, its title, its words, a shared link as [title] address and summary,
+    and a post it passes on as 「author：words」."""
+    post = json.loads(raw)
+    card, original = post.get("cell_left_thumb") or {}, post.get("original") or {}
+    author = ((original.get("cell_userinfo") or {}).get("user") or {}).get("nickname")
+    passed_on = _words(
+        (original.get("cell_title") or {}).get("title"), (original.get("cell_summary") or {}).get("summary")
+    )
+    if passed_on and not author:  # QQ gives neither the author nor the words of some; the number is in the address
+        address = POSTER.search((post.get("comm") or {}).get("orglikekey") or "")
+        author = address and address[1]
+    passed_on = "：".join(part for part in (author, passed_on) if part)
+    parts = [
+        _words(*((post.get(field) or {}).get(field) for field in ("remark", "title", "summary"))),
+        f"[{card.get('title') or ''}] {card['actionturl']}" if card.get("actionturl") else card.get("title"),
+        card.get("summary"),
+        passed_on and f"「{passed_on}」",
+    ]
+    return "\n".join(part for part in parts if part)
+
+
+def _words(*parts: str | None) -> str:
+    """These parts of a post, one under the other, with QQ's marks for faces, links and mentions as plain text and
+    without the colon it puts before the words of a post passed on."""
+    lines = (LINK.sub(r"[\2] \1 ", MENTION.sub(r"@\1 ", FACE.sub("[表情]", part or ""))) for part in parts)
+    return "\n".join(line for line in (line.removeprefix("：").strip() for line in lines) if line)

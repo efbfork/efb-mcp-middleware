@@ -7,7 +7,9 @@ Times in ETM's tables are naive UTC; times given to and returned from here are i
 from __future__ import annotations
 
 import datetime
+import functools
 import logging
+import operator
 import pickle
 import re
 import threading
@@ -24,6 +26,8 @@ from peewee import SQL, Asc, Desc, Function, OperationalError, PostgresqlDatabas
 from peewee import Tuple as Key
 from telegram.error import BadRequest, Forbidden
 from telegram.helpers import escape_markdown
+
+from . import qzone
 
 log = logging.getLogger(__name__)
 
@@ -392,10 +396,11 @@ class Reader:
 
     # ---- tools
 
-    def list_chats(self, query=None, type=None, active_since=None, limit=50, topic_group=None) -> dict:
+    def list_chats(self, query=None, type=None, active_since=None, limit=50, topic_group=None, source=None) -> dict:
         """Chats with their topic, last message time and the number of Telegram messages (an aggregate counts once)
         since ``active_since`` (default: the last 7 days). With ``active_since`` only chats active since then, with
-        ``topic_group`` only chats with a topic in it. A chat ETM has no name for has only its id."""
+        ``topic_group`` only chats with a topic in it, with ``source`` only chats of this channel, or with "-" before it
+        only chats of the others. A chat ETM has no name for has only its id."""
         since = self._utc(active_since) if active_since else _now() - RECENT
         with connection_scope(database):
             topics = {topic.slave_uid: topic for topic in self._topics(topic_group)}
@@ -421,7 +426,13 @@ class Reader:
                 known = set(activity)
             else:
                 known = set(topics) if topic_group else {*infos, *topics, *self._logged()}
+            if source:
+                channel, others = source.removeprefix("-"), source.startswith("-")
+                known = {chat for chat in known if (chat.partition(" ")[0] == channel) != others}
+            posters = qzone.names() if self._mirrored(known) else {}
         chats = [self._chat(chat, infos.get(chat), *activity.get(chat, (None, 0))) for chat in known]
+        for chat in chats:
+            chat["name"] = chat["name"] or posters.get(chat["chat"])
         if query:
             chats = [c for c in chats if query.lower() in f"{c['alias'] or ''} {c['name'] or ''} {c['chat']}".lower()]
         if type:
@@ -581,16 +592,25 @@ class Reader:
         notes: list[str] = []
         found: list[dict] = []
 
-        def take(row, below=None):
-            """Add the row's hits between the times given, newest first, only the children numbered below ``below`` if
-            given."""
-            # An aggregate's text keeps removed children: a hit counts only in an active child's own text.
-            for received, n, message in reversed(self._expand(row, names)):
-                if received < start or border and received >= border or below is not None and n >= below:
-                    continue
-                text = message["text"].lower()
-                if all(word.lower() in text for word in words) and _matches(message, sender, type):
-                    found.append(message)
+        def take(rows, below=None) -> bool:
+            """Add the hits of ``rows`` between the times given, newest first, only the children numbered below ``below``
+            if given, and move ``edge`` past the rows. False if the search ends among them: with a full page, or
+            because its time was up."""
+            nonlocal edge
+            for at in range(0, len(rows), BATCH):  # a post of the mirror is large, so not all at once
+                part = rows[at : at + BATCH]
+                items = [item for row in part for item in reversed(self._expand(row, names))]
+                if len(found) > limit or words and not self._fill_in([message for *_, message in items], running):
+                    return False
+                # An aggregate's text keeps removed children: a hit counts only in an active child's own text.
+                for received, n, message in items:
+                    if received < start or border and received >= border or below is not None and n >= below:
+                        continue
+                    text = message["text"].lower()
+                    if all(word.lower() in text for word in words) and _matches(message, sender, type):
+                        found.append(message)
+                edge = (part[-1].time, part[-1].master_msg_id)
+            return True
 
         with connection_scope(database):
             chats = self._chats([chat] if chat else [], topic_group)
@@ -606,38 +626,38 @@ class Reader:
                     f"a search covers 30 days, so since was moved to {moved}; give that as until for older ones"
                 )
             sender = self._sender(from_, chats, running)
+            texts = [MsgLog.text.contains(word) for word in words]
+            if words and self._mirrored(chats):
+                texts = [functools.reduce(operator.and_, texts) | qzone.may_have(words)]
             clauses = [
-                *(MsgLog.text.contains(word) for word in words),
+                *texts,
                 *_may_match(sender, type),
                 _not_echo(),
                 self._within(chats),
             ]
             floor = start - AGGREGATE_SPAN  # rows from here on can have parts after start
+            edge = (top, anchor)  # everything from here on has been read
             if below:
-                take(self.row(anchor), below)
+                take([self.row(anchor)], below)
             # Within one chat the index gives the order, and a query stops at its LIMIT. Over several chats a query reads
             # every row of its time range, so go back in ranges that do not overlap, each read by one query. So also in
             # one chat for a sender or type: reading the pickles of weeks can take longer than a search may.
             several = chats is None or len(chats) > 1
             reach = SLICE if several or sender or type else WINDOW
-            edge = (top, anchor)  # everything from here on has been read
             scanned, exhausted = 0, False
             while len(found) <= limit and scanned < MAX_SCAN and not exhausted:
                 low = max(floor, edge[0] - reach)
                 size = MAX_SCAN - scanned if several else BATCH
                 select = MsgLog.select().where(MsgLog.time >= low, _beyond(*edge, later=False), *clauses)
                 batch = running.rows(select.order_by(MsgLog.time.desc(), MsgLog.master_msg_id.desc()).limit(size))
-                if batch is None:
+                if batch is None or not take(batch):
                     break
                 scanned += len(batch)
-                for row in batch:
-                    take(row)
-                if len(batch) == size:
-                    edge = (row.time, row.master_msg_id)
-                elif low > floor:
-                    edge, reach = (low, None), min(2 * reach, SEARCH_SLICE)
-                else:
-                    exhausted = True
+                if len(batch) < size:
+                    if low > floor:
+                        edge, reach = (low, None), min(2 * reach, SEARCH_SLICE)
+                    else:
+                        exhausted = True
         self._name(found[:limit], names, running)
         self._link(found[:limit], running)
         cursor, incomplete = None, {}
@@ -841,7 +861,9 @@ class Reader:
     def _name(self, messages: list[dict], names: dict, running: Running | None = None) -> None:
         """Name the authors that have none yet (a row of its own has only the uid): as ETM knows them now, else as a
         merged message near theirs does. Neither depends on what else is in the answer, so a message has the same name in
-        every answer. Only for those still left ``names`` counts, then the uid."""
+        every answer. Only for those still left ``names`` counts, then the uid. Posts of the QQ Zone mirror get theirs,
+        with their text, from its tables."""
+        self._fill_in(messages)
         places: dict[tuple, list[dict]] = {}  # messages by what the name depends on
         for message in messages:
             sender = message["from"]
@@ -854,6 +876,34 @@ class Reader:
         for place, unnamed in places.items():
             for message in unnamed:
                 message["from"]["name"] = near.get(place) or names.get(place[:2]) or place[1]
+
+    @staticmethod
+    def _mirrored(chats) -> bool:
+        """Whether posts of the QQ Zone mirror can be in ``chats`` (None: every readable chat) and its tables are there."""
+        return (chats is None or any(chat.startswith(qzone.CHATS) for chat in chats)) and qzone.installed()
+
+    def _fill_in(self, messages: list[dict], running: Running | None = None) -> bool:
+        """Give the posts of the QQ Zone mirror among ``messages`` their text, the time they were published and the
+        poster's name. False if ``running`` ended before that."""
+        # A post is never part of a merged message, so ETM gives it no original time: one that has it was filled in before.
+        bare = [m for m in messages if m["chat"].startswith(qzone.CHATS) and "original_time" not in m]
+        if not bare:
+            return True
+        with connection_scope(database):
+            if not qzone.installed():
+                return True
+            query = qzone.posts([message["id"] for message in bare])
+            rows = running.rows(query) if running else list(query)
+        if rows is None:
+            return False
+        posts = {row_id: post for row_id, *post in rows}
+        for message in bare:
+            if message["id"] in posts:
+                raw, published, name = posts[message["id"]]
+                message["text"] = qzone.text(raw)
+                message["original_time"] = self._out(datetime.datetime.fromtimestamp(published, datetime.timezone.utc))
+                message["from"]["name"] = name
+        return True
 
     @staticmethod
     def _in_memory(chat: str, uid: str | None) -> str | None:
@@ -968,7 +1018,8 @@ class Reader:
     def _sender(self, who: str | None, chats: list[str] | None, running: Running) -> str | None:
         """The sender for _matches: a name becomes the uid of the one person it fits, all else stays as it is. It fits
         those with exactly this name, or if there are none, those with it as a part of theirs, among the members ETM has
-        in memory and the authors of merged messages: in one chat those of the last 30 days, else of the last 7."""
+        in memory, the posters of the QQ Zone mirror and the authors of merged messages: in one chat those of the last 30
+        days, else of the last 7."""
         who = (who or "").strip()
         if not who or who in ("me", "others") or UID.fullmatch(who):
             return who or None
@@ -990,6 +1041,9 @@ class Reader:
         for row in rows:
             children = (row.aggregate or {}).get("children", [])
             seen += [(member_uid(child["author_uid"]), child.get("author_name")) for child in children]
+        if self._mirrored(chats):
+            posters = qzone.names().items()
+            seen += [(chat.partition(" ")[2], name) for chat, name in posters if "*" in scope or chat in scope]
         if any(uid == who for uid, _ in seen):
             return who
         for fits in (str.__eq__, str.__contains__):

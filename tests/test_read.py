@@ -4,6 +4,7 @@ import contextlib
 import datetime
 import functools
 import itertools
+import json
 import pickle
 import tempfile
 import threading
@@ -23,7 +24,7 @@ from peewee import SqliteDatabase
 from playhouse.pool import PooledPostgresqlDatabase
 from telegram.error import BadRequest, TimedOut
 
-from efb_mcp_middleware import read
+from efb_mcp_middleware import qzone, read
 from efb_mcp_middleware.read import Reader, Running, parse_message_id
 
 QQ = "milkice.qq group_1"
@@ -712,6 +713,159 @@ def test_postgresql_finds_the_messages_that_replies_answer(postgres):
         for answered in ("a2", "p1", "gone"):
             add(QQ, yesterday(10, 1), f"to {answered}", misc={"reply_to": answered})
     assert linked(Reader().get_messages(QQ)) == {"to a2": f"{merged}#2", "to p1": photo}
+
+
+MIRROR = "qzone.mirror 20001"
+PUBLISHED = 1355702400  # 2012-12-17 08:00 in Shanghai
+
+
+def post(at, raw, uin="20001"):
+    """A post as the QQ Zone mirror sent it to Telegram at this time: ETM's row has no text."""
+    master_id = add(f"qzone.mirror {uin}", at)
+    MsgLog.update(slave_member_uid=f"qzone.mirror {uin}").where(MsgLog.master_msg_id == master_id).execute()
+    raw = json.dumps(raw if isinstance(raw, dict) else {"summary": {"summary": raw}}, ensure_ascii=False)
+    qzone.QzonePost.insert(key=f"s{master_id}", uin=uin, time=PUBLISHED, raw=raw).execute()
+    return master_id
+
+
+@pytest.fixture
+def mirror(reader):
+    database.create_tables([qzone.QzonePost, qzone.QzoneAuthor])
+    qzone.QzoneAuthor.insert_many([(20001, "小明"), (20002, "小红")]).execute()
+    return reader
+
+
+ALBUM = "上传了1张照片到相册《春游》"
+CARD = {"title": "一首歌", "actionturl": "https://example.com/s", "summary": "3 次播放"}
+
+
+@pytest.mark.parametrize(
+    "raw, text",
+    [
+        ("到了[em]e100[/em]\n@{uin:20002,nick:小红}看 @{uin:20002,nick:小红} 看", "到了[表情]\n@小红 看 @小红 看"),
+        ({"remark": {"remark": ALBUM}}, ALBUM),
+        ("看{url:https://example.com/?a=1,b,text:网页链接}吧", "看[网页链接] https://example.com/?a=1,b 吧"),
+        ({"title": {"title": "《日志》"}, "summary": {"summary": " 正文"}}, "《日志》\n正文"),
+        (
+            {"summary": {"summary": "好听"}, "cell_left_thumb": CARD, "original": {"cell_comm": {}}},
+            "好听\n[一首歌] https://example.com/s\n3 次播放",
+        ),
+        (
+            {
+                "summary": {"summary": "同感"},
+                "original": {
+                    "cell_userinfo": {"user": {"nickname": "小红"}},
+                    "cell_title": {"title": "：《日志》"},
+                    "cell_summary": {"summary": "：下雪了"},
+                },
+            },
+            "同感\n「小红：《日志》\n下雪了」",
+        ),
+        (
+            {
+                "comm": {"orglikekey": "http://user.qzone.qq.com/20003/mood/abc"},
+                "original": {"cell_summary": {"summary": "暂不支持查看。"}},
+            },
+            "「20003：暂不支持查看。」",
+        ),
+        ({"pic": {"picdata": [{}]}}, ""),
+    ],
+)
+def test_a_post_has_its_text_the_time_it_was_published_and_its_person(mirror, raw, text):
+    at = now() - datetime.timedelta(hours=1)
+    master_id = post(at, raw)
+    page = mirror.get_messages(MIRROR)["messages"]
+    assert [(m["id"], m["text"], m["type"]) for m in page] == [(master_id, text, "text")]
+    assert page[0]["from"] == {"uid": "20001", "name": "小明", "me": False}
+    assert page[0]["original_time"] == "2012-12-17T08:00:00+08:00"
+    assert page[0]["time"] == mirror._out(at)
+    assert mirror.locate(master_id)["message"] == page[0]
+
+
+@pytest.mark.parametrize(
+    "arguments, found",
+    [
+        ({"query": "下雪"}, ["message", "hers", "his"]),
+        ({"query": "下雪 HELLO"}, ["his"]),
+        ({"query": '"下雪了 hello"'}, ["his"]),
+        ({"query": '说"下雪'}, ["his"]),  # JSON has a backslash between these
+        ({"query": "@小红"}, ["his"]),
+        ({"query": '"@小红 [表情]说"'}, ["his"]),  # JSON has another mark for a face
+        ({"query": "[表情]"}, ["his"]),
+        ({"query": "情]说"}, ["his"]),
+        ({"query": "下雪", "chat": MIRROR}, ["his"]),
+        ({"query": "下雪", "from_": "20002"}, ["hers"]),
+        ({"query": "下雪", "chat": QQ}, ["message"]),
+        ({"query": "summary"}, []),  # in the JSON of each post, not in its text
+        ({"from_": "20001"}, ["his"]),
+    ],
+)
+def test_search_finds_posts_by_their_text(mirror, arguments, found):
+    t = yesterday(10, 0)
+    ids = {
+        "his": post(t, '@{uin:20002,nick:小红} [em]e100[/em]说"下雪了 hello"'),
+        "hers": post(t + datetime.timedelta(minutes=1), "下雪", uin="20002"),
+        "message": add(QQ, t + datetime.timedelta(minutes=2), "下雪了"),
+    }
+    result = mirror.search_messages(**arguments)
+    assert [m["id"] for m in result["messages"]] == [ids[name] for name in found] and not result["has_more"]
+
+
+@pytest.mark.parametrize("queries", [2, 3, 4])
+@pytest.mark.parametrize("arguments", [{}, {"chat": MIRROR}])
+def test_a_search_cut_short_among_posts_misses_none(mirror, monkeypatch, queries, arguments):
+    monkeypatch.setattr(read, "BATCH", 2)
+    t = now() - datetime.timedelta(hours=1)
+    words = ["hit", "miss", "miss", "hit", "miss", "hit", "hit"]
+    rows = [post(t - datetime.timedelta(minutes=n), {"summary": {"summary": w}, "hit": 1}) for n, w in enumerate(words)]
+    wanted, ids, page = [row for row, word in zip(rows, words) if word == "hit"], [], {"cursor": None, "since": None}
+    while len(ids) < 100 and ("messages" not in page or page["has_more"]):
+        page = mirror.search_messages(
+            "hit", since=page["since"], until=page["cursor"], limit=2, running=Short(queries), **arguments
+        )
+        ids += [m["id"] for m in page["messages"]]
+        assert all(m["text"] == "hit" for m in page["messages"])
+    assert ids == wanted
+
+
+def test_postgresql_finds_a_post_by_its_text(postgres):
+    t = yesterday(10, 0)
+    with database.obj:
+        database.create_tables([qzone.QzonePost, qzone.QzoneAuthor])
+        row, _ = post(t, "100% 下雪"), post(t, "1000 下雪")
+    assert [m["id"] for m in Reader().search_messages('"0% 下"')["messages"]] == [row]
+
+
+def test_a_poster_can_be_given_by_name(mirror):
+    at = yesterday(10, 0)
+    his, hers = post(at, "下雪"), post(at, "下雪", uin="20002")
+    assert [m["id"] for m in mirror.get_messages(MIRROR, from_="小明")["messages"]] == [his]
+    assert [m["id"] for m in mirror.search_messages("下雪", from_="小红")["messages"]] == [hers]
+    with pytest.raises(ValueError, match="'小' fits several people.*: 20001 小明, 20002 小红$"):
+        mirror.search_messages(from_="小")
+    with pytest.raises(ValueError, match="Nobody called '小红'"):
+        mirror.get_messages(MIRROR, from_="小红")
+    with pytest.raises(ValueError, match="Nobody called '小明'"):
+        Reader(chats=[QQ]).search_messages(from_="小明")
+
+
+def test_messages_of_a_mirror_without_its_tables_stay_as_etm_has_them(reader):
+    row = add(MIRROR, yesterday(10, 0), who="20001")
+    (message,) = reader.get_messages(MIRROR)["messages"]
+    assert (message["id"], message["text"], message["from"]["name"]) == (row, "", "20001")
+    assert "original_time" not in message
+    assert reader.search_messages("下雪")["messages"] == []
+    assert [(c["chat"], c["name"]) for c in reader.list_chats(query="qzone")["chats"]] == [(MIRROR, None)]
+
+
+def test_chats_of_the_mirror_have_names_and_can_be_left_out(mirror):
+    post(yesterday(10, 0), "下雪")
+    chats = [(c["chat"], c["name"]) for c in mirror.list_chats()["chats"]]
+    assert chats == [(MIRROR, "小明"), (QQ, "爬山群"), (WX, "老王")]
+    assert [c["chat"] for c in mirror.list_chats(query="小明")["chats"]] == [MIRROR]
+    assert [c["chat"] for c in mirror.list_chats(source="qzone.mirror")["chats"]] == [MIRROR]
+    assert [c["chat"] for c in mirror.list_chats(source="-qzone.mirror")["chats"]] == [QQ, WX]
+    assert [m["name"] for m in mirror.get_chat(MIRROR)["members"]] == ["小明"]
 
 
 def test_locate_each_kind(reader, chat_with_aggregate):
