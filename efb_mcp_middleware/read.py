@@ -35,13 +35,16 @@ MASTER = "blueset.telegram"
 SELF = "__self__"
 BATCH = 200  # rows per query
 MAX_SCAN = 2000  # rows one call reads at most
-WINDOW = datetime.timedelta(days=30)  # the longest time range one call reads
+WINDOW = datetime.timedelta(days=30)  # the longest time range one call reads, but get_messages with a sender goes on
 RECENT = datetime.timedelta(days=7)  # default range of search, list_chats activity and get_chat members
 SLICE = datetime.timedelta(hours=1)  # the first time range read when the rows of several chats are put in order
-# The longest time range one query of a search over several chats reads. For one of weeks PostgreSQL may read the whole
-# table instead of using the index.
+# The longest time range one query over several chats reads. For one of weeks PostgreSQL may read the whole table instead
+# of using the index.
 SEARCH_SLICE = datetime.timedelta(days=1)
-SEARCH_TIME = 10  # seconds a search may take, waiting included: forwarding needs the same database and processors
+SENDER_SLICE = datetime.timedelta(days=7)  # the same for a sender in one chat: a week of a busy one can take 5 seconds
+# Seconds a search, or get_messages with a sender, may take, waiting included: forwarding needs the same database and
+# processors.
+SEARCH_TIME = 10
 NEAR = datetime.timedelta(minutes=10)  # locate by time without a chat looks this far either side
 # ETM keeps appending children to an aggregate while they arrive within its idle window, so an aggregate grows long
 # after its row's time (the longest seen spanned 1.8 h); get_updates re-reads rows this far behind its cursor. A photo
@@ -317,22 +320,6 @@ def _beyond(time: datetime.datetime, row_id: str | None, later: bool):
     return key > at if later else key < at
 
 
-def _in_order(clauses, start, stop, later: bool, limit: int, several: bool) -> list[MsgLog]:
-    """The first ``limit`` rows matching ``clauses`` from the time ``start`` to ``stop`` in (time, master_msg_id) order,
-    or in reverse if not ``later``. ``clauses`` themselves leave out the rows before ``start``. The index gives this
-    order only within one chat: over ``several`` the database sorts every row in the range, so read a short range first
-    and double it until it holds enough rows."""
-    order = (MsgLog.time, MsgLog.master_msg_id) if later else (MsgLog.time.desc(), MsgLog.master_msg_id.desc())
-    query = MsgLog.select().where(*clauses).order_by(*order).limit(limit)
-    reach = SLICE if several else abs(stop - start)
-    while True:
-        edge = min(start + reach, stop) if later else max(start - reach, stop)
-        rows = list(query.where(MsgLog.time <= edge if later else MsgLog.time >= edge))
-        if len(rows) == limit or edge == stop:
-            return rows
-        reach *= 2
-
-
 class Running:
     """A search while it runs. Its time counts from here, and another thread can stop it."""
 
@@ -377,6 +364,38 @@ class Running:
             if getattr(error.orig, "pgcode", None) != "57014":  # query_canceled, by the time limit or by stop()
                 raise
             return None
+
+
+def _scan(clauses, edge, stop, later: bool, take, full, reach, longest=SEARCH_SLICE, size=BATCH, running=None):
+    """Give ``take`` the rows matching ``clauses`` in (time, master_msg_id) order, or in reverse if not ``later``, from
+    the place ``edge``, a time and a master_msg_id or None, to the time ``stop``, at most BATCH rows at once. This ends
+    when ``full`` is true, ``take`` returns False, MAX_SCAN rows have been read or the time of ``running``, if given, is
+    up. Returns the place up to which every row has been taken, and whether that is ``stop``.
+
+    Within one chat the index gives this order, and a query stops at its LIMIT, ``size``. Over several chats, or where
+    ``clauses`` match few rows, a query reads every row of its time range. So go on in ranges that do not overlap, each
+    read by one query: the first as long as ``reach``, each one after it twice as long, up to ``longest``."""
+    order = (MsgLog.time, MsgLog.master_msg_id) if later else (MsgLog.time.desc(), MsgLog.master_msg_id.desc())
+    scanned = 0
+    while not full() and scanned < MAX_SCAN:
+        far = min(edge[0] + reach, stop) if later else max(edge[0] - reach, stop)
+        limit = min(size, MAX_SCAN - scanned)
+        within = MsgLog.time <= far if later else MsgLog.time >= far
+        query = MsgLog.select().where(within, _beyond(*edge, later), *clauses).order_by(*order).limit(limit)
+        rows = running.rows(query) if running else list(query)
+        if rows is None:
+            break
+        scanned += len(rows)
+        for at in range(0, len(rows), BATCH):  # a post of the QQ Zone mirror is large, so not all at once
+            part = rows[at : at + BATCH]
+            if full() or take(part) is False:
+                return edge, False
+            edge = (part[-1].time, part[-1].master_msg_id)
+        if len(rows) < limit:
+            if far == stop:
+                return edge, True
+            edge, reach = (far, None), min(2 * reach, longest)
+    return edge, False
 
 
 class Reader:
@@ -475,35 +494,47 @@ class Reader:
         result["members_seen_since"] = self._out(since)
         return result
 
-    def get_messages(self, chat=None, before=None, after=None, from_=None, limit=50, topic_group=None) -> dict:
+    def get_messages(
+        self, chat=None, before=None, after=None, from_=None, limit=50, topic_group=None, running=None
+    ) -> dict:
         """Messages of ``chat``, or of all chats with a topic in ``topic_group``, in time order: the newest ``limit``,
         or those before/after a time or message id. ``from_`` is "me", "others", a member's uid or name. While
         ``has_more``, pass ``cursor`` again as ``before`` (if this call had no ``after``) or as ``after`` to get the
-        next page. One call reads at most 30 days. ``note`` is there only if an argument was not taken as it is."""
+        next page. One call reads at most 30 days, or with ``from_`` on to the first (or latest) message there is, but
+        only as long as a search may take or until ``running`` is stopped. ``incomplete`` is there only if the page is
+        not full and there may be more, and says how far it got. ``note`` is there only if an argument was not taken as
+        it is."""
         names: dict = {}
-        page = self._page(names, chat, before, after, from_, limit, topic_group)
-        self._name(page["messages"], names)
-        self._link(page["messages"])
+        page = self._page(names, chat, before, after, from_, limit, topic_group, running)
+        self._name(page["messages"], names, running)
+        self._link(page["messages"], running)
         return page
 
-    def _page(self, names: dict, chat=None, before=None, after=None, from_=None, limit=50, topic_group=None) -> dict:
+    def _page(
+        self, names: dict, chat=None, before=None, after=None, from_=None, limit=50, topic_group=None, running=None
+    ) -> dict:
         """What get_messages returns, before _name and _link."""
         if not chat and not topic_group:
             raise ValueError("Give a chat or a topic group, or use search_messages, which can do without")
+        running = running or Running()
         notes: list[str] = []
         with connection_scope(database):
             chats = self._chats([chat] if chat else [], topic_group)
+            several = len(chats) > 1
             low = self._position(chats, after, later=True, notes=notes)
             high = self._position(chats, before, later=False, notes=notes)
-            sender = self._sender(from_, chats, Running())
+            sender = self._sender(from_, chats, running)
             since, until = low and low[3], high and high[3]
             descending = after is None
             start, end = (high, low) if descending else (low, high)
             origin = start[0] if start else _now()
-            boundary = origin + (-WINDOW if descending else WINDOW)
+            if not sender:
+                boundary = origin + (-WINDOW if descending else WINDOW)
+            elif descending:  # who may seldom write, so as far as there are rows
+                boundary = self._first(chats) or origin
+            else:
+                boundary = end[0] if end else _now()
             clauses = [self._within(chats), _not_echo()]
-            if start:
-                clauses.append(_beyond(start[0], start[1], later=not descending))
             if end:
                 clauses.append(_beyond(end[0], end[1], later=descending))
             found: list[dict] = []
@@ -524,23 +555,26 @@ class Reader:
                     if _matches(message, sender):
                         found.append(message)
 
-            if start and start[2]:
-                take(self.row(start[1]), (start, True), (end, False))
-            scanned, last, exhausted = 0, None, False
-            while len(found) <= limit and scanned < MAX_SCAN:
-                left = clauses
-                if last is not None:
-                    origin = last.time
-                    left = [*clauses, _beyond(origin, last.master_msg_id, later=not descending)]
-                batch = _in_order(left, origin, boundary, not descending, BATCH, several=len(chats) > 1)
-                scanned += len(batch)
-                for last in batch:
-                    take(last)
+            def take_page(rows):
+                for row in rows:
                     if len(found) > limit:
                         break
-                if len(batch) < BATCH:
-                    exhausted = True
-                    break
+                    take(row)
+
+            if start and start[2]:
+                take(self.row(start[1]), (start, True), (end, False))
+            begin = (origin, start and start[1])
+            edge, exhausted = _scan(
+                [*clauses, *_may_match(sender, None)],
+                begin,
+                boundary,
+                not descending,
+                take_page,
+                lambda: len(found) > limit,
+                reach=SLICE if several or sender else WINDOW,
+                longest=SEARCH_SLICE if several else SENDER_SLICE,
+                running=running if sender else None,
+            )
             # An end anchor (there is one only when paging forward) gives its children before #n last, and only once
             # the 30 days reach its row; until then the next page starts from the window's edge.
             end_children = end and end[2] and (not start or end[1] != start[1])
@@ -551,15 +585,20 @@ class Reader:
             if len(found) > limit:
                 cursor = _resume(found[limit - 1]["id"], border, not descending)
             elif not exhausted:
-                cursor = _resume(last.master_msg_id, border, not descending)
-            else:
+                cursor = _resume(edge[1] or edge[0], border, not descending)
+            elif not sender:
                 # The 30 days ran out short of a page: point past them if the chat has older (newer) rows.
                 past = MsgLog.time < boundary if descending else MsgLog.time > boundary
                 rest = MsgLog.select(MsgLog.master_msg_id).where(*clauses, past).limit(1)
                 if (descending or boundary < _now()) and ((end_beyond and end[2] > 1) or rest.exists()):
+                    edge = (boundary, None)
                     cursor = _resume(boundary, border, not descending)
-        page = found[:limit]
+        page, incomplete = found[:limit], {}
+        if cursor and len(found) <= limit:
+            how_far = self._how_far(edge, begin, border, not descending)
+            incomplete = {"incomplete": f"{how_far} with cursor as {'before' if descending else 'after'}."}
         return {
+            **incomplete,
             **({"note": "; ".join(notes)} if notes else {}),
             "messages": page[::-1] if descending else page,
             "has_more": cursor is not None,
@@ -594,22 +633,17 @@ class Reader:
 
         def take(rows, below=None) -> bool:
             """Add the hits of ``rows`` between the times given, newest first, only the children numbered below ``below``
-            if given, and move ``edge`` past the rows. False if the search ends among them: with a full page, or
-            because its time was up."""
-            nonlocal edge
-            for at in range(0, len(rows), BATCH):  # a post of the mirror is large, so not all at once
-                part = rows[at : at + BATCH]
-                items = [item for row in part for item in reversed(self._expand(row, names))]
-                if len(found) > limit or words and not self._fill_in([message for *_, message in items], running):
-                    return False
-                # An aggregate's text keeps removed children: a hit counts only in an active child's own text.
-                for received, n, message in items:
-                    if received < start or border and received >= border or below is not None and n >= below:
-                        continue
-                    text = message["text"].lower()
-                    if all(word.lower() in text for word in words) and _matches(message, sender, type):
-                        found.append(message)
-                edge = (part[-1].time, part[-1].master_msg_id)
+            if given. False if the search's time was up before it had their texts."""
+            items = [item for row in rows for item in reversed(self._expand(row, names))]
+            if words and not self._fill_in([message for *_, message in items], running):
+                return False
+            # An aggregate's text keeps removed children: a hit counts only in an active child's own text.
+            for received, n, message in items:
+                if received < start or border and received >= border or below is not None and n >= below:
+                    continue
+                text = message["text"].lower()
+                if all(word.lower() in text for word in words) and _matches(message, sender, type):
+                    found.append(message)
             return True
 
         with connection_scope(database):
@@ -636,28 +670,21 @@ class Reader:
                 self._within(chats),
             ]
             floor = start - AGGREGATE_SPAN  # rows from here on can have parts after start
-            edge = (top, anchor)  # everything from here on has been read
             if below:
                 take([self.row(anchor)], below)
-            # Within one chat the index gives the order, and a query stops at its LIMIT. Over several chats a query reads
-            # every row of its time range, so go back in ranges that do not overlap, each read by one query. So also in
-            # one chat for a sender or type: reading the pickles of weeks can take longer than a search may.
+            # Also in one chat reading the pickles of weeks for a sender or type can take longer than a search may.
             several = chats is None or len(chats) > 1
-            reach = SLICE if several or sender or type else WINDOW
-            scanned, exhausted = 0, False
-            while len(found) <= limit and scanned < MAX_SCAN and not exhausted:
-                low = max(floor, edge[0] - reach)
-                size = MAX_SCAN - scanned if several else BATCH
-                select = MsgLog.select().where(MsgLog.time >= low, _beyond(*edge, later=False), *clauses)
-                batch = running.rows(select.order_by(MsgLog.time.desc(), MsgLog.master_msg_id.desc()).limit(size))
-                if batch is None or not take(batch):
-                    break
-                scanned += len(batch)
-                if len(batch) < size:
-                    if low > floor:
-                        edge, reach = (low, None), min(2 * reach, SEARCH_SLICE)
-                    else:
-                        exhausted = True
+            edge, exhausted = _scan(
+                clauses,
+                (top, anchor),
+                floor,
+                False,
+                take,
+                lambda: len(found) > limit,
+                reach=SLICE if several or sender or type else WINDOW,
+                size=MAX_SCAN if several else BATCH,
+                running=running,
+            )
         self._name(found[:limit], names, running)
         self._link(found[:limit], running)
         cursor, incomplete = None, {}
@@ -665,13 +692,9 @@ class Reader:
             cursor = _resume(found[limit - 1]["id"], border, later=False)
         elif not exhausted:
             cursor = _resume(edge[1] or edge[0], border, later=False)
-            if edge == (top, anchor):
-                why = "The database is busy, so no more messages were searched. In a few minutes, call again"
-            else:
-                back = self._out(min(edge[0], end))
-                why = f"Only messages back to {back} were searched; older ones may match too. Call again"
+            how_far = self._how_far(edge, (top, anchor), border, later=False)
             less = "search less: name a chat or a topic_group, or give a later since."
-            incomplete = {"incomplete": f"{why} with cursor as until, or {less}"}
+            incomplete = {"incomplete": f"{how_far} with cursor as until, or {less}"}
         return {
             **incomplete,
             **({"note": "; ".join(notes)} if notes else {}),
@@ -745,7 +768,17 @@ class Reader:
             chats = self._chats(chats or [], topic_group)
             scope = self._within(chats)
             several = chats is None or len(chats) > 1
-            new = _in_order([MsgLog.time > cursor, scope, _not_echo()], cursor, settled, True, UPDATES_MAX, several)
+            new: list[MsgLog] = []
+            _scan(
+                [scope, _not_echo()],
+                (cursor, None),
+                settled,
+                True,
+                lambda rows: new.extend(rows[: UPDATES_MAX - len(new)]),
+                lambda: len(new) == UPDATES_MAX,
+                reach=SLICE if several else WINDOW,
+                size=UPDATES_MAX,
+            )
             older = list(
                 MsgLog.select()
                 .where(MsgLog.time > cursor - AGGREGATE_SPAN, MsgLog.time <= cursor, scope, _not_echo())
@@ -1014,6 +1047,23 @@ class Reader:
             if cursor:
                 return time, None, None, border
         return time - AGGREGATE_SPAN if later else time + AGGREGATE_SPAN, None, None, time
+
+    @staticmethod
+    def _first(chats: list[str]) -> datetime.datetime | None:
+        """The time of the first row of ``chats``. This looks it up in the index for each chat; MIN over several would
+        read all their entries."""
+        each = ValuesList([(chat,) for chat in chats], alias="each")
+        first = MsgLog.select(fn.MIN(MsgLog.time)).where(MsgLog.slave_origin_uid == each.c.column1)
+        return MsgLog.time.python_value(Select([each], [fn.MIN(first)]).bind(database).scalar())
+
+    def _how_far(self, edge: tuple, begin: tuple, border: datetime.datetime | None, later: bool) -> str:
+        """The start of ``incomplete``, for a call that read from the place ``begin`` to ``edge`` for messages before
+        the time ``border``, or after it if ``later``."""
+        if edge == begin:
+            return "The database is busy, so no more messages were searched. In a few minutes, call again"
+        time = (max if later else min)(edge[0], border or edge[0])
+        to, more = ("up to", "newer") if later else ("back to", "older")
+        return f"Only messages {to} {self._out(time)} were searched; {more} ones may match too. Call again"
 
     def _sender(self, who: str | None, chats: list[str] | None, running: Running) -> str | None:
         """The sender for _matches: a name becomes the uid of the one person it fits, all else stays as it is. It fits

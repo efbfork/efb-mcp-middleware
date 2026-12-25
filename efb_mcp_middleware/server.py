@@ -244,7 +244,7 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
     )
 
     calls = threading.BoundedSemaphore(CONCURRENT_CALLS)
-    wide_search = anyio.Lock()  # held by a search that reads much: each can keep a processor busy
+    wide_search = anyio.Lock()  # held by a call that reads much: each can keep a processor busy
 
     async def in_thread(call, wait=None):
         """What ``call`` returns, run in a worker thread as one of the calls, after at most ``wait`` seconds."""
@@ -258,6 +258,24 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
                 calls.release()
 
         return await anyio.to_thread.run_sync(run)
+
+    async def limited(context: Context, running: Running, work, wide: bool):
+        """What ``work`` returns, which reads until the time of ``running`` is up, waiting included, or the client gives
+        up. If it is ``wide``, no other such call runs meanwhile."""
+
+        async def in_turn():
+            if not wide:
+                return await in_thread(work, max(1, running.left()))
+            # The wait takes no place among the calls. If it uses up the time, the answer only says so.
+            with anyio.move_on_after(running.left()) as waiting:
+                await wide_search.acquire()
+            try:
+                return await in_thread(work, max(1, running.left()))
+            finally:
+                if not waiting.cancelled_caught:
+                    wide_search.release()
+
+        return await unless_given_up(context.request_context.request, running.stop, in_turn)
 
     def tool(fn):
         """Register ``fn``, which runs in a worker thread unless it is async. A refusal becomes an error result for the
@@ -304,7 +322,8 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         return reader.get_chat(chat)
 
     @tool
-    def get_messages(
+    async def get_messages(
+        context: Context,
         chat: TopicOrChat | None = None,
         before: str | None = None,
         after: str | None = None,
@@ -315,16 +334,21 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
     ) -> dict:
         """Messages of a chat, or of all chats in a topic group, in time order: the newest, or those before/after a time
         or message id (one from another chat counts as its time). While has_more, pass cursor as before (or as after, if
-        this call had after) for the next page. For a sender or a type in all chats, use search_messages. Here and in
-        the other lists, a text with media_status stands for a QQ picture whose download failed: with backup, get_media
-        has a copy; with failed, it looks for one and else says whether to ask again later. original_time, where set, is
-        when a message that came late was sent, or when a QQ Zone post, in a chat "qzone.mirror <QQ number>", was
-        published; time, by which all are listed and searched, is when a message reached Telegram. reply_to is the
-        message that a reply answers; it is null if that one is not in the log, and for older replies in QQ, which only
-        quote it at the start of their text. A card about a QQ group album has event (upload or comment) and batch_id,
-        the number of the upload in its album; one about an upload also has album, declared_count if QQ states it, and
-        pictures, the ids to give get_media."""
-        answer = reader.get_messages(chat, before, after, from_, limit, topic_group)
+        this call had after) for the next page; without it, there are no more. With from, a call looks as far back (or
+        on) as the chat goes, unless that takes too long. If a page is not full but there may be more, incomplete says
+        how far the call got. For a sender or a type in all chats, use search_messages. Here and in the other lists, a
+        text with media_status stands for a QQ picture whose download failed: with backup, get_media has a copy; with
+        failed, it looks for one and else says whether to ask again later. original_time, where set, is when a message
+        that came late was sent, or when a QQ Zone post, in a chat "qzone.mirror <QQ number>", was published; time, by
+        which all are listed and searched, is when a message reached Telegram. reply_to is the message that a reply
+        answers; it is null if that one is not in the log, and for older replies in QQ, which only quote it at the start
+        of their text. A card about a QQ group album has event (upload or comment) and batch_id, the number of the
+        upload in its album; one about an upload also has album, declared_count if QQ states it, and pictures, the ids
+        to give get_media."""
+        running = Running()
+        read = functools.partial(reader.get_messages, chat, before, after, from_, limit, topic_group, running)
+        # Nearly every message fits others, so that reads no more than a call without from.
+        answer = await limited(context, running, read, from_ != "others") if from_ else await in_thread(read)
         return as_table(answer) if short else answer
 
     @tool
@@ -350,22 +374,10 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         search = functools.partial(
             reader.search_messages, query, chat, from_, since, until, limit, topic_group, type, running
         )
-
-        async def in_turn():
-            # In one chat too, a search for a sender or type reads the pickles of many merged messages, unless a word
-            # leaves out most of them.
-            if chat and (query.strip() or not (from_ or type)):
-                return await in_thread(search, max(1, running.left()))
-            # The wait takes no place among the calls. If it uses up the time, the search only says so.
-            with anyio.move_on_after(running.left()) as waiting:
-                await wide_search.acquire()
-            try:
-                return await in_thread(search, max(1, running.left()))
-            finally:
-                if not waiting.cancelled_caught:
-                    wide_search.release()
-
-        answer = await unless_given_up(context.request_context.request, running.stop, in_turn)
+        # In one chat too, a search for a sender or type reads the pickles of many merged messages, unless a word leaves
+        # out most of them.
+        wide = not chat or bool(from_ or type) and not query.strip()
+        answer = await limited(context, running, search, wide)
         return as_table(answer) if short else answer
 
     @tool
