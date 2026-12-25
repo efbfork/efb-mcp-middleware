@@ -285,6 +285,7 @@ def test_each_tool_answers_in_its_shape(bot):
     assert anyio.run(tool_names) == TOOLS
     chats = answer(call(server, "list_chats", {}))
     assert [c["chat"] for c in chats["chats"]] == [QQ] and chats["chats"][0]["messages_since"] == 5
+    assert answer(call(server, "list_chats", {"source": "-milkice.qq"}))["chats"] == []
     assert [m["uid"] for m in answer(call(server, "get_chat", {"chat": QQ}))["members"]] == ["10001"]
     page = answer(call(server, "get_messages", {"chat": QQ, "from": "others", "limit": 2}))
     assert [m["id"] for m in page["messages"]] == ["-1001.4", "-1001.5"] and page["has_more"]

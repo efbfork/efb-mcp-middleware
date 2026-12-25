@@ -283,12 +283,20 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         active_since: Time | None = None,
         limit: Annotated[int, Field(ge=1, le=500)] = 50,
         topic_group: TopicGroup = None,
+        source: Annotated[
+            str | None,
+            Field(
+                description='Only chats of this channel, the first word of a chat id, e.g. "milkice.qq"; with - before '
+                'it only those of the others: "-qzone.mirror" leaves out the QQ Zone posters'
+            ),
+        ] = None,
     ) -> dict:
         """Chats, most recently active first, with the last message time and the number of messages since
         active_since (default: the last 7 days), and the Telegram topic each is bridged to. query matches name, alias
         or chat id; type is group or private. With active_since only chats active since then, with topic_group only
-        the chats with a topic in it. Name and type are null for a chat known only by its messages or topic."""
-        return reader.list_chats(query, type, active_since, limit, topic_group)
+        the chats with a topic in it. Name and type are null for a chat known only by its messages or topic. A chat
+        "qzone.mirror <QQ number>" has the QQ Zone posts of the person it is named after; its type is null."""
+        return reader.list_chats(query, type, active_since, limit, topic_group, source)
 
     @tool
     def get_chat(chat: TopicOrChat) -> dict:
@@ -310,10 +318,12 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         this call had after) for the next page. For a sender or a type in all chats, use search_messages. Here and in
         the other lists, a text with media_status stands for a QQ picture whose download failed: with backup, get_media
         has a copy; with failed, it looks for one and else says whether to ask again later. original_time, where set, is
-        when a message that came late was sent. reply_to is the message that a reply answers; it is null if that one is
-        not in the log, and for older replies in QQ, which only quote it at the start of their text. A card about a QQ
-        group album has event (upload or comment) and batch_id, the number of the upload in its album; one about an
-        upload also has album, declared_count if QQ states it, and pictures, the ids to give get_media."""
+        when a message that came late was sent, or when a QQ Zone post, in a chat "qzone.mirror <QQ number>", was
+        published; time, by which all are listed and searched, is when a message reached Telegram. reply_to is the
+        message that a reply answers; it is null if that one is not in the log, and for older replies in QQ, which only
+        quote it at the start of their text. A card about a QQ group album has event (upload or comment) and batch_id,
+        the number of the upload in its album; one about an upload also has album, declared_count if QQ states it, and
+        pictures, the ids to give get_media."""
         answer = reader.get_messages(chat, before, after, from_, limit, topic_group)
         return as_table(answer) if short else answer
 

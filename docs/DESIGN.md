@@ -33,6 +33,7 @@ EFB 进程
 | `msglog` | 消息：`master_msg_id`（`<tg_chat_id>.<tg_msg_id>`）、`master_msg_id_alt`、`slave_origin_uid`、`slave_member_uid`、`slave_message_id`、`text`、`msg_type`、`media_type`、`file_id`、`sent_to`、`master_message_thread_id`、`time`、`pickle` |
 | `topicassoc` | 聊天在哪个 Telegram 话题组（`topic_chat_id`）的哪个话题（`message_thread_id`）里。一个聊天只在一个话题里，所以一个话题就是一个聊天，一个话题组就是一批聊天 |
 | `msglogmember` | 合并消息里每条子消息的 `master_msg_id`、`slave_origin_uid`、`slave_message_id`，用来按 slave 消息 ID 反查 |
+| `qzone_post`、`qzone_author` | 空间镜像插件（efb-qzone-middleware）的表，没装就没有：每条动态的 `key`、发布时间 `time`（Unix 秒）和原始 JSON `raw`；每个人的昵称 `name` |
 
 `locate` 不查 `topicassoc`：Telegram 链接直接换算成 `master_msg_id`，再由 `msglog` 查到聊天。
 
@@ -87,6 +88,13 @@ EFB 进程
   - 只算列表里有的消息：不算 QQ 回显的那份，也不算已删除或已重发的子消息。找不到是正常的，给 `null`。
   - 一个 ID 可以有几条消息：QQ 私聊的 ID 过几天会重复，微信一条带几篇文章的消息分成几行。取回复之前最近的一条，之前没有就取之后最近的（重发过的）。
   - 实测 36 条真实的 QQ 回复（群聊 24 条，私聊 12 条）都找到了，能比对原话的 31 条全部相符。一页 200 条全是回复时，这条查询用 0.05–0.34 秒。
+- **QQ 空间动态**：镜像把每个好友的动态发成一个聊天 `qzone.mirror <QQ 号>`。这些行在 `msglog` 里没有文字，`time` 是发到 Telegram 的时间，
+  一次补发几千条旧动态时，这些时间都挤在一两天里。动态本身在镜像的 `qzone_post` 里，`key` 就是这一行的 `slave_message_id`。
+  - 回答里有这种消息时，多一条按主键和 `key` 查的查询，填上文字、昵称和 `original_time`（发布时间）。`time` 不变，列表、翻页和搜索的时间范围照旧都按它算。
+  - 文字从 JSON 里取：相册说明、日志标题、正文、分享卡片（和别处的链接卡片同一种写法），转发的原动态写成 `「作者：文字」`。QQ 表情写成 `[表情]`。
+    QQ 不给出内容的原动态，照它给的那句话写，作者只有 QQ 号。只有图片的动态没有文字。
+  - 只读在 Telegram 里有消息的动态，因为都从 `msglog` 的行出发。
+  - 这是别的插件的表，所以每次先看表在不在；不在时这些消息和 ETM 记的一样，没有文字。
 - **没发到 Telegram 的图**：`pickle['images']` 按源消息记下图片，`{(slave_origin_uid, slave 消息 ID): {"md5": …, "url": …}}`，
   `url` 是备份服务器上的地址，服务器上没有这张图时不写。ETM 不用它。
   它是事后批量补的，新下载失败的图没有这个记录，只有一段固定的文字（`[Image download failed…]`，可能带一行链接）。
@@ -119,7 +127,7 @@ ID 约定：
 `chats` 配置里没有 `*` 时，只在列出的聊天里找。`send_message` 只认完整的 ID，免得发错地方。
 
 `from` 除了 `me`、`others` 和 uid，也可以写名字：先找名字完全相同的人，没有再找名字里含有它的，不分大小写。只符合一个人就用他的 uid，几个人就报错并列出 uid 和名字，没有人也报错。
-- 找的范围是 ETM 内存里这些聊天的成员，加上合并消息里的作者：一个聊天看最近 30 天，几个聊天或全部聊天看最近 7 天。合并消息的文字里有作者名，所以先用文字筛，再读最近 500 条的 `pickle`（`SENDER_ROWS`）：
+- 找的范围是 ETM 内存里这些聊天的成员、`qzone_author` 里的昵称（要读的聊天里有空间动态时；ETM 内存里没有这些人），加上合并消息里的作者：一个聊天看最近 30 天，几个聊天或全部聊天看最近 7 天。合并消息的文字里有作者名，所以先用文字筛，再读最近 500 条的 `pickle`（`SENDER_ROWS`）：
   发言多的人 30 天有近 2000 条，全读在冷缓存下要 4 秒。这条查询最多 5 秒，超时就报错，让 Agent 改用 uid。
   实测最忙的 12 个聊天里 41 个名字：40 个找到本人，1 个有几个人符合；中位 0.4 秒，最慢 3.3 秒（冷缓存）。
 - 回答里给出的 uid 都可以原样传回来，不会当成名字去找：全是数字（QQ、QQ 空间）、8 位十六进制（微信）、`__self__` 这样的，
@@ -130,7 +138,7 @@ ID 约定：
 
 | 工具 | 参数 | 返回 |
 |---|---|---|
-| `list_chats` | `query?`、`type?`、`active_since?`、`limit=50`（最多 500，最大的话题组有 312 个聊天）、`topic_group?` | 名称、类型、最后一条消息的时间、`active_since` 之后的条数、所在话题组（ID 和标题）和话题 ID |
+| `list_chats` | `query?`、`type?`、`active_since?`、`limit=50`（最多 500，最大的话题组有 312 个聊天）、`topic_group?`、`source?`（只要这个 channel 的聊天，前面加 `-` 是只要别的：`-qzone.mirror` 不列空间动态） | 名称、类型、最后一条消息的时间、`active_since` 之后的条数、所在话题组（ID 和标题）和话题 ID |
 | `get_chat` | `chat` | 聊天详情和成员。成员只来自 `msglog` 和合并消息子消息里出现过的作者（不调用 slave 的 `get_chat`），按时间和数量限定，即“最近见过”的成员 |
 | `get_messages` | `chat` 和 `topic_group` 至少给一个、`before?`/`after?`（时间或消息 ID）、`from?`（`me`、`others`、成员 uid，即 `slave_member_uid` 的第二段，或者名字）、`limit=50`（最多 200）、`short=false` | 按时间排序的消息，带 `has_more` 和翻页游标 |
 | `search_messages` | `query?`、`chat?`、`from?`、`since?`、`until?`（时间或消息 ID）、`limit=30`（最多 200）、`topic_group?`、`type?`、`short=false`；`query`、`chat`、`topic_group`、`from`、`type` 至少给一个 | 命中的消息，从新到旧；不给时间范围时只搜最近 7 天，超过 30 天的只搜最后 30 天。带实际搜的 `since` 和 `until`、`has_more` 和翻页游标，没搜完时还有 `incomplete` |
@@ -203,7 +211,7 @@ ID 约定：
  "type": "image", "text": "看这个", "reply_to": "-1001234567890.88120", "media": true}
 ```
 
-下载失败的图多一个 `media_status`，晚到的消息多一个 `original_time`，见 §2。
+下载失败的图多一个 `media_status`，晚到的消息和 QQ 空间动态多一个 `original_time`（原来的发送时间或发布时间），见 §2。
 
 **群相册的消息**多几个字段，都从 QQ 插件写的卡片文字里取，不查库。文字必须从头就是卡片的格式，聊天里提到“群相册”、引用卡片、新建相册和频道帖子都没有这些字段。
 
@@ -256,6 +264,15 @@ ID 约定：
 合并消息的 `msglog.text` 里包含已删除的子消息，命中后要在 active 子消息切出的文字上再确认一次。
 
 `query` 按空白拆成词（全角空格也算），一条消息的文字里每个词都要有，不分大小写和先后。引号 `"…"` 里的算一个词，连同里面的空格。
+
+空间动态的文字只在 `qzone_post.raw` 里，所以有 `query`、范围里又可能有动态时，SQL 对动态那几行改在 `raw` 里找这些词：
+
+- `raw` 平均约 3.4 万字符，文字只占一小部分，所以命中后要取出文字再确认一次。JSON 会转义引号、反斜杠和换行，取文字时又会加上 `「」：` 之类，词在这些地方断开来找。
+  文字里的 `[表情]` 在 JSON 里是 `[em]e100[/em]`，所以断开后只剩“表情”或其中一个字的那一段不在 `raw` 里找，留到确认时核对。这样不会漏掉。
+- 整张表（3.2 万条）在磁盘上 236 MB，解压后约 1.1 GB，所以只查范围内那几行的动态：写成一个按 `key` 取值的子查询，不用 `EXISTS`，因为 PostgreSQL 可能把它改成先读整张表。
+- 确认时每 200 条一批取 `raw`，够一页就停。时间到了没确认完的，从确认到的地方接着搜。
+- 实测全部聊天、7 天（其中约 1.5 万条动态）：没有命中的词从 0.8 秒变成 3 秒，某一个人的动态 0.01–0.15 秒。
+- 每条动态的 JSON 里都有的词（`http`、`title`、`summary` 之类），一次调用确认到 2000 行就停，和别的搜索一样带 `incomplete` 和 `cursor`，要翻几页才能搜完。
 
 `from` 和 `type` 也要按展开后的子消息判断，但不能为此读出范围内的每一行，所以 SQL 先筛一遍，宁可多留，不能漏掉：
 
