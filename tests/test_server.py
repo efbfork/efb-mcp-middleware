@@ -345,7 +345,7 @@ def test_refusals_come_back_as_error_results(bot):
     assert too_long.is_error and "30 days" in too_long.content[0].text
 
 
-def test_searches_over_several_chats_take_turns_and_hold_up_no_other_call(bot, monkeypatch):
+def test_searches_that_read_much_take_turns_and_hold_up_no_other_call(bot, monkeypatch):
     monkeypatch.setattr(read, "SEARCH_TIME", 2)
     reader = Reader()
     search, running, go_on = reader.search_messages, threading.Event(), threading.Event()
@@ -363,15 +363,17 @@ def test_searches_over_several_chats_take_turns_and_hold_up_no_other_call(bot, m
     async def run():
         async with Client(server) as client, anyio.create_task_group() as group:
 
-            async def wait_for_a_turn():
-                waited.append(answer(await client.call_tool("search_messages", {"query": "hello"})))
+            async def wait_for_a_turn(arguments):
+                waited.append(answer(await client.call_tool("search_messages", arguments)))
 
             group.start_soon(client.call_tool, "search_messages", {"query": "first"})
             await anyio.to_thread.run_sync(running.wait, 5)
-            for _ in range(3):  # as many as there are calls at once
-                group.start_soon(wait_for_a_turn)
-            found = answer(await client.call_tool("search_messages", {"query": "hello", "chat": QQ}))
-            assert [m["id"] for m in found["messages"]] == ["-1001.1"]
+            # As many as there are calls at once. One for a sender reads much in one chat too.
+            for arguments in ({"query": "hello"}, {"type": "text"}, {"from": "10001", "chat": QQ}):
+                group.start_soon(wait_for_a_turn, arguments)
+            for arguments in ({}, {"from": "10001"}):
+                found = answer(await client.call_tool("search_messages", {"query": "hello", "chat": QQ, **arguments}))
+                assert [m["id"] for m in found["messages"]] == ["-1001.1"]
             assert not (await client.call_tool("list_chats", {})).is_error
             assert not waited
             with anyio.fail_after(10):  # the time of a search runs while it waits
@@ -816,6 +818,32 @@ def test_a_call_describes_a_limited_number_of_files_and_names_the_others(bridge,
     assert described(every[3:]) == (every[3:], [])
     monkeypatch.setattr(media, "DESCRIBE_TIME", 0)
     assert described(["-1001.2", "-1001.3"]) == ([], ["-1001.2", "-1001.3"])
+
+
+def test_search_by_type_looks_at_each_part_of_a_merged_message(bot):
+    def merge(row, *kinds):
+        """A merged message with a part of each kind. Its row has the kind of the first file."""
+        children = [member(f"{row}#{n}", kind, kind if kind == "Animation" else "Photo", kind) for n, kind in kinds]
+        ranges = [{"origin_uid": QQ, "source_id": c["source_id"], "start": 0, "end": 0} for c in children]
+        merged = {"children": children, "confirmed_text": "", "confirmed_ranges": ranges}
+        add(row, "", 2, "Photo", "red-id", "image/jpeg", {"aggregate": merged}, kind=kinds[0][1])
+
+    merge("-1001.7", (1, "Image"), (2, "Animation"))
+    merge("-1001.8", (1, "Animation"), (2, "Image"))
+    add("-1001.9", "[Image download failed]", 1)
+    server = server_for(bot)
+
+    def found(**arguments):
+        return [m["id"] for m in answer(call(server, "search_messages", arguments))["messages"]]
+
+    assert found(type="animation") == ["-1001.8#1", "-1001.7#2"]
+    assert found(type="image", limit=3) == ["-1001.9", "-1001.8#2", "-1001.7#1"]
+    assert found(type="file") == ["-1001.3"] and found(type="voice") == []
+    assert found(type="text", chat=QQ) == ["-1001.9", "-1001.1"]
+    assert found(type="text", query="world", **{"from": "10001"}) == ["-1001.1"]
+    for arguments, why in (({}, "Give a query"), ({"type": "picture"}, "album_upload")):
+        refused = call(server, "search_messages", arguments)
+        assert refused.is_error and why in refused.content[0].text
 
 
 def test_a_picture_only_on_the_backup_server_has_a_url_that_gives_it_whole(bot, nas, bridge):

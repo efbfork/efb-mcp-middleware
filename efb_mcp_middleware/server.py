@@ -16,7 +16,7 @@ import stat
 import sys
 import threading
 import time
-from typing import Annotated, BinaryIO
+from typing import Annotated, BinaryIO, Literal
 from urllib.parse import quote
 
 import anyio
@@ -68,6 +68,15 @@ Short = Annotated[
     ),
 ]
 From = Annotated[str | None, Field(alias="from", description='"me", "others" or a member uid')]
+Type = Annotated[
+    Literal["text", "image", "animation", "sticker", "video", "voice", "file", "link", "album_upload", "announcement"]
+    | None,
+    Field(
+        description="The type in results. image also finds the texts that stand for a picture whose download failed; "
+        "album_upload finds the message about each upload to a QQ group album, but no comments; announcement finds QQ "
+        "group announcements"
+    ),
+]
 # Tool calls running at once. Each holds one of ETM's database connections (8 by default) while it reads, and
 # forwarding needs the rest.
 CONCURRENT_CALLS = 3
@@ -228,7 +237,7 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
     )
 
     calls = threading.BoundedSemaphore(CONCURRENT_CALLS)
-    wide_search = anyio.Lock()  # held by a search over several chats: each can keep a processor busy
+    wide_search = anyio.Lock()  # held by a search that reads much: each can keep a processor busy
 
     async def in_thread(call, wait=None):
         """What ``call`` returns, run in a worker thread as one of the calls, after at most ``wait`` seconds."""
@@ -291,34 +300,39 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
     ) -> dict:
         """Messages of a chat, or of all chats in a topic group, in time order: the newest, or those before/after a
         time or message id. While has_more, pass cursor as before (or as after, if this call had after) for the next
-        page. Here and in the other lists, a text with media_status stands for a QQ picture whose download failed: with
-        backup, get_media has a copy; with failed, it looks for one and else says whether to ask again later."""
+        page. For a sender or a type in all chats, use search_messages. Here and in the other lists, a text with
+        media_status stands for a QQ picture whose download failed: with backup, get_media has a copy; with failed, it
+        looks for one and else says whether to ask again later."""
         answer = reader.get_messages(chat, before, after, from_, limit, topic_group)
         return as_table(answer) if short else answer
 
     @tool
     async def search_messages(
-        query: str,
         context: Context,
+        query: Annotated[str, Field(description='Words, or phrases in "quotes", that must all be in a message')] = "",
         chat: TopicOrChat | None = None,
         from_: From = None,
         since: Time | None = None,
         until: Annotated[str | None, Field(description="A time, or the cursor of the last call")] = None,
         limit: Limit = 30,
         topic_group: TopicGroup = None,
+        type: Type = None,
         short: Short = False,
     ) -> dict:
-        """Messages containing query (case ignored), newest first, between since and until: by default the last 7
-        days, at most 30 days per call. While has_more, call again with the same arguments, since as this call
-        returned it, and cursor as until for the next page. A search that takes too long is stopped, and incomplete
-        then says how far it got. Name the chat if you know it: searches over several chats wait for each other."""
+        """Messages containing all words of query (case ignored), newest first, between since and until: by default the
+        last 7 days, at most 30 days per call. With chat, topic_group, from or type, query can be left out. While
+        has_more, call again with the same arguments, since as this call returned it, and cursor as until for the next
+        page. A search that takes too long is stopped, and incomplete then says how far it got. Name the chat if you
+        know it: searches over several chats, and those for a sender or type without a query, wait for each other."""
         running = Running()
         search = functools.partial(
-            reader.search_messages, query, chat, from_, since, until, limit, topic_group, running
+            reader.search_messages, query, chat, from_, since, until, limit, topic_group, type, running
         )
 
         async def in_turn():
-            if chat:
+            # In one chat too, a search for a sender or type reads the pickles of many merged messages, unless a word
+            # leaves out most of them.
+            if chat and (query.strip() or not (from_ or type)):
                 return await in_thread(search, max(1, running.left()))
             # The wait takes no place among the calls. If it uses up the time, the search only says so.
             with anyio.move_on_after(running.left()) as waiting:
