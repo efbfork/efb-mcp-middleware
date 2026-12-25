@@ -13,7 +13,7 @@ EFB 进程
  └─ mcp.bridge middleware
       ├─ process_message / process_status：原样放行，什么都不做
       ├─ ETM 的 bot 上的 `/mcp` 命令：管理员新建、更换、撤销 token，批准和结束 OAuth 登录
-      └─ MCP server 线程（asyncio，Streamable HTTP，127.0.0.1:<port>/mcp 或 unix socket，Bearer token（可以有多个）或 OAuth 登录；可选再收 Cloudflare Access 的 JWT）
+      └─ MCP server 线程（asyncio，Streamable HTTP，127.0.0.1:<port>/mcp 或 unix socket，Bearer token（可以有多个）或 OAuth 登录）
            ├─ OAuth 登录：SDK 的授权服务器路由，加上自己的存储和批准页
            ├─ 读：ETM 的模型和连接（`efb_telegram_master.db` 的 `database`），只做查询
            ├─ 看图和下载文件（`/media/<消息 ID>`）：ETM 的 bot_manager.get_file；QQ 图片先从备份服务器下载，空间动态的从镜像存文件的目录下载
@@ -181,7 +181,7 @@ ID 约定：
 
 不管带不带 `from`，这一页没满而后面可能还有时（时间到了、读满 2000 行，或者读完了 30 天），`incomplete` 写明读到了哪个时间，空页也有。
 
-**下载原文件**：`GET /media/<消息 ID>` 返回消息的原文件（备份服务器上有的 QQ 图片给那一份，合并消息里的某一张用 `?part=<n>`），和 `/mcp` 用同一个检查（token、登录或 Access，再加 Host），或者用 `get_media` 给出的带 `key` 的链接，不需要请求头。
+**下载原文件**：`GET /media/<消息 ID>` 返回消息的原文件（备份服务器上有的 QQ 图片给那一份，合并消息里的某一张用 `?part=<n>`），和 `/mcp` 用同一个检查（token 或登录，再加 Host），或者用 `get_media` 给出的带 `key` 的链接，不需要请求头。
 不走 MCP 结果，是因为 base64 会让文件大三分之一，而且客户端对一次结果的大小有限制。
 
 链接是 `/media/<消息 ID>?key=<编号>.<到期时间>.<签名>`，因为用 OAuth 登录的客户端不会把 token 交给 Agent，claude.ai 也加不了请求头。
@@ -192,7 +192,7 @@ ID 约定：
 - 每次都查编号现在的身份，所以更换或撤销 token、结束登录、登录过期后，链接马上失效；已经开始的下载会传完。
 - 有效 1 小时，次数不限：只能用一次的话，遇到 503 重试、先发 HEAD 的客户端和链接预览都会把它用掉。拿到链接的人都能下载这一个文件，所以 `get_media` 的说明里写明链接是私密的。
 - 只认 GET 和 HEAD，路径和查询串必须和签名时逐字相同，别的写法、别的消息、同一条合并消息的别的部分或整条和 `/mcp` 都是 401。Host 检查照旧。
-- 编号随请求走：同一个 MCP 会话里换了 token，得到的是各自的链接。用 Access 的 JWT 进来的请求没有编号，桥也就没法让链接失效，所以只给不带 `key` 的地址。
+- 编号随请求走：同一个 MCP 会话里换了 token，得到的是各自的链接。
 - `key` 不进日志：`sse_starlette`、`peewee` 和 uvicorn 的请求日志里带 `key` 的行都丢掉（uvicorn 的这个日志本来是关的，但同一进程里别的服务可能打开它），工具的报错里抹掉。回答带 `Referrer-Policy: no-referrer`。
 
 不管用哪种方式：
@@ -381,9 +381,6 @@ send_rate_per_minute: 5
 echo_channels: []         # 本插件自己回显的 slave channel id 列表，如 ["blueset.wechat"]
 echo_prefix: "🤖 "
 public_host: null          # 隧道转发来的公网域名，Host 检查也放行它
-access_team: null          # Cloudflare Access 的 team 域名和应用的 AUD；两个都写才开启
-access_aud: null
-access_emails: []          # 非空时，只放行这些 Access 用户
 ```
 
 **token**：固定 token 存在 `<profile>/mcp.bridge/tokens.json`，用 Telegram 命令 `/mcp` 管理；一个都没有也照常启动，带 token 的请求都是 401。
@@ -429,19 +426,15 @@ socket 文件（路径上若是别的文件则报错，不删）。token 和 Hos
 公网 HTTPS（可选，默认关）：隧道加 Cloudflare Access。客户端调用的路径在 Access 里设成公开，桥自己对 token 和登录的检查是那里唯一的保护，所以公开之前要先确认桥对没有
 token 的请求回 401。做法是在 Access 应用的 destination 上加公开路径（public path override）：`/mcp`，要下载文件就加 `/media/*`，要用 OAuth 登录就再加两个 `/.well-known/` 路径、
 `/register`、`/token` 和 `/revoke`。其他路径仍在 Access 登录后面，包括浏览器打开的 `/authorize` 和 `/approve`，等于多一道锁。不要用 Bypass 策略，它会放开整个域名。
-这个应用不开 Managed OAuth，否则由 Cloudflare 代替桥回应客户端的登录。
-
-也可以让 Cloudflare Access 做 OAuth 服务器（Managed OAuth）和登录：`/mcp` 留在 Access 后面，不设成公开（公开路径上 Access 不再签发 JWT）。这时桥只验证 Access 随请求带来的 `Cf-Access-Jwt-Assertion`：用 team 域名下的 JWKS（`https://<team>/cdn-cgi/access/certs`，PyJWT 缓存 5 分钟，
-在线程里取，不堵事件循环）验 RS256 签名、`iss`、`aud`、`exp`；`access_emails` 非空时还要 `email` 在名单里。没有有效的 JWT 就要有桥的 token 或登录，
-所以 ssh 中继不受影响。`public_host` 加进 Host 白名单（隧道转发时 Host 是公网域名，不必在隧道上改 Host）。Access 应用只管这一个域名，
-不要在管着别的域名的应用上开 Managed OAuth（一个 token 会对它管的所有域名有效）。设置步骤和撤销见 README “Public HTTPS (Cloudflare Access)”。
+这个应用不开 Managed OAuth，否则由 Cloudflare 代替桥回应客户端的登录。`public_host` 加进 Host 白名单（隧道转发时 Host 是公网域名，
+不必在隧道上改 Host）。设置步骤和撤销见 README “Public HTTPS (Cloudflare Access)”。
 
 在 profile 的 `config.yaml` 里，把 `mcp.bridge` 加进 `middlewares`，位置不限。Agent 怎么接入见 README 的 “Connect an agent”：用 HTTP 时 token 放在只有自己能读的文件里，由命令拼出请求头；用 ssh 时客户端的配置里只有 `ssh <主机> <路径>/efb-mcp-stdio`，不含 token。
 
 ## 6. 依赖
 
 - Python 3.10+，`ehforwarderbot`，`mcp>=2.3,<3`（官方 SDK 2.x），`Pillow`（缩图），`python-magic`（认文件类型），`ruamel.yaml`（读配置），
-  `PyJWT`（验 Access 的 JWT），`peewee`（ETM 的模型）。`starlette`、`uvicorn`、`anyio`、`httpx2`、`pydantic` 是 SDK 也在用的，因为直接导入所以列出来。
+  `peewee`（ETM 的模型）。`starlette`、`uvicorn`、`anyio`、`httpx2`、`pydantic` 是 SDK 也在用的，因为直接导入所以列出来。
   `PATH` 里要有 `ffmpeg`：Telegram 把 GIF 存成视频，取第一帧用它。
   2.x 里 `FastMCP` 没有了，用 `from mcp.server.mcpserver import MCPServer`，`streamable_http_app()` 得到 Starlette 应用；
   按 1.x 的示例写的代码导入不了。
@@ -454,7 +447,7 @@ token 的请求回 401。做法是在 Access 应用的 destination 上加公开�
 
 - 不另存消息，也不另存媒体，下载的文件只是转发。ETM 没记下的消息（例如 ETM 上线前的），这里也查不到。
 - 不做语音转文字、OCR，也不调用任何模型。图片交给 Agent 自己看。
-- 不分权限：每个 token、每个 OAuth 登录和每个 Access 登录能做的事都一样。分开只是为了能单独更换和撤销。
+- 不分权限：每个 token 和每个 OAuth 登录能做的事都一样。分开只是为了能单独更换和撤销。
 - OAuth 不支持用网址当客户端 ID（client metadata document），客户端都动态注册。
 
 ## 8. 风险
