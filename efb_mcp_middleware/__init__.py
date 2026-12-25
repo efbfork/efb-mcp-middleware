@@ -7,8 +7,10 @@ who gets in: tokens, and clients signed in by OAuth. See docs/DESIGN.md.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+from pathlib import Path
 
 from ehforwarderbot import coordinator, utils
 from ehforwarderbot.middleware import Middleware
@@ -17,7 +19,7 @@ from ruamel.yaml import YAML
 
 from .media import Media
 from .oauth import OAuth
-from .read import Reader
+from .read import Reader, parse_message_id
 from .send import Sender
 from .server import LOCAL, access_verifier, build, http_app, serve
 from .tokens import Command, Tokens, add_command
@@ -64,6 +66,17 @@ def backup_server() -> str | None:
         return None
 
 
+def moved_messages(path: Path) -> dict[str, str]:
+    """The ids of messages that were sent again, each with that of the new message, from the JSON object in ``path``; {}
+    without the file."""
+    try:
+        moved = json.loads(path.read_text()) if path.exists() else {}
+        return {parse_message_id(old)[0]: parse_message_id(new)[0] for old, new in moved.items()}
+    except Exception as error:  # noqa: BLE001 - EFB has to start; everything else works without it
+        log.error("MCP bridge: cannot read %s, so old ids in it are not found: %s", path, type(error).__name__)
+        return {}
+
+
 class McpBridgeMiddleware(Middleware):
     middleware_id = ModuleID("mcp.bridge")
     middleware_name = "MCP bridge"
@@ -72,7 +85,8 @@ class McpBridgeMiddleware(Middleware):
     def __init__(self, instance_id: InstanceID | None = None):
         super().__init__(instance_id)
         config, _ = load_config()
-        reader = Reader(config["timezone"], config["chats"])
+        moved = moved_messages(utils.get_data_path(self.middleware_id) / "moved.json")
+        reader = Reader(config["timezone"], config["chats"], moved)
         sender = Sender(
             config["send_allowed_chats"], config["send_rate_per_minute"], config["echo_channels"], config["echo_prefix"]
         )

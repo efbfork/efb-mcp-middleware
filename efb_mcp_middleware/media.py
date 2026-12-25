@@ -37,7 +37,7 @@ from mcp.server.mcpserver.utilities.types import Image as ImageResult
 from PIL import Image, ImageOps, UnidentifiedImageError
 from telegram.error import BadRequest, InvalidToken
 
-from .read import FAILED_PICTURE, Reader, parse_message_id, part_files
+from .read import FAILED_PICTURE, Reader, moved_parts, other_pictures, parse_message_id, part_files
 
 log = logging.getLogger(__name__)
 
@@ -94,6 +94,7 @@ class Parts(NamedTuple):
     pictures: dict[int, dict]  # what the message log has of its other pictures, {} for one it only says has failed
     ids: dict[int, tuple[str, str]]  # chat and slave message id of every part
     gone: set[int]  # recalled, or moved to a message of their own
+    moved: dict[int, str]  # the ids of the messages that the moved ones are in
     names: dict[int, str]  # the file names that are known
 
 
@@ -132,12 +133,15 @@ class Media:
     def get(self, message: str, max_side: int = 1024, key: Callable[[str], str] | None = None) -> list:
         """The message's picture shrunk to fit ``max_side`` and a description, or only the description, which has the
         size and download URL of a file; the same again for each picture that never reached Telegram, or why it cannot be
-        given. A merged message without #n gives the first of its files in Telegram. The backup server's copy of a
-        picture goes before Telegram's. ``key`` makes the key with which the URL needs no header."""
-        row, parts, n = self._asked(message, self._look_up)
+        given. A merged message without #n gives the first of its files in Telegram; the id of a message that was sent
+        again gives all of the new one. The backup server's copy of a picture goes before Telegram's. ``key`` makes the
+        key with which the URL needs no header."""
+        row, parts, n, moved = self._asked(message, self._look_up)
+        files = sorted(parts.files)
         missing = [i for i in parts.pictures if i not in parts.files]
-        numbers = [n] if n else [*sorted(parts.files)[:1], *missing] or [0]  # 0: there is only text
-        return [item for i in numbers for item in self._part(message, row, parts, i, max_side, key)]
+        numbers = [n] if n else [*(files if moved else files[:1]), *missing] or [0]  # 0: there is only text
+        message = row.master_msg_id if moved else message
+        return [item for i in numbers for item in self._given(moved, message, row, parts, i, max_side, key)]
 
     def describe(self, messages: list[str], key: Callable[[str], str] | None = None) -> dict:
         """The descriptions that get() gives, without the pictures and from no more than the start of each file: in
@@ -150,15 +154,16 @@ class Media:
                 work.append((message, None))
                 continue
             try:
-                row, parts, n = self._asked(message, look_up)
+                row, parts, n, moved = self._asked(message, look_up)
             except ValueError as error:
                 work.append((message, lambda about={"id": message, "error": str(error)}: [about]))
                 continue
+            message = row.master_msg_id if moved else message
             numbers = [n] if n else sorted({*parts.files, *parts.pictures}) or [0]
             for i in numbers:
                 one_of_several = n is None and i and (parts.merged or len(numbers) > 1)
                 part = f"{row.master_msg_id}#{i}" if one_of_several else message
-                work.append((part, functools.partial(self._part, part, row, parts, i, None, key)))
+                work.append((part, functools.partial(self._given, moved, part, row, parts, i, None, key)))
         end = monotonic() + DESCRIBE_TIME
         with ThreadPoolExecutor(AT_ONCE) as pool:
             jobs = [job for _, job in work[:MAX_FILES]]
@@ -171,15 +176,30 @@ class Media:
             row = self.reader.row(row_id)
         return None if row is None else (row, _parts(row))
 
-    def _asked(self, message: str, look_up: Callable) -> tuple[MsgLog, Parts, int | None]:
-        """The row of the message id ``message``, its parts, and the number of the one asked for, if the id has one."""
+    def _asked(self, message: str, look_up: Callable) -> tuple[MsgLog, Parts, int | None, dict]:
+        """The row of the message id ``message``, its parts, the number of the one asked for, if the id has one, and {}.
+        For what was sent again it is the row of the new message, with no number, and {"moved_from": ``message``}; an id
+        without #n is that only if nothing else in the message has a file or picture."""
         row_id, n = parse_message_id(message)
         found = look_up(row_id)
+        new = self.reader.moved.get(row_id)
+        if found and not new:
+            parts = found[1]
+            if n:
+                new = parts.moved.get(n)
+            elif not {*parts.files, *parts.pictures} - parts.gone:
+                new = next(iter(parts.moved.values()), None)
+        if new and (again := look_up(new)):
+            return *again, None, {"moved_from": message}
         if found is None:
             raise ValueError(f"No message {message}")
         if n is not None and n not in found[1].ids:
             raise ValueError(f"No part #{n} in message {row_id}")
-        return *found, n
+        return *found, n, {}
+
+    def _given(self, moved: dict, *part) -> list:
+        """What _part() gives for ``part``, with ``moved`` in the description."""
+        return [{**item, **moved} if isinstance(item, dict) else item for item in self._part(*part)]
 
     def _part(self, message: str, row: MsgLog, parts: Parts, i: int, max_side: int | None, key) -> list:
         """Part ``i`` of the message asked for as ``message``: its picture, if it has one, and its description; without
@@ -413,14 +433,12 @@ def _parts(row) -> Parts:
         gone = {i for i, c in children.items() if c["status"] != "active"}
         texts = {i: member_message(c).text for i, c in children.items()}
     names = {i: sent[1] for i, text in texts.items() if (sent := SENT_FILE.fullmatch(text or ""))}
-    images, recalled = misc.get("images", {}), {ids[i] for i in gone}
+    images = misc.get("images", {})
     failed = {i for i, text in texts.items() if i not in files and FAILED_PICTURE.fullmatch(text or "")}
     pictures = {i: images.get(key, {}) for i, key in ids.items() if (key in images or i in failed) and i not in gone}
-    others = [key for key in images if key not in ids.values()]
-    others = [(chat, id) for chat, id in others if (chat, id.rpartition("_")[0]) not in recalled]
-    more = dict(enumerate(others, len(ids) + 1))
+    more = other_pictures(images, ids, gone)
     pictures |= {i: images[key] for i, key in more.items()}
-    return Parts(bool(aggregate), files, pictures, ids | more, gone, names)
+    return Parts(bool(aggregate), files, pictures, ids | more, gone, moved_parts(aggregate), names)
 
 
 def _kept(data: bytes, about: dict, url: str, max_side: int | None) -> list:

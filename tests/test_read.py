@@ -400,6 +400,56 @@ def test_album_uploads_and_announcements_are_types_to_search_for(reader):
     assert found(type="announcement", query="集合") == ["announcement", "old announcement"]
 
 
+ALBUM_LINK = (
+    "https://example.com/detail/https%3A%2F%2Fexample.com%2Fphoto%2Fgroup%2Fbatch%3Fi%3DV1a2%26u%3D31%26p%3D1702345678"
+    "%26f%3DNDR0%26a%3D422%26v%3D2/groupphoto?_wv=3"
+)
+APP_LINK = "mqzone://arouse/groupalbum/feeddetail?groupid=31&albumid=V1a2&batchid=1702345678&time=5&batchId=1702345678"
+BATCH = "1702345678"
+
+
+@pytest.mark.parametrize(
+    "text, fields",
+    [
+        (
+            f"【群相册】\n\n群相册《样张《二》》\n上传12张图片\n\n{ALBUM_LINK}",
+            {"event": "upload", "album": "样张《二》", "batch_id": BATCH, "declared_count": 12, "pictures": []},
+        ),
+        (
+            "【群相册】\n\n群相册《样张》\n上传3个图片和视频\n\nhttps://example.com/album?p=5",
+            {"event": "upload", "album": "样张", "declared_count": 3, "pictures": []},
+        ),
+        (
+            f"【频道帖子】\n\n群相册《样张》\n\n{APP_LINK}",
+            {"event": "upload", "album": "样张", "batch_id": BATCH, "pictures": []},
+        ),
+        (f"【群相册】\n\n评论了李四的照片\n好看\n\n{ALBUM_LINK}", {"event": "comment", "batch_id": BATCH}),
+        (f"【群相册】\n\n回复了李四\n群相册《样张》\n\n{ALBUM_LINK}", {"event": "comment", "batch_id": BATCH}),
+        (f"【群相册】\n\n创建了群相册《样张》\n\n{ALBUM_LINK}", {}),
+        (f"【频道帖子】\n\n新刊\n\n{ALBUM_LINK}", {}),
+        (f"图在群相册《样张》里，上传3张图片 {ALBUM_LINK}", {}),
+        (f"看这个：【群相册】\n\n群相册《样张》\n上传3张图片\n\n{ALBUM_LINK}", {}),
+    ],
+)
+def test_a_card_about_a_group_album_has_what_it_says_in_fields(reader, text, fields):
+    plain = {"id", "chat", "time", "from", "type", "text", "reply_to", "media"}
+    single = add(QQ, yesterday(10, 0), text)
+    part = aggregate(QQ, [child(QQ, "1", "Q", body, yesterday(11, 0), body[:9]) for body in ("hi", text)])
+    messages = {m["id"]: m for m in reader.get_messages(QQ)["messages"]}
+    for id in (single, f"{part}#2"):
+        assert messages[id]["text"] == text
+        assert {key: value for key, value in messages[id].items() if key not in plain} == fields
+
+
+def test_a_part_with_the_time_of_its_source_has_it_beside_that_of_its_arrival(reader):
+    parts = [child(QQ, "1", "Q", body, yesterday(11, 0), body) for body in ("late", "in time")]
+    parts[0]["source_time"] = yesterday(9, 56)
+    aggregate(QQ, parts)
+    late, in_time = reader.get_messages(QQ)["messages"]
+    assert (late["original_time"][11:], late["time"][11:]) == ("09:56:00+08:00", "11:00:00+08:00")
+    assert "original_time" not in in_time
+
+
 def search_pages(reader, query, **kwargs):
     """Follow search's cursor to the end: the pages' message ids and the cursors given."""
     ids, cursors, until, since = [], [], None, None

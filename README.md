@@ -20,6 +20,8 @@ locally; the optional [Cloudflare section](#public-https-cloudflare-access) puts
 - `search_messages` finds messages that contain all words of a query, a phrase in quotes counting as one word. With
   `from` or `type` it also lists what one person wrote in all chats, or only pictures, files, uploads to QQ group albums
   or group announcements, without a query.
+- Messages about QQ group albums have the [album, the upload and its pictures](#qq-group-albums) as fields, and an old
+  id of a message that was sent again [leads to the new one](#messages-that-were-sent-again).
 - With `short`, `get_messages`, `search_messages`, `locate` and `get_updates` give each message as a row instead of an
   object, in about half the size. 200 messages then normally fit into one answer: Claude Code puts an answer of more
   than 50,000 characters into a file and shows the agent only its start.
@@ -325,6 +327,45 @@ downloads it. For every picture, `copy` says what the `url` gives:
   the middleware that uploads QQ pictures there, and only as `<server_base_url>/<2 hex>/<2 hex>/<32 hex>`. It follows no
   redirect and never tells the address. It reads the setting when EFB starts; without it, no picture is fetched from a
   backup server, and EFB's log says so at start.
+
+### QQ group albums
+
+In every list, the message about an upload to a group album, or about a comment on one, has these fields after the usual
+ones:
+
+```json
+{"id": "-1001234567890.88123#1", "time": "2026-12-16T21:30:05+08:00", "original_time": "2026-12-16T09:12:40+08:00",
+ "event": "upload", "album": "Summer", "batch_id": "1702345678", "declared_count": 2,
+ "pictures": ["-1001234567890.88123#2", "-1001234567890.88123#3"]}
+```
+
+- `event` is `upload` or `comment`; an answer to a comment is a `comment` too.
+- `batch_id` is the number of the upload that the link in the message names. It is unique only within one album. A comment
+  has that of the upload it is about.
+- `album`, the name, and `pictures` are only there for an upload. `pictures` has the ids of its pictures and videos: give
+  the list to `get_media`.
+- `declared_count` is the number of files that QQ states. The older kind of these messages has none. If it is higher than
+  the number of `pictures`, some did not arrive.
+- Any message, not only these, can have `original_time`: when it was sent, for one that was delivered late. `time` is
+  when it arrived. ETM notes the original time only for the parts of a merged message, which most texts are, and not for
+  a picture or file in a message of its own.
+
+### Messages that were sent again
+
+When ETM sends a part of a merged message again as a message of its own, the old id leads to the new message in `locate`
+and `get_media`. `locate` returns the new message, and `get_media` all its pictures and files, with the old id as
+`moved_from`.
+
+For a message that was deleted and sent again in another way, the message log has no such pointer. List it in
+`mcp.bridge/moved.json` in the profile, the old id first:
+
+```json
+{"-1001234567890.88101": "-1001234567890.88123"}
+```
+
+- The file is optional and read when EFB starts. If it cannot be read, the log says so and EFB starts without it.
+- An entry counts even if the old message is still in the log, and for every `#<n>` of it.
+- Only `locate` and `get_media` follow old ids; `/media/<message id>` and `before` and `after` do not.
 
 ## Public HTTPS (Cloudflare Access)
 
