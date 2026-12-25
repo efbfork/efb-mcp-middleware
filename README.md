@@ -29,7 +29,7 @@ locally; the optional [Cloudflare section](#public-https-cloudflare-access) puts
   `type` it also lists what one person wrote in all chats, or only pictures, files, uploads to QQ group albums or group
   announcements, without a query. It covers the last 7 days unless you give times. A call covers at most 30 days: of a
   longer range it searches the last 30, and `note` says so. A search that takes more than 10 seconds is stopped, and
-  `incomplete` says how far it got.
+  `incomplete` says how far it got. `source` works as in `list_chats`.
 - `from` takes the name of a member, or of the poster of a QQ Zone post, too. If it fits several people, the error lists
   them with their uids. `get_messages` with `from` looks back to the first message of the chat if it has to, for up to
   10 seconds. If a page is not full but there may be more messages, `incomplete` says how far the call got.
@@ -38,8 +38,10 @@ locally; the optional [Cloudflare section](#public-https-cloudflare-access) puts
 - `reply_to` is the id of the message that a reply answers. For replies in QQ this needs ETM and the QQ plugin of
   2026-12-25 or later; replies logged before that only quote the message in their text.
 - Where [efb-qzone-middleware](https://github.com/efbfork/efb-qzone-middleware) mirrors QQ Zone posts to Telegram, they
-  are read and searched like messages, with the poster's name and, as `original_time`, the time each was published. The
-  chats of the posters are `qzone.mirror <QQ number>`; `list_chats` with `source` set to `-qzone.mirror` leaves them out.
+  are read like messages, with the poster's name and, as `original_time`, the time each was published. The chats of the
+  posters are `qzone.mirror <QQ number>`; `list_chats` with `source` set to `-qzone.mirror` leaves them out.
+  Without `chat` and `source`, `search_messages` leaves posts out, because it is slow to look through thousands of them,
+  and `note` says so. With `source` set to `qzone.mirror` it searches only posts.
   `get_media` gives their [pictures and videos](#pictures-of-qq-zone-posts).
   A card that shares such a post in another chat has `shared_post`, the id of the mirror's message, as soon as the post
   is in Telegram. Cards about albums and blogs never have it, nor do those few whose link does not say which post it is.

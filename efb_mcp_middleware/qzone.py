@@ -20,7 +20,8 @@ from efb_telegram_master.db import BaseModel, MsgLog, database
 from efb_telegram_master.db_runtime import current_schema
 from peewee import JOIN, SQL, BigIntegerField, ModelSelect, TextField
 
-CHATS = "qzone.mirror "  # each poster is a chat: qzone.mirror <QQ number>
+CHANNEL = "qzone.mirror"
+CHATS = f"{CHANNEL} "  # each poster is a chat: qzone.mirror <QQ number>
 MENTION = re.compile(r"@\{uin:\d+,nick:([^}]*)\} ?")
 FACE = re.compile(r"\[em\]e\d+\[/em\]")
 LINK = re.compile(r"\{url:([^}]*?),text:([^}]*)\} ?")
