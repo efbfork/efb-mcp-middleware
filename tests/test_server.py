@@ -181,10 +181,10 @@ def server_for(bot_manager, backup=None):
 
 
 @contextlib.contextmanager
-def file_server(folder, asked=None, redirect=None, login=None):
+def file_server(folder, asked=None, redirect=None, login=None, of_folders=200):
     """A web server of the files under ``folder``, as its address; each path asked for is added to ``asked``. With
     ``redirect`` it has no file and sends every request on to the same path there. ``login`` is the user:password it
-    wants."""
+    wants. ``of_folders`` is the status it gives for a folder, or None to hang up without one."""
 
     class Quiet(SimpleHTTPRequestHandler):
         def send_head(self):
@@ -197,6 +197,10 @@ def file_server(folder, asked=None, redirect=None, login=None):
                 self.send_response(302)
                 self.send_header("Location", redirect + self.path)
                 self.end_headers()
+                return None
+            if self.path.endswith("/") and of_folders != 200:
+                if of_folders:
+                    self.send_error(of_folders)
                 return None
             return super().send_head()
 
@@ -1223,6 +1227,28 @@ def test_a_file_of_a_qq_zone_post_that_cannot_be_had_is_said_to_be_missing_or_to
     assert "no files of QQ Zone posts are saved here" in about["error"]
     said = "".join(said) + caplog.text
     assert not [secret for secret in (mirror.url, redirecting, "pass word", "login.env") if secret in said]
+
+
+@pytest.mark.parametrize(
+    ("of_folders", "error", "status"),
+    [
+        (200, "not saved: ", 404),
+        (405, "not saved: ", 404),
+        (404, "try again later", 503),
+        (403, "try again later", 503),
+        (500, "try again later", 503),
+        (None, "try again later", 503),
+    ],
+)
+def test_a_missing_file_of_a_qq_zone_post_is_not_saved_only_if_its_folder_is_there(
+    bridge, mirror, of_folders, error, status
+):
+    zone_post("-1001.7", pic={"picdata": [zone_picture()]})
+    with file_server(mirror.folder.parent, of_folders=of_folders) as url:
+        bridge.media.saved = qzone.Saved(f"{url}/zone")
+        about = answer(call(bridge.server, "get_media", {"message": "-1001.7"}))
+        assert error in about["error"] and "url" not in about
+        assert bridge.get("/media/-1001.7").status_code == status
 
 
 def test_a_message_of_the_mirror_without_its_tables_has_only_text(bot, bridge):

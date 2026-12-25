@@ -437,7 +437,8 @@ class Media:
                     return answer
                 if answer.status != 404:
                     raise answer
-            folder = get("").status != 404  # it is not found either while the server's disk is not mounted
+            # A WebDAV server may give 405 for a folder that it has. While its disk is not mounted, it gives 404.
+            folder = get("").status in (200, 405)
         except Exception as error:  # noqa: BLE001 - its text may name the address, so it goes no further
             log.warning("MCP bridge: the server with the files of QQ Zone posts gave none (%s)", type(error).__name__)
         if folder:

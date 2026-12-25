@@ -361,8 +361,8 @@ id with `#<n>`. For a post without any, `note` says that there is only text.
   only reads files there, follows no redirect and never tells the address.
 - A file that is not in the folder has an `error` that starts with `not saved`. Its message in Telegram may still show it,
   because the mirror can also send a file straight from QQ, but the message log does not say how to fetch it from there.
-- If the server does not answer, or does not have the folder because its disk is not mounted, `error` says to try again
-  later.
+- If the server does not answer, answers with a fault, or does not have the folder because its disk is not mounted,
+  `error` says to try again later.
 - A picture that holds a video is given as the video, or as a still picture if only that was saved.
 - QQ hands out only the first 9 pictures of a post, so of a post with more the others are missing.
 
