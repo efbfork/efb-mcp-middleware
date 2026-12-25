@@ -375,11 +375,13 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         short: Short = False,
     ) -> dict:
         """Messages whose text has all words of query (case ignored), newest first, between since and until: by default
-        the last 7 days. The sender's name is not searched; for that use from. Of a range of more than 30 days only the
-        last 30 are searched, and note says so. With chat, topic_group, from or type, query can be left out. While
-        has_more, call again with the same arguments, since as this call returned it, and cursor as until for the next
-        page. A search that takes too long is stopped, and incomplete then says how far it got. Name the chat if you
-        know it: searches over several chats, and those for a sender or type without a query, wait for each other."""
+        the last 7 days. The sender's name is not searched; for that use from. Of a card of type link, the title,
+        address and description that text shows are not searched either: list such cards with type and no query. Of a
+        range of more than 30 days only the last 30 are searched, and note says so. With chat, topic_group, from or
+        type, query can be left out. While has_more, call again with the same arguments, since as this call returned it,
+        and cursor as until for the next page. A search that takes too long is stopped, and incomplete then says how far
+        it got. Name the chat if you know it: searches over several chats, and those for a sender or type without a
+        query, wait for each other."""
         running = Running()
         search = functools.partial(
             reader.search_messages, query, chat, from_, since, until, limit, topic_group, type, running
@@ -397,8 +399,8 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         context: Annotated[int, Field(ge=0, le=50)] = 10,
         short: Short = False,
     ) -> dict:
-        """Find one message and return it with context messages either side. Matches in several chats come back
-        as candidates to choose from. For the id of a message that was sent again as a new one, message is the new one
+        """Find one message and return it with context messages either side. Several matches come back as
+        candidates to choose from. For the id of a message that was sent again as a new one, message is the new one
         and moved_from the id you gave."""
         answer = reader.locate(ref, chat, context)
         return as_table(answer) if short else answer
@@ -437,7 +439,7 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         A QQ picture comes from a backup server if it is there, also one that never reached Telegram. If there is no
         copy of that one, error says so and whether to ask again later; sent_later_as is the message in which it came
         later. copy says what the url of a picture gives: the original, a re-encoded copy, or telegram: Telegram's copy,
-        usually compressed or converted. A note instead of a file means only text. In a merged message, or one for an
+        usually compressed or converted. A note instead of a file says why. In a merged message, or one for an
         album upload, each picture has its own id with #n; the id without it gives the first that Telegram has and all
         that never reached it. The id of a message that was sent again gives every file of the new one, with the id you
         gave as moved_from. A QQ Zone post, in a chat "qzone.mirror <QQ number>", is listed as text, but its id gives

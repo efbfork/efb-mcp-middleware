@@ -24,10 +24,12 @@ locally; the optional [Cloudflare section](#public-https-cloudflare-access) puts
   messages at most; while `has_more` is true, call again with the cursor. A message shows up a minute after it arrives.
   `since` can be at most 30 days ago; for older messages use `get_messages`.
 - `search_messages` finds messages whose text contains all words of a query, in any order and also inside longer words;
-  a phrase in quotes counts as one word. With `from` or `type` it also lists what one person wrote in all chats, or only
-  pictures, files, uploads to QQ group albums or group announcements, without a query. It covers the last 7 days unless
-  you give times. A call covers at most 30 days: of a longer range it searches the last 30, and `note` says so. A search
-  that takes more than 10 seconds is stopped, and `incomplete` says how far it got.
+  a phrase in quotes counts as one word. It does not search the title, address and description of a link card, though
+  answers show them in its text; to find one, list the cards with `type` set to `link` and no query. With `from` or
+  `type` it also lists what one person wrote in all chats, or only pictures, files, uploads to QQ group albums or group
+  announcements, without a query. It covers the last 7 days unless you give times. A call covers at most 30 days: of a
+  longer range it searches the last 30, and `note` says so. A search that takes more than 10 seconds is stopped, and
+  `incomplete` says how far it got.
 - `from` takes the name of a member, or of the poster of a QQ Zone post, too. If it fits several people, the error lists
   them with their uids. `get_messages` with `from` looks back to the first message of the chat if it has to, for up to
   10 seconds. If a page is not full but there may be more messages, `incomplete` says how far the call got.
