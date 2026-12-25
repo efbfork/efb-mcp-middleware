@@ -15,13 +15,19 @@ locally; the optional [Cloudflare section](#public-https-cloudflare-access) puts
   picture comes from a [backup server](#original-qq-pictures) if that has it, usually as the original, even if the
   picture never reached Telegram.
 - `list_chats` shows every chat in the log with the Telegram topic it is bridged to, and lists one topic group. With
-  `topic_group`, `get_messages`, `search_messages` and `get_updates` read all chats of the group at once. A chat can
-  also be given as the `t.me/c` link of its topic, or as only the number in its id, such as that of a QQ group. A chat
-  that does not exist is an error, not an empty answer. `source` keeps the chats of one channel, such as `milkice.qq`,
-  or with a `-` before it leaves them out.
-- `search_messages` finds messages that contain all words of a query, a phrase in quotes counting as one word. With
-  `from` or `type` it also lists what one person wrote in all chats, or only pictures, files, uploads to QQ group albums
-  or group announcements, without a query.
+  `topic_group`, `get_messages`, `search_messages` and `get_updates` read all chats of the group at once. The tools that
+  read also take a chat as the `t.me/c` link of its topic, or as only the number in its id, such as that of a QQ group;
+  `send_message` needs the whole id. A chat that does not exist is an error, not an empty answer. `source` keeps the
+  chats of one channel, such as `milkice.qq`, or with a `-` before it leaves them out.
+- `get_updates` is for following all chats, or those you name. It returns the messages that arrived after `since`, with
+  parts that were added later to a merged message, and a `cursor` to give as `since` next time. A call returns about 100
+  messages at most; while `has_more` is true, call again with the cursor. A message shows up a minute after it arrives.
+  `since` can be at most 30 days ago; for older messages use `get_messages`.
+- `search_messages` finds messages whose text contains all words of a query, in any order and also inside longer words;
+  a phrase in quotes counts as one word. With `from` or `type` it also lists what one person wrote in all chats, or only
+  pictures, files, uploads to QQ group albums or group announcements, without a query. It covers the last 7 days unless
+  you give times. A call covers at most 30 days: of a longer range it searches the last 30, and `note` says so. A search
+  that takes more than 10 seconds is stopped, and `incomplete` says how far it got.
 - `from` takes the name of a member, or of the poster of a QQ Zone post, too. If it fits several people, the error lists
   them with their uids. `get_messages` with `from` looks back to the first message of the chat if it has to, for up to
   10 seconds. If a page is not full but there may be more messages, `incomplete` says how far the call got.
@@ -298,7 +304,7 @@ links:
  "left": []}
 ```
 
-- The id of a merged message or an album upload, without `#<n>`, stands for all files in it.
+- The id of a merged message, an album upload or a QQ Zone post, without `#<n>`, stands for all files in it.
 - A file that cannot be given has an `error` in its place, and so has a wrong id. The others are not affected.
 - A call gives at most 50 files, and after 30 seconds it starts no further ones. `left` has the ids of the others: call
   again with them.

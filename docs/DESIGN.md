@@ -35,7 +35,7 @@ EFB 进程
 | `msglogmember` | 合并消息里每条子消息的 `master_msg_id`、`slave_origin_uid`、`slave_message_id`，用来按 slave 消息 ID 反查 |
 | `qzone_post`、`qzone_author` | 空间镜像插件（efb-qzone-middleware）的表，没装就没有：每条动态的 `key`、发布时间 `time`（Unix 秒）和原始 JSON `raw`；每个人的昵称 `name` |
 
-`locate` 不查 `topicassoc`：Telegram 链接直接换算成 `master_msg_id`，再由 `msglog` 查到聊天。
+`locate` 的 `ref` 不查 `topicassoc`：Telegram 链接直接换算成 `master_msg_id`，再由 `msglog` 查到聊天。
 
 - **没有名称的聊天**：有些聊天只在 `msglog` 或 `topicassoc` 里，`slavechatinfo` 没有（生产库 2,138 个聊天里有 853 个）。
   `list_chats` 照样列出，名称和类型为 null。`msglog` 里的聊天用递归查询沿索引逐个跳着找，不用 `DISTINCT`（那样要读完整张表）。
@@ -77,7 +77,7 @@ EFB 进程
     最多的情况（200 张图片，分在约 40 个聊天里）冷缓存 0.4–2.5 秒，热缓存 0.04 秒。
   - 这条查询最多 5 秒（`NAME_TIME`），到时就直接走第 3 步。
 
-  Telegram 一侧发出的消息 msglog 里没有用户名，统一显示成“我”。
+  自己发的消息，名字统一显示成“我”。从 Telegram 发出的，ETM 记下了发送者的 Telegram 名字时（`pickle['telegram_sender_name']`），另放在 `from.telegram_sender_name` 里。
 - **引用**（`reply_to`）：被回复消息的 ID，按记录的方式分三种：
   - 单独成行的消息，`pickle['target']` 已经是被回复消息的 `master_msg_id`，直接用。
   - 合并消息的子消息，`reply` 里是聊天和被回复消息的 slave 消息 ID。
@@ -211,7 +211,7 @@ ID 约定：
 - 消息记录里的地址来自数据库，所以只取基地址下、形如上面那样的（文件名是 32 位十六进制），别的不取（404）；也不跟随重定向，免得回答把请求引到别处。
 - 当文件发的图片按 ETM 记的种类（Image、Animation）或 MIME 类型认，因为不少行没有 MIME 类型。它们的内容不可信，所以 Pillow 只认几种常见格式（遇到 EPS 它会去运行 Ghostscript）。
 
-**一次取很多文件**：`get_media` 带 `urls_only`，或者 `message` 给一组 ID，就只返回描述和链接，不返回图。合并消息和相册不带 `#n` 时列出里面的所有文件。
+**一次取很多文件**：`get_media` 带 `urls_only`，或者 `message` 给一组 ID，就只返回描述和链接，不返回图。合并消息、相册和空间动态不带 `#n` 时列出里面的所有文件。
 
 - 每张图只读开头，最多 64 KB，够 Pillow 认出宽高就停：为了宽高把几十张图整个下载一遍太慢。实测 50 张 PNG 用 8.6 秒，读到 8 KB 就都认出来了。大的 WebP 和视频认不出，就不写宽高；ETM 的记录里没有宽高和大小。
 - 桥只读开头，本地 Bot API 服务器却要把文件取完：要从 Telegram 取的文件，大小和是否过期得用 getFile 问，它把整个文件存到自己的磁盘上才回答（见上面 503 那条）。所以只要链接时它也会把这些文件都取下来，一次最多 50 个；大文件第一次可能超时，就在自己的位置上写 `error`，再试就好。
@@ -222,10 +222,12 @@ ID 约定：
 
 `locate` 的 `ref` 可以是以下几种：
 - Telegram 链接：`t.me/c/<id>/<msg>` 或 `t.me/c/<id>/<topic>/<msg>`，换算成 `-100<id>.<msg>`（只有 `-100` 开头的超级群才有这种链接）；
-- slave 消息 ID：在 `msglog.slave_message_id` 和 `msglogmember` 两处都查（合并消息的子消息只在后者里）；
+- slave 消息 ID：在 `msglog.slave_message_id` 和 `msglogmember` 两处都查（合并消息的子消息只在后者里），不给 `chat` 时只查最近 30 天；
 - `master_msg_id`，同时也匹配 `master_msg_id_alt`；
-- 时间：`2026-12-16 21:30`、`昨天 21:30`、`21:30`（指今天）。按时间定位时取 `chat` 里离该时刻最近的一条。
-  不给 `chat` 而匹配到多个聊天时，返回候选列表，不替 Agent 选。
+- 时间：`2026-12-16 21:30`、`昨天 21:30`、`21:30`（指今天）。按时间定位时取 `chat` 里离该时刻最近的一条，前后各看 1 天；
+  不给 `chat` 时，取前后 10 分钟内（`NEAR`）每个聊天最近的一条。
+
+匹配到多个聊天时，返回候选列表 `candidates`，不替 Agent 选。什么都没找到时，这个列表是空的。
 
 返回的消息长这样：
 
@@ -337,7 +339,7 @@ ID 约定：
 实际取值是往回重读 2 小时（实测合并消息最长约 1.8 小时），并且只返回至少 60 秒前收到的消息（ETM 在 Telegram 确认后才写入一行，
 行上的时间却是第一条源消息的到达时间，所以较早的行可能晚于较新的行出现）。
 一次调用最多返回约 100 条消息：按接收时间排序，截在第 100 条的接收时间，同一时间的消息一并返回，游标就是这个时间，`has_more` 为真。
-下一次调用从这个时间之后继续，所以积压的消息每条恰好返回一次。结果里 `cursor` 和 `has_more` 排在 `messages` 前面，输出被客户端截断时游标也不会丢。
+下一次调用从这个时间之后继续，所以积压的消息每条恰好返回一次。`since` 早于 30 天前就报错，让 Agent 改用 `get_messages`。结果里 `cursor` 和 `has_more` 排在 `messages` 前面，输出被客户端截断时游标也不会丢。
 没有偏移的时间按配置的时区（默认 `Asia/Shanghai`）解读，服务器说明里写明了这个时区，因为客户端所在的时区可能不同。
 
 ## 4. 发消息
@@ -429,7 +431,9 @@ token 的请求回 401。做法是在 Access 应用的 destination 上加公开�
 
 ## 6. 依赖
 
-- Python 3.10+，`ehforwarderbot`，`mcp>=2.3,<3`（官方 SDK 2.x），`Pillow`（缩图），`ruamel.yaml`（读配置）。
+- Python 3.10+，`ehforwarderbot`，`mcp>=2.3,<3`（官方 SDK 2.x），`Pillow`（缩图），`python-magic`（认文件类型），`ruamel.yaml`（读配置），
+  `PyJWT`（验 Access 的 JWT），`peewee`（ETM 的模型）。`starlette`、`uvicorn`、`anyio`、`httpx2`、`pydantic` 是 SDK 也在用的，因为直接导入所以列出来。
+  `PATH` 里要有 `ffmpeg`：Telegram 把 GIF 存成视频，取第一帧用它。
   2.x 里 `FastMCP` 没有了，用 `from mcp.server.mcpserver import MCPServer`，`streamable_http_app()` 得到 Starlette 应用；
   按 1.x 的示例写的代码导入不了。
 - 在已装有 cairocffi 的环境里装 `mcp` 会把 `cffi` 从 1.17.1 升到 2.x，所以安装时加约束 `cffi==1.17.1`，
@@ -446,7 +450,7 @@ token 的请求回 401。做法是在 Access 应用的 destination 上加公开�
 
 ## 8. 风险
 
-- **数据库压力**：所有查询都带 `LIMIT` 和时间范围，并且走 ETM 的连接，跟转发共用一个连接池。跨聊天的搜索最重，所以分段读、限时、同时只跑一个，客户端放弃就停（§3）。其他工具的查询没有时间限制。
+- **数据库压力**：列消息和搜索的查询都带 `LIMIT` 和时间范围，其他的查询按索引查或带 `LIMIT`，都走 ETM 的连接，跟转发共用一个连接池。跨聊天的搜索最重，所以分段读、限时、同时只跑一个，客户端放弃就停（§3）。`get_messages` 带 `from` 时限制相同，找作者名和引用的查询最多 5 秒，其他查询没有时间限制。
 - **file_id 失效**：Telegram 的 `file_id` 和发出它的 bot 绑定，所以用 `file_bot_id` 去取；取不到时 `get_media` 照样返回描述，并写明原因（过期、bot 已不在、稍后再试）。
 - **下载的带宽和内存**：同时下载的数量不限，每个下载在内存里只有一小块。要看的图片会整个读进内存再缩小。
 - **隐私**：Agent 能读到 `chats` 范围内的所有内容，包括私聊。需要的话把 `chats` 收窄到群。
