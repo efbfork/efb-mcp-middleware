@@ -102,7 +102,7 @@ ID 约定：
 | `search_messages` | `query`、`chat?`、`from?`、`since?`、`until?`（时间或消息 ID）、`limit=30`（最多 200）、`topic_group?`、`short=false` | 命中的消息，从新到旧；不给时间范围时只搜最近 7 天。带 `has_more` 和翻页游标，没搜完时还有 `incomplete` |
 | `locate` | `ref`、`chat?`、`context=10`、`short=false` | 定位到的消息，加上前后各 `context` 条 |
 | `get_updates` | `since`（游标或时间）、`chats?`、`topic_group?`、`short=false` | 各聊天从 `since` 起的新消息（含合并消息后来追加的子消息），以及新的游标。一次最多约 100 条，`has_more` 为真就用返回的游标再调一次 |
-| `get_media` | `message`（一个 ID 或一组）、`max_side=1024`、`urls_only=false` | 图片或贴纸（包括当文件发的图片和 GIF）：MCP `ImageContent`，按 `max_side` 缩放，GIF 取第一帧；其他类型只给元数据，只有文字的写明只有文字，没有的 `#n` 报错。有文件的消息都带类型、大小和下载链接（1 小时内有效）。QQ 图片先从备份服务器取，没发到 Telegram 的也一样，没存就说明没存、值不值得以后再试。图片都用 `copy` 标明链接给的是哪一份：原图（`original`，MD5 相同）、重新编码过的副本（`re-encoded`）还是 Telegram 的（`telegram`，多半压缩或转换过）；合并消息里的图用 `#n` 逐张取，不带时返回 Telegram 里的第一张和所有没发到 Telegram 的。`urls_only` 或者给一组 ID 时不带图，只在 `files` 里列出每个文件的描述和链接（见下面“一次取很多文件”） |
+| `get_media` | `message`（一个 ID 或一组）、`max_side=1024`、`urls_only=false` | 图片或贴纸（包括当文件发的图片和 GIF）：MCP `ImageContent`，按 `max_side` 缩放，GIF 取第一帧；其他类型只给元数据，只有文字的写明只有文字，没有的 `#n` 报错。有文件的消息都带类型、大小和下载链接（1 小时内有效），QQ 发来的文件还带文件名。QQ 图片先从备份服务器取，没发到 Telegram 的也一样，没存就说明没存、值不值得以后再试。图片都用 `copy` 标明链接给的是哪一份：原图（`original`，MD5 相同）、重新编码过的副本（`re-encoded`）还是 Telegram 的（`telegram`，多半压缩或转换过）；合并消息里的图用 `#n` 逐张取，不带时返回 Telegram 里的第一张和所有没发到 Telegram 的。`urls_only` 或者给一组 ID 时不带图，只在 `files` 里列出每个文件的描述和链接（见下面“一次取很多文件”） |
 | `send_message` | `chat`、`text?`、`image?`（base64 或本机路径）、`reply_to?` | 发送结果、新消息 ID |
 
 同时给聊天和话题组时，聊天必须在这个组里。话题组按聊天现在所在的话题算，`chats` 配置之外的聊天不会出现在组里。
@@ -132,7 +132,12 @@ ID 约定：
 
 - 路径里只能是消息 ID，`#n` 和 `.jpg` 之类的后缀都是 404：Cloudflare 默认按后缀缓存，缓存下来的文件会绕过检查。关于文件的回答都带 `Cache-Control: private, no-store`。
 - 类型一律是 `application/octet-stream`，免得浏览器直接打开别人发来的网页或脚本；真正的类型看 `get_media`。
+- 文件名（`filename`）来自消息文字：ETM 不存文件名，QQ 插件把它写在 `Sent a file` 的下一行。别处来的文件没有这一行，就不写。名字是发送者起的，所以只取最后一个斜杠之后的部分。
+  记录里没有类型或只有 `application/octet-stream` 时，`mime` 按文件名的后缀给。下载的回答在 `Content-Disposition` 里也带文件名：完整的一份按 RFC 5987 编码，另一份只有 ASCII，因为 curl 只认后者。
 - 边读边发，每次 256 KB，不在磁盘上留副本。查到文件后就归还数据库连接和 `CONCURRENT_CALLS` 的名额，发送时都不占用。
+- 断了可以接着下载：`Range` 要一段字节时回答 206，起点超出文件时是 416；一次要几段、写法不对或带 `If-Range` 的不算，照旧给整个文件（回答里没有 `ETag`，`If-Range` 无从比较）。
+  磁盘上的文件（本地 Bot API 服务器给的）直接跳到起点；从 HTTP 来的（备份服务器、`api.telegram.org`）从头读、丢掉前面的，这些文件都不大。
+- 一张图在 Telegram 和备份服务器上都可能有时，不接受 `Range`，总给整个文件：两份内容不同，每次下载又重新决定给哪一份，接上的可能是另一份，而 curl 看不出来。
 - 失败时说明原因：没有这条消息、聊天不可读或没有文件（包括两边都没有这张图）是 404，文件过期或持有它的 bot 已不在是 410，可以稍后再试的是 503（包括备份服务器连不上）。
   本地 Bot API 服务器要把整个文件取完才回答，大文件第一次可能超过 ETM 的 15 秒超时（生产环境上 87 MB 的文件遇到过，158 MB 的用了 12 秒），再试就好。
 - 文件的 URL 和本地路径里有 bot token，不写进任何回答和本插件的日志。备份服务器的地址同样不写。

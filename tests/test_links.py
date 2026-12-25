@@ -96,6 +96,8 @@ def test_a_link_gives_the_whole_file_without_a_header(efb, files, signed_in):
         assert (got.status_code, got.content) == (200, content)
         assert got.headers["referrer-policy"] == "no-referrer"
         assert got.headers["cache-control"] == "private, no-store"
+    rest = ask(efb, target, Range="bytes=9-")
+    assert (rest.status_code, rest.content) == (206, content[9:])
 
 
 def test_a_key_opens_nothing_but_its_file(efb):
@@ -123,7 +125,7 @@ def test_a_key_opens_nothing_but_its_file(efb):
         f"/mcp?{key}",
         f"/mcp/../media/{DOCUMENT}?{key}",
     ):
-        assert ask(efb, refused).status_code == 401, refused
+        assert ask(efb, refused).status_code == ask(efb, refused, Range="bytes=9-").status_code == 401, refused
     for method in ("POST", "PUT", "DELETE", "OPTIONS"):
         for refused in (target, f"/mcp?{key}"):
             assert ask(efb, refused, method).status_code == 401, (method, refused)

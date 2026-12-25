@@ -218,9 +218,9 @@ Any other MCP client that can start a stdio server command connects the same way
 
 ### Download files
 
-For a message with a file, `get_media` also gives the file's type, its size in bytes and a `url` on the bridge,
-`/media/<message id>?key=<key>`. A GET there returns the file. The key takes the place of the header, so the link
-works for every client, whether it has a token or signed in with only the URL:
+For a message with a file, `get_media` also gives the file's type, its size in bytes, for a file sent in QQ its
+`filename`, and a `url` on the bridge, `/media/<message id>?key=<key>`. A GET there returns the file. The key takes the
+place of the header, so the link works for every client, whether it has a token or signed in with only the URL:
 
 ```bash
 curl --fail-with-body -o file 'https://<public host>/media/<message id>?key=<key>'
@@ -232,6 +232,18 @@ curl --fail-with-body -o file 'https://<public host>/media/<message id>?key=<key
 | Codex | the same, once its shell may use the network: approve the command, or set `network_access = true` under `[sandbox_workspace_write]` in its `config.toml` |
 | claude.ai | Claude sees pictures and can give you the link to open in your browser. To have it read another kind of file, upload the file to the chat, or allow your public host in the network access of Claude's sandbox, if your plan has that setting |
 
+- A large file takes time, one of 200 MB a minute or more, so set no short time limit. This command goes on where it
+  stopped if you run it again after a cut, if need be with a new link to the same file:
+
+  ```bash
+  curl -f -C - -o file 'https://<public host>/media/<message id>?key=<key>'
+  ```
+
+  Here `-f` matters: `--fail-with-body` writes the text of a refusal into the file, and the next run would go on after
+  it. The bridge answers a request for one range of bytes with 206, or with 416 if the file ends before it. Several
+  ranges in one request get the whole file.
+- A picture that may be both in Telegram and on the [backup server](#original-qq-pictures) cannot be continued, because
+  the rest could come from the other copy. curl then stops with error 33: delete the file and download it again.
 - A link opens that one file and nothing else, for an hour and as often as you like. After that, call `get_media` again.
 - Anyone who has the link can download the file during that hour, so do not post it or share a chat that contains it.
 - A link ends early when its token is rotated or revoked, when its sign-in ends, or when EFB restarts. A download that is
@@ -252,8 +264,9 @@ curl --fail-with-body -o file 'https://<public host>/media/<message id>?key=<key
   holds it is gone, and 503 if it can work later, as when the backup server does not answer. Except for 401, the text says
   which. With a local Bot API server, the first request for a large file may get 503 while that server is still fetching
   it.
-- The type is always `application/octet-stream`; `get_media` tells the real one. Nothing is kept on the EFB host by the
-  bridge. Without a local Bot API server, Telegram gives bots only files up to 20 MB.
+- The type of the answer is always `application/octet-stream`; `mime` in `get_media` tells the real one, by the ending
+  of the `filename` if the message log has none. The answer has the file name too, in `Content-Disposition`. Nothing is
+  kept on the EFB host by the bridge. Without a local Bot API server, Telegram gives bots only files up to 20 MB.
 
 #### Many files at once
 
