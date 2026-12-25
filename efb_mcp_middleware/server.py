@@ -29,6 +29,7 @@ from mcp.server.transport_security import (
     TransportSecuritySettings,
 )
 from pydantic import Field
+from pydantic_core import to_json
 from starlette.requests import Request
 from starlette.responses import PlainTextResponse, Response, StreamingResponse
 
@@ -56,7 +57,14 @@ Time = Annotated[
     str,
     Field(description='ISO 8601, "2026-12-16 21:30", "昨天 21:30" or "21:30"; no offset means the server\'s time zone'),
 ]
-Limit = Annotated[int, Field(ge=1, le=200)]
+Limit = Annotated[int, Field(ge=1, le=200, description="For more than 100 set short: clients cut off long answers")]
+Short = Annotated[
+    bool,
+    Field(
+        description="About half the size: each message is a row with the values named in columns, and after them, if "
+        "any are set, an object with its other fields"
+    ),
+]
 From = Annotated[str | None, Field(alias="from", description='"me", "others" or a member uid')]
 # Tool calls running at once. Each holds one of ETM's database connections (8 by default) while it reads, and
 # forwarding needs the rest.
@@ -124,6 +132,35 @@ class Links:
         return hmac.compare_digest(signature, self.sign(target, number, expires, identity))
 
 
+def as_table(answer: dict) -> dict:
+    """The short form of an answer: each message as a list of the values of ``columns``, and after them, if any are set,
+    a dict of its other fields. The chat is a column only if the messages are from several."""
+    keys = ("message", "messages", "before", "after", "candidates")
+    found = {key: value for key, value in answer.items() if key in keys}
+    messages = [message for value in found.values() for message in (value if isinstance(value, list) else [value])]
+    chats = {message["chat"] for message in messages}
+    columns = ["time", "id", *(["chat"] if len(chats) > 1 else []), "name", "uid", "type", "text"]
+
+    def row(message: dict) -> list:
+        fields = {**message, **message["from"]}
+        more = {key: value for key, value in fields.items() if value and key not in ("chat", "from", *columns)}
+        return [*(fields[column] for column in columns), *([more] if more else [])]
+
+    return {
+        **{key: value for key, value in answer.items() if key not in keys},
+        **({"chat": chats.pop()} if len(chats) == 1 else {}),
+        "columns": columns,
+        **{key: [row(m) for m in value] if isinstance(value, list) else row(value) for key, value in found.items()},
+    }
+
+
+def compact(result):
+    """What a tool returns, with each dict as the JSON the SDK makes of it, but without its indentation."""
+    if isinstance(result, list):
+        return [compact(item) for item in result]
+    return to_json(result, fallback=str).decode() if isinstance(result, dict) else result
+
+
 async def unless_given_up(request: Request | None, stop, work):
     """What ``work`` returns. When the client gives up, ``work`` is cancelled and ``stop`` called: cancelling alone waits
     for the thread that runs a query. The SDK cancels a call for a cancel notice, but for a lost connection only from
@@ -186,7 +223,7 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
                 kwargs["from_"] = kwargs.pop("from")
             call = functools.partial(fn, **kwargs)
             try:
-                return await (call() if inspect.iscoroutinefunction(fn) else in_thread(call))
+                return compact(await (call() if inspect.iscoroutinefunction(fn) else in_thread(call)))
             except (ValueError, SendError) as error:
                 # The SDK logs this text, and an agent may have given a link where a message id belongs.
                 raise ToolError(KEY.sub("key=...", str(error))) from None
@@ -220,12 +257,14 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         from_: From = None,
         limit: Limit = 50,
         topic_group: TopicGroup = None,
+        short: Short = False,
     ) -> dict:
         """Messages of a chat, or of all chats in a topic group, in time order: the newest, or those before/after a
         time or message id. While has_more, pass cursor as before (or as after, if this call had after) for the next
         page. Here and in the other lists, a text with media_status stands for a QQ picture whose download failed: with
         backup, get_media has a copy; with failed, it looks for one and else says whether to ask again later."""
-        return reader.get_messages(chat, before, after, from_, limit, topic_group)
+        answer = reader.get_messages(chat, before, after, from_, limit, topic_group)
+        return as_table(answer) if short else answer
 
     @tool
     async def search_messages(
@@ -237,6 +276,7 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         until: Annotated[str | None, Field(description="A time, or the cursor of the last call")] = None,
         limit: Limit = 30,
         topic_group: TopicGroup = None,
+        short: Short = False,
     ) -> dict:
         """Messages containing query (case ignored), newest first, between since and until: by default the last 7
         days, at most 30 days per call. While has_more, call again with the same arguments, since as this call
@@ -259,28 +299,33 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
                 if not waiting.cancelled_caught:
                     wide_search.release()
 
-        return await unless_given_up(context.request_context.request, running.stop, in_turn)
+        answer = await unless_given_up(context.request_context.request, running.stop, in_turn)
+        return as_table(answer) if short else answer
 
     @tool
     def locate(
         ref: Annotated[str, Field(description="A t.me/c link, a message id, a slave message id or a time")],
         chat: TopicOrChat | None = None,
         context: Annotated[int, Field(ge=0, le=50)] = 10,
+        short: Short = False,
     ) -> dict:
         """Find one message and return it with context messages either side. Matches in several chats come back
         as candidates to choose from."""
-        return reader.locate(ref, chat, context)
+        answer = reader.locate(ref, chat, context)
+        return as_table(answer) if short else answer
 
     @tool
     def get_updates(
         since: Annotated[str, Field(description="The cursor of the last call, or a time")],
         chats: list[TopicOrChat] | None = None,
         topic_group: TopicGroup = None,
+        short: Short = False,
     ) -> dict:
         """Messages that arrived after since, including parts added later to a merged message, in arrival order,
         and the cursor for the next call. At most about 100 messages per call: while has_more, call again with the
         cursor. A message shows up here a minute after it arrives."""
-        return reader.get_updates(since, chats, topic_group)
+        answer = reader.get_updates(since, chats, topic_group)
+        return as_table(answer) if short else answer
 
     @tool
     def get_media(message: str, context: Context, max_side: Annotated[int, Field(ge=64, le=2048)] = 1024) -> list:
