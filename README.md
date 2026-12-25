@@ -10,7 +10,7 @@ locally; the optional [Cloudflare section](#public-https-cloudflare-access) puts
   already logged, through ETM's own database connection. It keeps no copy and creates no tables.
 - Eight tools: `list_chats`, `get_chat`, `get_messages`, `search_messages`, `locate` (by Telegram link, message id,
   slave message id or time), `get_updates`, `get_media` (photos, stickers, pictures sent as files and the first frame of
-  animations, as images) and `send_message`.
+  animations, as images, or the [links to many files](#many-files-at-once) in one call) and `send_message`.
 - Any file of a message (document, video, audio, voice, picture) can be [downloaded](#download-files) over HTTP. A QQ
   picture comes from a [backup server](#original-qq-pictures) if that has it, usually as the original, even if the
   picture never reached Telegram.
@@ -255,6 +255,25 @@ curl --fail-with-body -o file 'https://<public host>/media/<message id>?key=<key
 - The type is always `application/octet-stream`; `get_media` tells the real one. Nothing is kept on the EFB host by the
   bridge. Without a local Bot API server, Telegram gives bots only files up to 20 MB.
 
+#### Many files at once
+
+With `urls_only`, or with a list of ids as `message`, `get_media` gives no pictures, only the descriptions with the
+links:
+
+```json
+{"files": [{"id": "-1001234567890.88123#1", "type": "Photo", "mime": null, "md5": "<32 hex>", "size": 482113,
+            "width": 1280, "height": 960, "url": "https://<public host>/media/-1001234567890.88123?part=1&key=<key>",
+            "copy": "backup"}],
+ "left": []}
+```
+
+- The id of a merged message or an album upload, without `#<n>`, stands for all files in it.
+- A file that cannot be given has an `error` in its place, and so has a wrong id. The others are not affected.
+- A call gives at most 50 files, and after 30 seconds it starts no further ones. `left` has the ids of the others: call
+  again with them.
+- The bridge reads only the start of each picture, up to 64 KB. `width` and `height` are missing if that does not tell
+  them, as for a large WebP, and for every video. `md5` is that of the picture in QQ and is missing if it is not known.
+
 #### Original QQ pictures
 
 Telegram compresses photos and converts GIFs and stickers, and of a QQ picture whose download failed it has only a grey
@@ -265,6 +284,7 @@ downloads it. For every picture, `copy` says what the `url` gives:
 |---|---|
 | `original` | has the MD5 of the picture in QQ |
 | `re-encoded` | the backup server's copy of the same picture, encoded again |
+| `backup` | one of these two, when [many files](#many-files-at-once) are described without being read whole: the original if its own MD5 is `md5` |
 | `telegram` | Telegram's copy: usually compressed or converted, for a picture sent as a file mostly unchanged. WeChat pictures always come from there |
 
 - In the lists of messages, a picture whose download failed is a text with `media_status`: `backup` if the message log

@@ -102,7 +102,7 @@ ID 约定：
 | `search_messages` | `query`、`chat?`、`from?`、`since?`、`until?`（时间或消息 ID）、`limit=30`（最多 200）、`topic_group?`、`short=false` | 命中的消息，从新到旧；不给时间范围时只搜最近 7 天。带 `has_more` 和翻页游标，没搜完时还有 `incomplete` |
 | `locate` | `ref`、`chat?`、`context=10`、`short=false` | 定位到的消息，加上前后各 `context` 条 |
 | `get_updates` | `since`（游标或时间）、`chats?`、`topic_group?`、`short=false` | 各聊天从 `since` 起的新消息（含合并消息后来追加的子消息），以及新的游标。一次最多约 100 条，`has_more` 为真就用返回的游标再调一次 |
-| `get_media` | `message`、`max_side=1024` | 图片或贴纸（包括当文件发的图片和 GIF）：MCP `ImageContent`，按 `max_side` 缩放，GIF 取第一帧；其他类型只给元数据，只有文字的写明只有文字，没有的 `#n` 报错。有文件的消息都带类型、大小和下载链接（1 小时内有效）。QQ 图片先从备份服务器取，没发到 Telegram 的也一样，没存就说明没存、值不值得以后再试。图片都用 `copy` 标明链接给的是哪一份：原图（`original`，MD5 相同）、重新编码过的副本（`re-encoded`）还是 Telegram 的（`telegram`，多半压缩或转换过）；合并消息里的图用 `#n` 逐张取，不带时返回 Telegram 里的第一张和所有没发到 Telegram 的 |
+| `get_media` | `message`（一个 ID 或一组）、`max_side=1024`、`urls_only=false` | 图片或贴纸（包括当文件发的图片和 GIF）：MCP `ImageContent`，按 `max_side` 缩放，GIF 取第一帧；其他类型只给元数据，只有文字的写明只有文字，没有的 `#n` 报错。有文件的消息都带类型、大小和下载链接（1 小时内有效）。QQ 图片先从备份服务器取，没发到 Telegram 的也一样，没存就说明没存、值不值得以后再试。图片都用 `copy` 标明链接给的是哪一份：原图（`original`，MD5 相同）、重新编码过的副本（`re-encoded`）还是 Telegram 的（`telegram`，多半压缩或转换过）；合并消息里的图用 `#n` 逐张取，不带时返回 Telegram 里的第一张和所有没发到 Telegram 的。`urls_only` 或者给一组 ID 时不带图，只在 `files` 里列出每个文件的描述和链接（见下面“一次取很多文件”） |
 | `send_message` | `chat`、`text?`、`image?`（base64 或本机路径）、`reply_to?` | 发送结果、新消息 ID |
 
 同时给聊天和话题组时，聊天必须在这个组里。话题组按聊天现在所在的话题算，`chats` 配置之外的聊天不会出现在组里。
@@ -138,6 +138,14 @@ ID 约定：
 - 文件的 URL 和本地路径里有 bot token，不写进任何回答和本插件的日志。备份服务器的地址同样不写。
 - 消息记录里的地址来自数据库，所以只取基地址下、形如上面那样的（文件名是 32 位十六进制），别的不取（404）；也不跟随重定向，免得回答把请求引到别处。
 - 当文件发的图片按 ETM 记的种类（Image、Animation）或 MIME 类型认，因为不少行没有 MIME 类型。它们的内容不可信，所以 Pillow 只认几种常见格式（遇到 EPS 它会去运行 Ghostscript）。
+
+**一次取很多文件**：`get_media` 带 `urls_only`，或者 `message` 给一组 ID，就只返回描述和链接，不返回图。合并消息和相册不带 `#n` 时列出里面的所有文件。
+
+- 每张图只读开头，最多 64 KB，够 Pillow 认出宽高就停：为了宽高把几十张图整个下载一遍太慢。实测 50 张 PNG 用 8.6 秒，读到 8 KB 就都认出来了。大的 WebP 和视频认不出，就不写宽高；ETM 的记录里没有宽高和大小。
+- 没有读完就算不出 MD5，所以备份服务器上的图写 `copy: backup`，不说是原图还是重新编码过的。`md5` 是 QQ 里原图的，下载后自己比。
+- 一次最多 50 个，和 Telegram 一条消息最多能放的文件数一样；同时只向 Telegram 和备份服务器要 4 个；30 秒后不再开始新的。没给的 ID 放在 `left` 里，接着再要。
+- 各个文件互不影响：取不到的、ID 写错的，在自己的位置上写 `error`。
+- 几个线程查数据库时排队，一次调用只占一个连接，因为转发消息也用同一个连接池。
 
 `locate` 的 `ref` 可以是以下几种：
 - Telegram 链接：`t.me/c/<id>/<msg>` 或 `t.me/c/<id>/<topic>/<msg>`，换算成 `-100<id>.<msg>`（只有 `-100` 开头的超级群才有这种链接）；

@@ -152,6 +152,8 @@ def test_a_link_to_a_picture_on_the_backup_server_opens_only_its_part(efb, tmp_p
         first_part = call(efb, token, "get_media", message="-1001.8#1").content[-1].text
         whole = json.loads(first_part)["url"].removeprefix(URL)
         assert whole.startswith("/media/-1001.8?key=") and ask(efb, whole).status_code == 200
+        listed = json.loads(call(efb, token, "get_media", message="-1001.7", urls_only=True).content[-1].text)["files"]
+        assert [ask(efb, about["url"].removeprefix(URL)).content for about in listed] == list(pictures.values())
         for message, n in (("-1001.7#1", 1), ("-1001.7#2", 2), ("-1001.8#2", 2)):
             got = ask(efb, links[message])
             assert (got.status_code, got.content) == (200, pictures[n]), message

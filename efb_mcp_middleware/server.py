@@ -328,7 +328,17 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         return as_table(answer) if short else answer
 
     @tool
-    def get_media(message: str, context: Context, max_side: Annotated[int, Field(ge=64, le=2048)] = 1024) -> list:
+    def get_media(
+        message: Annotated[
+            str | list[str], Field(description="A message id, or a list of ids, which is answered as with urls_only")
+        ],
+        context: Context,
+        max_side: Annotated[int, Field(ge=64, le=2048)] = 1024,
+        urls_only: Annotated[
+            bool,
+            Field(description="No pictures, only descriptions: of a message without #n, one for each of its files"),
+        ] = False,
+    ) -> list | dict:
         """The picture of a photo, sticker, animation (its first frame) or picture file, shrunk to fit max_side; for
         other kinds only a description. The description of any file has its size and a url of the file, to GET as it
         is, for example with curl, or to give to the user to open. With a key in it, the url needs no header and works
@@ -339,9 +349,16 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         the original file, a re-encoded copy, or telegram: Telegram's copy, which it has usually compressed or
         converted. A note instead of a file says that there is only text. In a merged message, or one for an
         album upload, each picture has its own id with #n; the id without it gives the first that Telegram has and all
-        that never reached it."""
+        that never reached it.
+        To download many files, set urls_only or give a list of ids: files then has only the descriptions, for a picture
+        with width, height and md5 (that of the original in QQ) where they are known. The files are not read whole, so
+        copy is backup for one from the backup server: it is the original if its own MD5 is md5. A call gives at most 50
+        files; call again with the ids in left for the others."""
         request = context.request_context.request
-        return media.get(message, max_side, request and request.scope.get("media_key"))
+        key = request and request.scope.get("media_key")
+        if urls_only or isinstance(message, list):
+            return media.describe(message if isinstance(message, list) else [message], key)
+        return media.get(message, max_side, key)
 
     @server.custom_route("/media/{message}", methods=["GET"])
     async def download(request: Request) -> Response:

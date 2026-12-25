@@ -745,6 +745,78 @@ def test_each_picture_of_a_merged_message_is_listed_and_given_by_its_own_id(bot,
         assert bridge.get(f"/media/-1001.7?part={n}").status_code == 404
 
 
+@pytest.fixture
+def many(bot, nas, bridge):
+    """Message -1001.7: a text, a picture in Telegram whose original the backup server has, one that was never stored,
+    one only in Telegram, one that has expired there, one that is only on the backup server, re-encoded, and a recalled
+    one. It gives the content of the two on the backup server, by part number."""
+    bridge.media.backup = nas.url
+    kept = {2: png("red", (300, 200)), 6: png("blue", (50, 60))}
+    images = {(QQ, "p2"): nas.keep(kept[2]), (QQ, "p3"): {"md5": "ab" * 16}, (QQ, "p6"): nas.keep(kept[6], "0f" * 16)}
+    in_telegram = {2: "gif-id", 4: "photo-id", 5: "expired-id", 7: "photo-id"}
+    children = [
+        member(f"p{n}", "Image", "Photo", in_telegram[n], "image/jpeg", status="removed" if n == 7 else "active")
+        if n in in_telegram
+        else member(f"p{n}")
+        for n in range(1, 8)
+    ]
+    misc = {"aggregate": {"children": children}, "images": images}
+    add("-1001.7", "", 2, "Photo", "gif-id", "image/jpeg", misc)
+    return kept
+
+
+def test_urls_only_describes_each_file_of_a_message_without_its_picture(bot, bridge, many):
+    result = call(bridge.server, "get_media", {"message": "-1001.7", "urls_only": True})
+    described = answer(result)
+    second, third, fourth, fifth, sixth = described["files"]
+    assert len(result.content) == 1 and described["left"] == []
+
+    def about(n, mime=None, **more):
+        return {"id": f"-1001.7#{n}", "type": "Photo", "mime": mime, **more}
+
+    def file(n, content, width, height, copy):
+        size, url = len(content), f"{bridge.url}/media/-1001.7?part={n}"
+        return {"size": size, "width": width, "height": height, "url": url, "copy": copy}
+
+    telegrams = bot.files["photo-id"].read_bytes()
+    md5 = hashlib.md5(many[2]).hexdigest()
+    assert second == about(2, md5=md5, **file(2, many[2], 300, 200, "backup"))
+    assert "not stored" in third.pop("error") and third == about(3, md5="ab" * 16)
+    assert fourth == about(4, "image/jpeg", **file(4, telegrams, 2000, 1000, "telegram"))
+    assert "may have expired" in fifth.pop("error") and fifth == about(5, "image/jpeg")
+    assert sixth == about(6, md5="0f" * 16, **file(6, many[6], 50, 60, "backup"))
+    for given, content in ((second, many[2]), (fourth, telegrams), (sixth, many[6])):
+        assert bridge.get(given["url"].removeprefix(bridge.url)).content == content
+
+
+def test_several_ids_are_described_in_order_and_a_wrong_one_fails_alone(bot, bridge, many):
+    def described(message):
+        return answer(call(bridge.server, "get_media", {"message": message, "urls_only": True}))["files"]
+
+    merged = {about["id"]: about for about in described("-1001.7")}
+    asked = ["-1001.7#6", "-1001.3", "nonsense", "-1001.99", "-1001.7#9", "-1001.1", "-1001.7#7", "-1001.7#2"]
+    files = answer(call(bridge.server, "get_media", {"message": asked}))["files"]
+    assert [about["id"] for about in files] == asked
+    assert (files[0], files[7]) == (merged["-1001.7#6"], merged["-1001.7#2"])
+    assert files[1] == answer(call(bridge.server, "get_media", {"message": "-1001.3"}))
+    errors = ["Not a message id: 'nonsense'", "No message -1001.99", "No part #9 in message -1001.7"]
+    assert [about["error"] for about in files[2:5]] == errors
+    assert "only text" in files[5]["note"] and "no longer" in files[6]["note"]
+
+
+def test_a_call_describes_a_limited_number_of_files_and_names_the_others(bridge, many, monkeypatch):
+    def described(message):
+        given = answer(call(bridge.server, "get_media", {"message": message}))
+        return [about["id"] for about in given["files"]], given["left"]
+
+    every = [*(f"-1001.7#{n}" for n in range(2, 7)), "-1001.2"]
+    monkeypatch.setattr(media, "MAX_FILES", 3)
+    assert described(["-1001.7", "-1001.2"]) == (every[:3], every[3:])
+    assert described(every[3:]) == (every[3:], [])
+    monkeypatch.setattr(media, "DESCRIBE_TIME", 0)
+    assert described(["-1001.2", "-1001.3"]) == ([], ["-1001.2", "-1001.3"])
+
+
 def test_a_picture_only_on_the_backup_server_has_a_url_that_gives_it_whole(bot, nas, bridge):
     bridge.media.backup = nas.url
     single, part = png("red", (300, 200)) + os.urandom(600_000), png("blue")
