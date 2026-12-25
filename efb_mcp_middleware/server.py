@@ -223,7 +223,8 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
     ) -> dict:
         """Messages of a chat, or of all chats in a topic group, in time order: the newest, or those before/after a
         time or message id. While has_more, pass cursor as before (or as after, if this call had after) for the next
-        page."""
+        page. Here and in the other lists, a text with media_status stands for a QQ picture whose download failed: with
+        backup, get_media has a copy; with failed, it looks for one and else says whether to ask again later."""
         return reader.get_messages(chat, before, after, from_, limit, topic_group)
 
     @tool
@@ -288,8 +289,10 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         is, for example with curl, or to give to the user to open. With a key in it, the url needs no header and works
         for an hour; it is private, because it opens the file for anyone who has it. If it stops working, call again.
         A QQ picture comes from a backup server if it is stored there, also one that never reached Telegram (the text
-        says its download failed). copy says what the url of a picture gives: the original file, a re-encoded copy, or
-        telegram: Telegram's copy, which it has usually compressed or converted. In a merged message, or one for an
+        says its download failed). If there is no copy of that one, error says so and whether calling again later can
+        help; sent_later_as is the message in which the picture came later. copy says what the url of a picture gives:
+        the original file, a re-encoded copy, or telegram: Telegram's copy, which it has usually compressed or
+        converted. A note instead of a file says that there is only text. In a merged message, or one for an
         album upload, each picture has its own id with #n; the id without it gives the first that Telegram has and all
         that never reached it."""
         request = context.request_context.request

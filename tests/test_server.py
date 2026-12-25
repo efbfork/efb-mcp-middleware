@@ -111,10 +111,11 @@ def add(master_id, text, minutes_ago, media_type="Text", file_id=None, mime=None
     )
 
 
-def member(source_id, kind="Text", tg_kind="Text", file_id=None, mime=None, bot_id=None, status="active"):
+def member(source_id, kind="Text", tg_kind="Text", file_id=None, mime=None, bot_id=None, status="active", text=""):
     """A part of a merged message as ETM keeps it, with the file in Telegram if the part has kept its own."""
     group = GroupChat(module_id="milkice.qq", uid="group_1", with_self=False)
-    message = ETMMsg(type=MsgType[kind], chat=group, author=ChatMember(group, uid="10001"), uid=source_id, mime=mime)
+    author = ChatMember(group, uid="10001")
+    message = ETMMsg(type=MsgType[kind], chat=group, author=author, uid=source_id, mime=mime, text=text)
     message.type_telegram, message.file_id, message.file_bot_id = TGMsgType(tg_kind), file_id, bot_id
     return {
         "origin_uid": QQ,
@@ -216,13 +217,16 @@ def nas(tmp_path):
         yield types.SimpleNamespace(url=url, asked=asked, keep=functools.partial(keep, tmp_path / "nas", url))
 
 
-# The table as the qqimg.fallback middleware makes it in its queue.sqlite.
+# The tables as the qqimg.fallback middleware makes them in its queue.sqlite.
 SIGHTINGS = """CREATE TABLE image_sighting (
     id INTEGER PRIMARY KEY AUTOINCREMENT, md5 TEXT NOT NULL, appid TEXT NOT NULL DEFAULT '',
     fileid TEXT NOT NULL DEFAULT '', fileid_time INTEGER, chat_module_id TEXT NOT NULL DEFAULT '',
     chat_uid TEXT NOT NULL DEFAULT '', msg_uid TEXT NOT NULL DEFAULT '', seen_at REAL NOT NULL,
     UNIQUE(md5, fileid, chat_module_id, chat_uid, msg_uid));
-CREATE INDEX idx_sighting_msg ON image_sighting(chat_module_id, chat_uid, msg_uid);"""
+CREATE INDEX idx_sighting_msg ON image_sighting(chat_module_id, chat_uid, msg_uid);
+CREATE TABLE pending (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, hash TEXT NOT NULL, msg_uid TEXT NOT NULL, chat_module_id TEXT NOT NULL,
+    chat_uid TEXT NOT NULL, next_try_at REAL NOT NULL, UNIQUE(chat_module_id, chat_uid, msg_uid));"""
 
 
 def sighted(path, *rows):
@@ -528,7 +532,8 @@ def test_get_media_gives_each_stored_picture_of_a_merged_message(bot, nas):
 
     size = bot.files["photo-id"].stat().st_size
     photo = {"type": "Photo", "mime": "image/jpeg", "size": size, "url": url, "copy": "telegram"}
-    not_stored = "not stored: the picture never reached Telegram and the backup server has no copy"
+    not_stored = "not stored: the picture never reached Telegram and the backup server has no copy; "
+    not_stored += "no further try is planned, so calling again is unlikely to help"
     failed, absent = about(3, gone["md5"], error=not_stored), about(4, "never-kept", error=not_stored)
     second, sixth = kept(2, red, "red", "original"), kept(6, blue, "blue", "re-encoded")
     every = ["green", {"id": "-1001.7", **photo}, "red", second, failed, absent, "blue", sixth]
@@ -536,7 +541,92 @@ def test_get_media_gives_each_stored_picture_of_a_merged_message(bot, nas):
     assert get("-1001.7#1") == ["green", {"id": "-1001.7#1", **photo}]
     assert get("-1001.7#6") == ["blue", sixth]
     assert get("-1001.7#4") == [absent]
-    assert get("-1001.7#5") == [{"id": "-1001.7#5", "type": "Text", "mime": None}]  # recalled
+    recalled = {"id": "-1001.7#5", "type": "Text", "mime": None, "note": "this part is no longer in the message"}
+    assert get("-1001.7#5") == [recalled]
+
+
+def test_a_picture_whose_download_failed_is_marked_and_get_media_says_what_became_of_it(bot, nas, bridge, tmp_path):
+    bridge.media.backup = nas.url
+    failed = "[Image download failed]"
+    linked = (
+        "[Image download failed locally, but receiving platform may still be able to load it]\nhttps://qq.example/1"
+    )
+    texts = {"words": f"「Bob：{failed}」 what was it?", "found": failed, "recorded": failed, "tried": linked}
+    texts |= {"given up": failed, "unknown": failed, "several": failed, "came later": failed}
+    text, ranges = "", []
+    for id, body in texts.items():
+        start, text = len(text), f"{text}Bob: 06:31\n{body}"
+        ranges.append({"origin_uid": QQ, "source_id": f"s{id}", "start": start, "end": len(text)})
+        text += "\n\n"
+    children = [member(f"s{id}", text=body) for id, body in texts.items()]
+    aggregate = {"children": children, "confirmed_text": text, "confirmed_ranges": ranges}
+    copy, record = png("red"), nas.keep(png("blue"))
+    add("-1001.7", text, 3, misc={"aggregate": aggregate, "images": {(QQ, "srecorded"): record}})
+    add("-1001.8", "", 1, "Photo", "photo-id", "image/jpeg")
+    MsgLog.update(slave_message_id="scame later.fill").where(MsgLog.master_msg_id == "-1001.8").execute()
+    absent = {id: hashlib.md5(id.encode()).hexdigest() for id in ("tried", "given up", "several", "came later")}
+    notes = [("found", nas.keep(copy)["md5"]), ("several", "ab" * 16), *absent.items()]
+    bridge.media.sightings = queue = sighted(tmp_path / "queue.sqlite", *notes)
+    next_try = datetime.datetime(2026, 12, 25, 13, 20, tzinfo=datetime.timezone.utc).timestamp()
+    with contextlib.closing(sqlite3.connect(queue)) as notes, notes:
+        row = ("hash", "stried", *QQ.split(" "), next_try)
+        notes.execute(
+            "INSERT INTO pending (hash, msg_uid, chat_module_id, chat_uid, next_try_at) VALUES (?,?,?,?,?)", row
+        )
+
+    listed = answer(call(bridge.server, "get_messages", {"chat": QQ}))["messages"]
+    parts = {m["id"]: m for m in listed if m["id"].startswith("-1001.7#")}
+    marks = [None, "failed", "backup", "failed", "failed", "failed", "failed", "failed"]
+    assert [part.get("media_status") for part in parts.values()] == marks
+    assert {(part["type"], part["media"]) for part in parts.values()} == {("text", False)}
+    assert not any("media_status" in m for m in listed if m["id"] not in parts)
+
+    def given(message):
+        return colors(call(bridge.server, "get_media", {"message": message}).content)
+
+    shown, about = given("-1001.7#2")
+    assert (shown, about["copy"]) == ("red", "original") and "error" not in about
+    assert bridge.get(about["url"].removeprefix(bridge.url)).content == copy
+    assert given("-1001.7#3")[0] == "blue"
+    none = "not stored: the picture never reached Telegram and the backup server has no copy; "
+    unknown = "not found: the download of the picture failed and no copy of it is known; "
+    over = "no further try is planned, so calling again is unlikely to help"
+
+    def missing(n, error, **more):
+        return {"id": f"-1001.7#{n}", "type": "Photo", "mime": None, "error": error, **more}
+
+    without = [
+        missing(
+            4, f"{none}it is tried again, next at 2026-12-25T21:20:00+08:00: call again after that", md5=absent["tried"]
+        ),
+        missing(5, none + over, md5=absent["given up"]),
+        missing(6, unknown + over),
+        missing(7, unknown + over),
+        missing(
+            8,
+            "not here: the picture came later, in the message sent_later_as",
+            md5=absent["came later"],
+            sent_later_as="-1001.8",
+        ),
+    ]
+    for about in without:
+        assert given(about["id"]) == [about]
+    assert bridge.get("/media/-1001.7?part=5").status_code == bridge.get("/media/-1001.7?part=6").status_code == 404
+    assert given("-1001.7")[4:] == without  # after the two with a copy
+    with contextlib.closing(sqlite3.connect(queue, isolation_level=None)) as writer:
+        writer.execute("BEGIN EXCLUSIVE")
+        assert "try again later" in given("-1001.7#2")[0]["error"]
+
+
+def test_get_media_tells_a_text_from_a_part_that_does_not_exist(bot):
+    server = server_for(bot)
+    note = "only text, no picture or file"
+    for message in ("-1001.1", "-1001.1#1"):
+        about = {"id": message, "type": "Text", "mime": None, "note": note}
+        assert answer(call(server, "get_media", {"message": message})) == about
+    for n in (0, 2, 99):
+        result = call(server, "get_media", {"message": f"-1001.1#{n}"})
+        assert result.is_error and f"No part #{n} in message -1001.1" in result.content[0].text
 
 
 @pytest.mark.parametrize("merged", [False, True])

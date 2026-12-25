@@ -264,13 +264,20 @@ downloads it. For every picture, `copy` says what the `url` gives:
 | `re-encoded` | the backup server's copy of the same picture, encoded again |
 | `telegram` | Telegram's copy: usually compressed or converted, for a picture sent as a file mostly unchanged. WeChat pictures always come from there |
 
-- The picture's MD5 comes from the message log or, for one that Telegram has too, from the `image_sighting` table in the
-  profile's `qqimg.fallback/queue.sqlite`, where the middleware that uploads QQ pictures notes each one. The bridge only
-  reads that table, for well under a millisecond, and never without its index, so that it does not hold up new messages.
+- In the lists of messages, a picture whose download failed is a text with `media_status`: `backup` if the message log
+  says that the backup server has a copy, else `failed`. Ask `get_media` for one with `failed` too: it looks for a copy.
+- If there is none, `error` says so, and whether the middleware that uploads QQ pictures still tries to get the picture,
+  with the time of its next try. If the picture came later in a message of its own, `sent_later_as` is the id of that
+  message.
+- The picture's MD5 comes from the message log or from the `image_sighting` table in the profile's
+  `qqimg.fallback/queue.sqlite`, where that middleware notes each picture; its next try is in the `pending` table there.
+  The bridge only reads these tables, for a few milliseconds, and never without an index, so that it does not hold up
+  new messages.
 - If the table cannot be read within half a second, or the backup server does not have the picture or does not answer
-  within 10 seconds, you get Telegram's copy. The `url` decides this again at each download, so a file can differ from
-  what `get_media` said: compare its MD5 with `md5` if it has to be the original.
-- If the table has several pictures for one message, nothing tells which one it is, and you get Telegram's copy.
+  within 10 seconds, you get Telegram's copy, if there is one. The `url` decides this again at each download, so a file
+  can differ from what `get_media` said: compare its MD5 with `md5` if it has to be the original.
+- If the table has several pictures for one message, nothing tells which one it is, and you get Telegram's copy. For a
+  picture that Telegram does not have, `error` then says that no copy is known, as when the table has none.
 - In a merged message each picture has its own id, `<message id>#<n>`, and its own `url`,
   `/media/<message id>?part=<n>&key=<key>`. A link for one part opens neither another part nor the whole message. With
   the header, `/media/<message id>?part=<n>` does the same. The id without `#<n>` gives the first picture that Telegram

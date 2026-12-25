@@ -68,6 +68,8 @@ EXPANDABLE_END = re.compile(r"(?m)^(?:\*\*)?>.*\|\|$")  # an expandable quote en
 # Before a typed reply a slave puts a quote of the other message, and ETM saves both: 「…」, then a dashed line (WeChat)
 # or an empty line (QQ, after an @ code in groups).
 QUOTE = re.compile(r"(?s)(?:\[CQ:at,[^\]]*\])?「.*?」\n(?:- - - - - - - - - - - - - - -)?\n")
+# The whole text the QQ slave gives instead of a picture it could not download, with the picture's link if that may work.
+FAILED_PICTURE = re.compile(r"\[Image download failed[^\]\n]*\](?:\nhttps?://\S+)?")
 CLOCK = re.compile(r"\d{1,2}:\d{2}(?::\d{2})?")
 ISO_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")  # not "20261217": Python 3.11+ reads it as a date
 
@@ -583,7 +585,7 @@ class Reader:
         """The row's messages as (arrival time, n, message): each active child of an aggregate as ``<id>#n``, else
         the row itself with n = 0. Records the author names aggregate children carry in ``names``."""
         misc = pickle.loads(bytes(row.pickle)) if row.pickle else {}
-        aggregate = misc.get("aggregate")
+        aggregate, images = misc.get("aggregate"), misc.get("images", {})
         chat = row.slave_origin_uid
         if not aggregate:
             uid = member_uid(row.slave_member_uid)
@@ -599,6 +601,7 @@ class Reader:
                 if getattr(card, "description", None):
                     text += f"\n{card.description}"
             message = self._message(row.master_msg_id, row, row.time, sender, row.msg_type, text, misc.get("target"))
+            self._mark_failed(message, images.get((chat, row.slave_message_id), {}))
             return [(row.time, 0, message)]
         encoded = aggregate["confirmed_text"].encode("utf-16-le")
         spans = {(r["origin_uid"], r["source_id"]): r for r in aggregate["confirmed_ranges"]}
@@ -618,6 +621,7 @@ class Reader:
             kind = files[n].msg_type if n in files else "Text"
             message = self._message(f"{row.master_msg_id}#{n}", row, child["received_time"], sender, kind, text, None)
             message["media"] = n in files
+            self._mark_failed(message, images.get((child["origin_uid"], child["source_id"]), {}))
             items.append((child["received_time"], n, message))
         return items
 
@@ -634,6 +638,13 @@ class Reader:
         }
 
     @staticmethod
+    def _mark_failed(message: dict, image: dict) -> None:
+        """Give a message that stands for a picture whose download failed its ``media_status``: "backup" if ``image``,
+        what the message log has of the picture, says that the backup server has a copy, else "failed"."""
+        if not message["media"] and FAILED_PICTURE.fullmatch(message["text"]):
+            message["media_status"] = "backup" if "url" in image else "failed"
+
+    @staticmethod
     def _name(messages: list[dict], names: dict) -> None:
         """Name the authors of single rows from the aggregate children seen in the same call, else by uid."""
         for message in messages:
@@ -645,6 +656,13 @@ class Reader:
 
     def row(self, row_id: str) -> MsgLog | None:
         return find_row(row_id, self._scope())
+
+    def sent_later(self, chat: str, slave_id: str) -> str | None:
+        """The id of the message in which a picture came later whose download had failed in the message ``slave_id``: the
+        qqimg.fallback middleware sends it as <slave_id>.fill."""
+        with connection_scope(database):
+            hits = self._by_slave_id(f"{slave_id}.fill", chat)
+        return next((f"{row.master_msg_id}#{n}" if n else row.master_msg_id for row, n in hits), None)
 
     def _position(self, chats: list[str] | None, ref, later: bool):
         """A before value (or after, if ``later``) as (time, master_msg_id or None, n or None, border or None), or None:

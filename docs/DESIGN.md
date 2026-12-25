@@ -64,7 +64,13 @@ EFB 进程
 - **作者名**：合并消息取子消息的 `author_name`，没有就用 `uid`。Telegram 一侧发出的消息 msglog 里没有用户名，统一显示成“我”。
 - **引用**：`pickle['target']` 是被回复消息的 `master_msg_id`。
 - **没发到 Telegram 的图**：`pickle['images']` 按源消息记下图片，`{(slave_origin_uid, slave 消息 ID): {"md5": …, "url": …}}`，
-  `url` 是备份服务器上的地址，服务器上没有这张图时不写。只有 `get_media` 和 `/media` 读它，ETM 不用它。
+  `url` 是备份服务器上的地址，服务器上没有这张图时不写。ETM 不用它。
+  它是事后批量补的，新下载失败的图没有这个记录，只有一段固定的文字（`[Image download failed…]`，可能带一行链接）。
+  - 列表按这段文字认出下载失败的图，加上 `media_status`：记录里有 `url` 是 `backup`，否则是 `failed`。`type` 和 `media` 不变。
+    列表不去问备份服务器，一页可能有很多张，太慢。整段文字都是它才算，引用里提到的不算。
+  - `get_media` 和 `/media` 对没有记录的图照下一条的办法查 MD5，再问备份服务器。没有备份时写明原因：服务器上没有，或者查不到 MD5（没有或有几个）。
+    同一个 `queue.sqlite` 的 `pending` 表里还有这条消息，就说明中间件还在重试，写出下次的时间；没有就是不再试了。
+  - 中间件后来取到的图是另外一条消息，slave 消息 ID 是 `<原 ID>.fill`，按它反查，用 `sent_later_as` 指出来。
   地址是 `<基地址>/<2 位>/<2 位>/<原图的 MD5>`。基地址取往那里上传图片的 `qqimg.fallback` 中间件 `config.yaml` 里的
   `server_base_url`，只记这一处，启动时读；读不到就不从备份服务器取任何图，EFB 照常运行。
 - **Telegram 里也有的 QQ 图片**：Telegram 会压缩照片、转换 GIF 和贴纸，下载失败的只有一张灰图，所以先找备份服务器上的那份。
@@ -96,7 +102,7 @@ ID 约定：
 | `search_messages` | `query`、`chat?`、`from?`、`since?`、`until?`（时间或消息 ID）、`limit=30`、`topic_group?` | 命中的消息，从新到旧；不给时间范围时只搜最近 7 天。带 `has_more` 和翻页游标，没搜完时还有 `incomplete` |
 | `locate` | `ref`、`chat?`、`context=10` | 定位到的消息，加上前后各 `context` 条 |
 | `get_updates` | `since`（游标或时间）、`chats?`、`topic_group?` | 各聊天从 `since` 起的新消息（含合并消息后来追加的子消息），以及新的游标。一次最多约 100 条，`has_more` 为真就用返回的游标再调一次 |
-| `get_media` | `message`、`max_side=1024` | 图片或贴纸（包括当文件发的图片和 GIF）：MCP `ImageContent`，按 `max_side` 缩放，GIF 取第一帧；其他类型只给元数据。有文件的消息都带类型、大小和下载链接（1 小时内有效）。QQ 图片先从备份服务器取，没发到 Telegram 的也一样，没存就说明没存。图片都用 `copy` 标明链接给的是哪一份：原图（`original`，MD5 相同）、重新编码过的副本（`re-encoded`）还是 Telegram 的（`telegram`，多半压缩或转换过）；合并消息里的图用 `#n` 逐张取，不带时返回 Telegram 里的第一张和所有没发到 Telegram 的 |
+| `get_media` | `message`、`max_side=1024` | 图片或贴纸（包括当文件发的图片和 GIF）：MCP `ImageContent`，按 `max_side` 缩放，GIF 取第一帧；其他类型只给元数据，只有文字的写明只有文字，没有的 `#n` 报错。有文件的消息都带类型、大小和下载链接（1 小时内有效）。QQ 图片先从备份服务器取，没发到 Telegram 的也一样，没存就说明没存、值不值得以后再试。图片都用 `copy` 标明链接给的是哪一份：原图（`original`，MD5 相同）、重新编码过的副本（`re-encoded`）还是 Telegram 的（`telegram`，多半压缩或转换过）；合并消息里的图用 `#n` 逐张取，不带时返回 Telegram 里的第一张和所有没发到 Telegram 的 |
 | `send_message` | `chat`、`text?`、`image?`（base64 或本机路径）、`reply_to?` | 发送结果、新消息 ID |
 
 同时给聊天和话题组时，聊天必须在这个组里。话题组按聊天现在所在的话题算，`chats` 配置之外的聊天不会出现在组里。
@@ -147,6 +153,8 @@ ID 约定：
  "from": {"uid": "10001", "name": "张三", "me": false},
  "type": "image", "text": "看这个", "reply_to": "-1001234567890.88120", "media": true}
 ```
+
+下载失败的图多一个 `media_status`，见 §2。
 
 搜索用 `text ILIKE`，并且一定带时间范围。中文用 PG 自带的全文检索效果不好。
 生产库上实测（`msglog` 约 1630 万行、近 30 天约 44.6 万行，`shared_buffers` 256 MB，转发也在用）：

@@ -16,11 +16,13 @@ import tempfile
 import urllib.error
 import urllib.request
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, NamedTuple
 from urllib.parse import urlsplit
 
 import magic
+from efb_telegram_master.aggregate import member_message
 from efb_telegram_master.db import MsgLog, database
 from efb_telegram_master.db_runtime import connection_scope
 from efb_telegram_master.outbound import RequiredSenderUnavailableError
@@ -29,7 +31,7 @@ from mcp.server.mcpserver.utilities.types import Image as ImageResult
 from PIL import Image, ImageOps, UnidentifiedImageError
 from telegram.error import BadRequest, InvalidToken
 
-from .read import Reader, parse_message_id, part_files
+from .read import FAILED_PICTURE, Reader, parse_message_id, part_files
 
 log = logging.getLogger(__name__)
 
@@ -41,12 +43,16 @@ FORMATS = ("JPEG", "PNG", "GIF", "WEBP", "BMP", "TIFF")
 # What follows the backup server's base address in a picture's: the file's name is the MD5 of the original.
 BACKUP_FILE = r"/[0-9a-fA-F]{2}/[0-9a-fA-F]{2}/[0-9a-fA-F]{32}"
 NOT_STORED = "not stored: the picture never reached Telegram and the backup server has no copy"
+NOT_KNOWN = "not found: the download of the picture failed and no copy of it is known"
 
 # The MD5 of a QQ message's picture, in the table where the qqimg.fallback middleware notes each one it sees. That
 # middleware writes there while a message waits, and a read holds up its write, so without the index there is no read.
 SIGHTED = """SELECT DISTINCT md5 FROM image_sighting INDEXED BY idx_sighting_msg
     WHERE chat_module_id = ? AND chat_uid = ? AND msg_uid = ? LIMIT 2"""
-# Seconds to wait for that table, and for the backup server, before Telegram's copy is given.
+# When that middleware next tries to get the picture of a QQ message whose download failed. It deletes the row once it
+# has sent the picture or given up. The three columns are the table's unique key.
+WAITING = "SELECT next_try_at FROM pending WHERE chat_module_id = ? AND chat_uid = ? AND msg_uid = ?"
+# Seconds to wait for these tables, and for the backup server, before Telegram's copy is given.
 TABLE_WAIT, BACKUP_WAIT = 0.5, 10
 
 
@@ -65,6 +71,16 @@ class Unavailable(Exception):
     def __init__(self, reason: str, status: int):
         super().__init__(reason)
         self.status = status
+
+
+class Parts(NamedTuple):
+    """What a message is made of, by part number: 1 for a plain message."""
+
+    merged: bool
+    files: dict[int, MsgLog]  # the rows of its files in Telegram
+    pictures: dict[int, dict]  # what the message log has of its other pictures, {} for one it only says has failed
+    ids: dict[int, tuple[str, str]]  # chat and slave message id of every part
+    gone: set[int]  # recalled, or moved to a message of their own
 
 
 class Media:
@@ -91,27 +107,30 @@ class Media:
 
     def get(self, message: str, max_side: int = 1024, key: Callable[[str], str] | None = None) -> list:
         """The message's picture shrunk to fit ``max_side`` and a description, or only the description, which has the
-        size and download URL of a file; the same again for each picture that never reached Telegram. A merged message
-        without #n gives the first of its files in Telegram. The backup server's copy of a picture goes before
-        Telegram's. ``key`` makes the key with which the URL needs no header."""
+        size and download URL of a file; the same again for each picture that never reached Telegram, or why it cannot be
+        given. A merged message without #n gives the first of its files in Telegram. The backup server's copy of a
+        picture goes before Telegram's. ``key`` makes the key with which the URL needs no header."""
         row_id, n = parse_message_id(message)
         with connection_scope(database):
             row = self.reader.row(row_id)
             if row is None:
                 raise ValueError(f"No message {message}")
-        _, files, pictures = _parts(row)
-        stored = self._stored(row, message, n, max_side, key)
-        part = min(files, default=1) if n is None else n
-        file = files.get(part)
+        parts = _parts(row)
+        if n is not None and n not in parts.ids:
+            raise ValueError(f"No part #{n} in message {row_id}")
+        stored = self._stored(row, parts, message, n, max_side, key)
+        part = min(parts.files, default=1) if n is None else n
+        file = parts.files.get(part)
         if file is None:
-            return stored or [{"id": message, "type": "Text", "mime": None}]
+            note = "this part is no longer in the message" if n in parts.gone else "only text, no picture or file"
+            return stored or [{"id": message, "type": "Text", "mime": None, "note": note}]
         about = {"id": message, "type": file.media_type, "mime": file.mime}
         target = f"/media/{row.master_msg_id}"
         if file is not row:  # one of several files that the message can have
             about["id"] = f"{row.master_msg_id}#{part}"
             target += f"?part={part}"
         url = self._link(target, key)
-        original = self._original(file, pictures.get(part, {}))
+        original = self._original(file, parts.pictures.get(part, {}))
         if original:
             try:
                 with self._from_backup(original["url"], BACKUP_WAIT) as source:
@@ -141,33 +160,44 @@ class Media:
         """The URL of ``target``, a path that may ask for a part, with a key for exactly that if ``key`` makes them."""
         return self.url + target + (f"{'&' if '?' in target else '?'}key={key(target)}" if key else "")
 
-    def _stored(self, row, message: str, n: int | None, max_side: int, key) -> list:
+    def _stored(self, row, parts: Parts, message: str, n: int | None, max_side: int, key) -> list:
         """The pictures of the message, or of its part #n, that never reached Telegram, each with its description."""
-        merged, files, pictures = _parts(row)
         result = []
-        for i, image in pictures.items():
-            if n not in (None, i) or i in files:  # get() gives the better of the two
+        for i, image in parts.pictures.items():
+            if n not in (None, i) or i in parts.files:  # get() gives the better of the two
                 continue
-            numbered = merged or i > 1
+            numbered = parts.merged or i > 1
             part = f"{row.master_msg_id}#{i}" if numbered else message
-            about = {"id": part, "type": "Photo", "mime": None, "md5": image["md5"]}
-            if "url" not in image:
-                about["error"] = NOT_STORED
-            else:
-                try:
-                    with self._from_backup(image["url"]) as source:
-                        data = source.read()
-                except Exception as error:  # noqa: BLE001 - a failed download; the others still count
-                    log.warning("MCP bridge: stored picture of %s not available (%s)", part, type(error).__name__)
-                    known = isinstance(error, Unavailable)
-                    about["error"] = str(error) if known else "the picture cannot be fetched from the backup server"
+            about = {"id": part, "type": "Photo", "mime": None}
+            later = self.reader.sent_later(*parts.ids[i])
+            if later:
+                about["sent_later_as"] = later
+            try:
+                # The log has an address only for a picture that the server had; one from the sightings is a guess.
+                wait = 60 if image else BACKUP_WAIT
+                image = image or self._sighted(*parts.ids[i])
+                if image:
+                    about["md5"] = image["md5"]
+                if "url" not in image:
+                    raise Unavailable(NOT_STORED if image else NOT_KNOWN, 404)
+                with self._from_backup(image["url"], wait) as source:
+                    data = source.read()
+            except Exception as error:  # noqa: BLE001 - a failed download; the others still count
+                if isinstance(error, Unavailable):
+                    about["error"] = str(error)
+                    if error.status == 404 and not later:
+                        about["error"] += f"; {self._outlook(*parts.ids[i])}"
                 else:
-                    if magic.from_buffer(data, mime=True).startswith("video/"):  # an album can hold videos too
-                        about["type"] = "Video"
-                    target = f"/media/{row.master_msg_id}" + (f"?part={i}" if numbered else "")
-                    result += _kept(data, about, self._link(target, key), max_side)
-                    continue
-            result.append(about)
+                    log.warning("MCP bridge: stored picture of %s not available (%s)", part, type(error).__name__)
+                    about["error"] = "the picture cannot be fetched from the backup server"
+                if later:
+                    about["error"] = "not here: the picture came later, in the message sent_later_as"
+                result.append(about)
+                continue
+            if magic.from_buffer(data, mime=True).startswith("video/"):  # an album can hold videos too
+                about["type"] = "Video"
+            target = f"/media/{row.master_msg_id}" + (f"?part={i}" if numbered else "")
+            result += _kept(data, about, self._link(target, key), max_side)
         return result
 
     def open(self, message: str, part: int | None = None) -> tuple[BinaryIO, str | None]:
@@ -180,19 +210,21 @@ class Media:
             row = self.reader.row(message)
         if row is None:
             raise ValueError(f"No message {message}")
-        merged, files, pictures = _parts(row)
-        number = min(files, default=1) if part is None else part
-        if number in files:
-            source, original = None, self._original(files[number], pictures.get(number, {}))
+        parts = _parts(row)
+        number = min(parts.files, default=1) if part is None else part
+        if number in parts.files:
+            file = parts.files[number]
+            source, original = None, self._original(file, parts.pictures.get(number, {}))
             if original:
                 with contextlib.suppress(Unavailable):
                     source = self._from_backup(original["url"], BACKUP_WAIT)
-            source = source or _open(self._file(files[number]).file_path)
+            source = source or _open(self._file(file).file_path)
         else:
             # A merged message without a file in Telegram has no picture of its own, only its parts have.
-            image = pictures.get(part if part is not None else None if merged else 1)
+            image = parts.pictures.get(part if part is not None else None if parts.merged else 1)
             if image is None:
                 raise ValueError(f"Message {message} has no file in Telegram")
+            image = image or self._sighted(*parts.ids[number])
             if "url" not in image:
                 raise ValueError(f"Neither Telegram nor the backup server has this picture of message {message}")
             source = self._from_backup(image["url"])
@@ -208,20 +240,43 @@ class Media:
             return None
         if "url" in logged:
             return logged
-        channel, _, chat = row.slave_origin_uid.partition(" ")
-        if channel != "milkice.qq" or not self.sightings:
+        try:
+            return self._sighted(row.slave_origin_uid, row.slave_message_id) or None
+        except Unavailable:
             return None
+
+    def _sighted(self, chat: str, slave_id: str) -> dict:
+        """The MD5 and the backup server's address of a QQ message's picture from the sightings, or {} if they have none.
+        With several, nothing tells which of them this one is."""
+        found = self._noted(SIGHTED, chat, slave_id) if self.backup else []
+        if len(found) != 1:
+            return {}
+        md5 = found[0][0]
+        return {"md5": md5, "url": f"{self.backup}/{md5[:2]}/{md5[2:4]}/{md5}"}
+
+    def _outlook(self, chat: str, slave_id: str) -> str:
+        """Whether a later call can give a QQ message's picture that is nowhere now."""
+        try:
+            waiting = self._noted(WAITING, chat, slave_id)
+        except Unavailable:
+            return "whether it is tried again cannot be looked up now"
+        if not waiting:
+            return "no further try is planned, so calling again is unlikely to help"
+        next_try = datetime.fromtimestamp(waiting[0][0], self.reader.tz).isoformat(timespec="seconds")
+        return f"it is tried again, next at {next_try}: call again after that"
+
+    def _noted(self, query: str, chat: str, slave_id: str) -> list[tuple]:
+        """What the qqimg.fallback middleware has noted about a message; nothing for one that is not from QQ."""
+        channel, _, uid = chat.partition(" ")
+        if channel != "milkice.qq" or not self.sightings:
+            return []
         try:
             file = f"{self.sightings.absolute().as_uri()}?mode=ro"
             with contextlib.closing(sqlite3.connect(file, uri=True, timeout=TABLE_WAIT)) as table:
-                found = table.execute(SIGHTED, (channel, chat, row.slave_message_id)).fetchall()
+                return table.execute(query, (channel, uid, slave_id)).fetchall()
         except sqlite3.Error as error:
-            log.warning("MCP bridge: the original of %s not looked up (%s)", row.master_msg_id, error)
-            return None
-        if len(found) != 1:  # with several, nothing tells which of them this one is
-            return None
-        md5 = found[0][0]
-        return {"md5": md5, "url": f"{self.backup}/{md5[:2]}/{md5[2:4]}/{md5}"}
+            log.warning("MCP bridge: the notes about a picture cannot be read (%s)", error)
+            raise Unavailable("the notes about the picture cannot be read now; try again later", 503) from None
 
     def _from_backup(self, address: str, wait: float = 60) -> BinaryIO:
         """The picture at the address the message log has for it, fetched only if it is one of the backup server's."""
@@ -259,24 +314,29 @@ def _is_picture(row: MsgLog) -> bool:
     return row.media_type in PICTURES or row.media_type == "Document" and kind
 
 
-def _parts(row) -> tuple[bool, dict[int, MsgLog], dict[int, dict]]:
-    """Whether the message is a merged one, and by part number (1 for a plain message) the rows of its files in Telegram
-    and its pictures that never reached Telegram. The row's pickle has those as ``images``: {(chat, slave message id):
-    {"md5", "url" if the backup server has a copy}}. The pictures of an album upload that have no part of their
-    own are there as <id of the card>_<n> and are numbered after the parts; not those of a recalled card."""
+def _parts(row) -> Parts:
+    """The parts of a message. The row's pickle has pictures that never reached Telegram as ``images``: {(chat, slave
+    message id): {"md5", "url" if the backup server has a copy}}. The pictures of an album upload that have no part of
+    their own are there as <id of the card>_<n> and are numbered after the parts; not those of a recalled card. A picture
+    that failed since those were written has only its text."""
     misc = pickle.loads(bytes(row.pickle)) if row.pickle else {}
     aggregate = misc.get("aggregate")
     files = {1: row} if row.file_id else {}
-    parts, recalled = {1: (row.slave_origin_uid, row.slave_message_id)}, set()
+    ids, gone, texts = {1: (row.slave_origin_uid, row.slave_message_id)}, set(), {1: row.text}
     if aggregate:
         files = part_files(row, aggregate)
-        parts = {i: (c["origin_uid"], c["source_id"]) for i, c in enumerate(aggregate["children"], 1)}
-        recalled = {(c["origin_uid"], c["source_id"]) for c in aggregate["children"] if c["status"] != "active"}
-    images = misc.get("images", {})
-    pictures = {i: images[key] for i, key in parts.items() if key in images and key not in recalled}
-    others = {key: image for key, image in images.items() if key not in parts.values()}
-    others = [image for (chat, id), image in others.items() if (chat, id.rpartition("_")[0]) not in recalled]
-    return bool(aggregate), files, pictures | dict(enumerate(others, len(parts) + 1))
+        children = dict(enumerate(aggregate["children"], 1))
+        ids = {i: (c["origin_uid"], c["source_id"]) for i, c in children.items()}
+        gone = {i for i, c in children.items() if c["status"] != "active"}
+        texts = {i: member_message(c).text for i, c in children.items()}
+    images, recalled = misc.get("images", {}), {ids[i] for i in gone}
+    failed = {i for i, text in texts.items() if i not in files and FAILED_PICTURE.fullmatch(text or "")}
+    pictures = {i: images.get(key, {}) for i, key in ids.items() if (key in images or i in failed) and i not in gone}
+    others = [key for key in images if key not in ids.values()]
+    others = [(chat, id) for chat, id in others if (chat, id.rpartition("_")[0]) not in recalled]
+    more = dict(enumerate(others, len(ids) + 1))
+    pictures |= {i: images[key] for i, key in more.items()}
+    return Parts(bool(aggregate), files, pictures, ids | more, gone)
 
 
 def _kept(data: bytes, about: dict, url: str, max_side: int) -> list:
