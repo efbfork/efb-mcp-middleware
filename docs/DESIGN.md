@@ -98,10 +98,10 @@ ID 约定：
 |---|---|---|
 | `list_chats` | `query?`、`type?`、`active_since?`、`limit=50`（最多 500，最大的话题组有 312 个聊天）、`topic_group?` | 名称、类型、最后一条消息的时间、`active_since` 之后的条数、所在话题组（ID 和标题）和话题 ID |
 | `get_chat` | `chat` | 聊天详情和成员。成员只来自 `msglog` 和合并消息子消息里出现过的作者（不调用 slave 的 `get_chat`），按时间和数量限定，即“最近见过”的成员 |
-| `get_messages` | `chat` 和 `topic_group` 至少给一个、`before?`/`after?`（时间或消息 ID）、`from?`（`me`、`others` 或成员 uid，即 `slave_member_uid` 的第二段）、`limit=50` | 按时间排序的消息，带 `has_more` 和翻页游标 |
-| `search_messages` | `query`、`chat?`、`from?`、`since?`、`until?`（时间或消息 ID）、`limit=30`、`topic_group?` | 命中的消息，从新到旧；不给时间范围时只搜最近 7 天。带 `has_more` 和翻页游标，没搜完时还有 `incomplete` |
-| `locate` | `ref`、`chat?`、`context=10` | 定位到的消息，加上前后各 `context` 条 |
-| `get_updates` | `since`（游标或时间）、`chats?`、`topic_group?` | 各聊天从 `since` 起的新消息（含合并消息后来追加的子消息），以及新的游标。一次最多约 100 条，`has_more` 为真就用返回的游标再调一次 |
+| `get_messages` | `chat` 和 `topic_group` 至少给一个、`before?`/`after?`（时间或消息 ID）、`from?`（`me`、`others` 或成员 uid，即 `slave_member_uid` 的第二段）、`limit=50`（最多 200）、`short=false` | 按时间排序的消息，带 `has_more` 和翻页游标 |
+| `search_messages` | `query`、`chat?`、`from?`、`since?`、`until?`（时间或消息 ID）、`limit=30`（最多 200）、`topic_group?`、`short=false` | 命中的消息，从新到旧；不给时间范围时只搜最近 7 天。带 `has_more` 和翻页游标，没搜完时还有 `incomplete` |
+| `locate` | `ref`、`chat?`、`context=10`、`short=false` | 定位到的消息，加上前后各 `context` 条 |
+| `get_updates` | `since`（游标或时间）、`chats?`、`topic_group?`、`short=false` | 各聊天从 `since` 起的新消息（含合并消息后来追加的子消息），以及新的游标。一次最多约 100 条，`has_more` 为真就用返回的游标再调一次 |
 | `get_media` | `message`、`max_side=1024` | 图片或贴纸（包括当文件发的图片和 GIF）：MCP `ImageContent`，按 `max_side` 缩放，GIF 取第一帧；其他类型只给元数据，只有文字的写明只有文字，没有的 `#n` 报错。有文件的消息都带类型、大小和下载链接（1 小时内有效）。QQ 图片先从备份服务器取，没发到 Telegram 的也一样，没存就说明没存、值不值得以后再试。图片都用 `copy` 标明链接给的是哪一份：原图（`original`，MD5 相同）、重新编码过的副本（`re-encoded`）还是 Telegram 的（`telegram`，多半压缩或转换过）；合并消息里的图用 `#n` 逐张取，不带时返回 Telegram 里的第一张和所有没发到 Telegram 的 |
 | `send_message` | `chat`、`text?`、`image?`（base64 或本机路径）、`reply_to?` | 发送结果、新消息 ID |
 
@@ -155,6 +155,22 @@ ID 约定：
 ```
 
 下载失败的图多一个 `media_status`，见 §2。
+
+带 `short` 时每条消息是一行，数据一样，只是省掉重复的字段名和空字段：
+
+```json
+{"has_more": false, "cursor": null, "chat": "milkice.qq group_12345", "columns": ["time", "id", "name", "uid", "type", "text"],
+ "messages": [["2026-12-16T21:30:05+08:00", "-1001234567890.88123", "张三", "10001", "image", "看这个",
+               {"reply_to": "-1001234567890.88120", "media": true}]]}
+```
+
+- 各列的名字在 `columns` 里。其他有值的字段放在行尾的对象里，都没有就没有这个对象，所以以后新加的字段也会出现在那里。
+- 消息都来自一个聊天时，`chat` 只在外面写一次；来自几个聊天时，它是一列。
+- 不带 `short` 的回答字段不变，按它写的脚本照样能用。
+- 所有工具的回答都不带缩进。SDK 会给字典加缩进，占一条消息约三成，所以由桥自己转成 JSON 文本。
+
+原因是客户端的上限：Claude Code 把超过 50,000 个字符的回答存成文件，Agent 只看到开头。最忙的四个聊天和最忙的话题组各取三页、每页 200 条，实测字符数：
+带缩进 6.8–8.5 万，不带缩进 4.6–6.3 万，`short` 2.2–3.9 万。所以 `limit` 的说明里写着超过 100 条就用 `short`。
 
 搜索用 `text ILIKE`，并且一定带时间范围。中文用 PG 自带的全文检索效果不好。
 生产库上实测（`msglog` 约 1630 万行、近 30 天约 44.6 万行，`shared_buffers` 256 MB，转发也在用）：

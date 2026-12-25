@@ -255,7 +255,9 @@ def call(server, name, arguments):
 
 def answer(result):
     assert not result.is_error, result.content
-    return json.loads(result.content[-1].text)
+    text = result.content[-1].text
+    assert "\n" not in text  # no indentation: JSON escapes the line breaks of a message
+    return json.loads(text)
 
 
 def test_each_tool_answers_in_its_shape(bot):
@@ -299,6 +301,37 @@ def test_each_tool_answers_in_its_shape(bot):
         "size": 2313,
         "url": "http://127.0.0.1:8766/media/-1001.3",
     }
+
+
+def test_the_short_form_gives_each_message_as_a_row(bot):
+    server = server_for(bot)
+    add("-1001.6", "an answer\nin two lines", 3, misc={"target": "-1001.1"}, who="__self__")
+    full = {m["id"]: m for m in answer(call(server, "get_messages", {"chat": QQ}))["messages"]}
+
+    def short(name, **arguments):
+        return answer(call(server, name, {**arguments, "short": True}))
+
+    def row(n, *more):
+        m = full[f"-1001.{n}"]
+        return [m["time"], m["id"], m["from"]["name"], m["from"]["uid"], m["type"], m["text"], *more]
+
+    columns = ["time", "id", "name", "uid", "type", "text"]
+    rows = [row(1), *(row(n, {"media": True}) for n in (2, 3, 4, 5)), row(6, {"reply_to": "-1001.1", "me": True})]
+    page = {"has_more": False, "cursor": None, "chat": QQ, "columns": columns, "messages": rows}
+    assert short("get_messages", chat=QQ) == page
+    found = short("search_messages", query="hello")
+    assert (found["chat"], found["columns"], found["messages"], "since" in found) == (QQ, columns, rows[:1], True)
+    located = {"chat": QQ, "columns": columns, "message": rows[1], "before": rows[:1], "after": rows[2:3]}
+    assert short("locate", ref="-1001.2", context=1) == located
+    assert short("locate", ref="unknown") == {"columns": columns, "candidates": []}
+    MsgLog.update(slave_origin_uid="milkice.qq group_2").where(MsgLog.master_msg_id == "-1001.5").execute()
+    updates = short("get_updates", since=(now() - datetime.timedelta(minutes=7)).isoformat() + "Z")
+    assert "chat" not in updates and updates["columns"] == ["time", "id", "chat", *columns[2:]]
+    assert [r[1:3] for r in updates["messages"]] == [
+        ["-1001.4", QQ],
+        ["-1001.5", "milkice.qq group_2"],
+        ["-1001.6", QQ],
+    ]
 
 
 def test_refusals_come_back_as_error_results(bot):
