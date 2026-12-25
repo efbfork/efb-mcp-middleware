@@ -24,6 +24,8 @@ locally; the optional [Cloudflare section](#public-https-cloudflare-access) puts
 - `from` takes a member's name too. If it fits several people, the error lists them with their uids.
 - Messages about QQ group albums have the [album, the upload and its pictures](#qq-group-albums) as fields, and an old
   id of a message that was sent again [leads to the new one](#messages-that-were-sent-again).
+- `reply_to` is the id of the message that a reply answers. For replies in QQ this needs ETM and the QQ plugin of
+  2026-12-25 or later; replies logged before that only quote the message in their text.
 - With `short`, `get_messages`, `search_messages`, `locate` and `get_updates` give each message as a row instead of an
   object, in about half the size. 200 messages then normally fit into one answer: Claude Code puts an answer of more
   than 50,000 characters into a file and shows the agent only its start.

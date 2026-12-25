@@ -305,14 +305,15 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         topic_group: TopicGroup = None,
         short: Short = False,
     ) -> dict:
-        """Messages of a chat, or of all chats in a topic group, in time order: the newest, or those before/after a
-        time or message id (one from another chat counts as its time). While has_more, pass cursor as before (or as
-        after, if this call had after) for the next page. For a sender or a type in all chats, use search_messages. Here
-        and in the other lists, a text with media_status stands for a QQ picture whose download failed: with backup,
-        get_media has a copy; with failed, it looks for one and else says whether to ask again later. original_time,
-        where set, is when a message that came late was sent. A card about a QQ group album has event (upload or
-        comment) and batch_id, the number of the upload in its album; one about an upload also has album, declared_count
-        if QQ states it, and pictures, the ids to give get_media."""
+        """Messages of a chat, or of all chats in a topic group, in time order: the newest, or those before/after a time
+        or message id (one from another chat counts as its time). While has_more, pass cursor as before (or as after, if
+        this call had after) for the next page. For a sender or a type in all chats, use search_messages. Here and in
+        the other lists, a text with media_status stands for a QQ picture whose download failed: with backup, get_media
+        has a copy; with failed, it looks for one and else says whether to ask again later. original_time, where set, is
+        when a message that came late was sent. reply_to is the message that a reply answers; it is null if that one is
+        not in the log, and for older replies in QQ, which only quote it at the start of their text. A card about a QQ
+        group album has event (upload or comment) and batch_id, the number of the upload in its album; one about an
+        upload also has album, declared_count if QQ states it, and pictures, the ids to give get_media."""
         answer = reader.get_messages(chat, before, after, from_, limit, topic_group)
         return as_table(answer) if short else answer
 

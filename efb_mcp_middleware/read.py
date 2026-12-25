@@ -48,7 +48,9 @@ AGGREGATE_SPAN = datetime.timedelta(hours=2)
 # after newer rows; get_updates returns only what arrived at least this long ago.
 SETTLE = datetime.timedelta(seconds=60)
 NAME_REACH = 200  # rows of its chat before a message, and after it, that are searched for the name of its sender
-NAME_TIME = 5  # seconds this may take for the messages of an answer, also after a search that has used up its time
+# Seconds this may take for the messages of an answer, also after a search that has used up its time, and as many again to
+# find the messages that its replies answer.
+NAME_TIME = 5
 SENDER_ROWS = 500  # merged messages with a name given as the sender, the latest, that are read to find who it is
 PEOPLE_SHOWN = 20  # of those whom such a name fits
 UPDATES_MAX = 1000  # new rows per get_updates call
@@ -92,6 +94,9 @@ WORDS = re.compile(r'(?<!\S)"([^"]+)"(?!\S)|(\S+)')  # of a query: a text in quo
 # A sender's uid: in QQ and QQ Zone, in WeChat, a reserved one, as SELF, and others in QQ: in a private chat, of a member
 # in old messages, of an anonymous member.
 UID = re.compile(r"[0-9]+|[0-9a-f]{8}|__\S+__|(?:private|friend|member)_[0-9_]+|anonymous_\S+")
+# In the vendor data of a message: the slave message id of the one it answers, where a slave has put that one's text in
+# front of the reply (QQ). ETM also keeps it as "reply_to" in the row of a message that is not merged.
+REPLY_KEY = "blueset.telegram.reply_to"
 CLOCK = re.compile(r"\d{1,2}:\d{2}(?::\d{2})?")
 ISO_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")  # not "20261217": Python 3.11+ reads it as a date
 
@@ -195,6 +200,17 @@ def part_files(row: MsgLog, aggregate: dict) -> dict[int, MsgLog]:
                 sender_bot_id=part.file_bot_id,
             )
     return files if kept else {1: row}
+
+
+def answered_by(child: dict) -> tuple[str, str] | None:
+    """The chat and slave message id of the message that this part of a merged message answers."""
+    if child["reply"]:
+        return child["reply"]["origin_uid"], child["reply"]["source_id"]
+    # Decoding a snapshot is slow, and few have the key.
+    if REPLY_KEY.encode() not in child["snapshot"]:
+        return None
+    answered = (member_message(child).vendor_specific or {}).get(REPLY_KEY)
+    return (child["origin_uid"], answered) if answered else None
 
 
 def moved_parts(aggregate: dict | None) -> dict[int, str]:
@@ -456,10 +472,11 @@ class Reader:
         names: dict = {}
         page = self._page(names, chat, before, after, from_, limit, topic_group)
         self._name(page["messages"], names)
+        self._link(page["messages"])
         return page
 
     def _page(self, names: dict, chat=None, before=None, after=None, from_=None, limit=50, topic_group=None) -> dict:
-        """What get_messages returns, before _name."""
+        """What get_messages returns, before _name and _link."""
         if not chat and not topic_group:
             raise ValueError("Give a chat or a topic group, or use search_messages, which can do without")
         notes: list[str] = []
@@ -622,6 +639,7 @@ class Reader:
                 else:
                     exhausted = True
         self._name(found[:limit], names, running)
+        self._link(found[:limit], running)
         cursor, incomplete = None, {}
         if len(found) > limit:
             cursor = _resume(found[limit - 1]["id"], border, later=False)
@@ -684,11 +702,13 @@ class Reader:
                 picked += [message for _, _, message in items[:1]]
         if len(picked) != 1:
             self._name(picked, names)
+            self._link(picked)
             return {"candidates": picked}
         message = picked[0]
         before = self._page(names, message["chat"], before=message["id"], limit=context)["messages"]
         after = self._page(names, message["chat"], after=message["id"], limit=context)["messages"]
         self._name([message, *before, *after], names)
+        self._link([message, *before, *after])
         return {**moved, "message": message, "before": before, "after": after}
 
     def get_updates(self, since: str, chats=None, topic_group=None) -> dict:
@@ -729,12 +749,14 @@ class Reader:
             until = found[UPDATES_PAGE - 1][0]
             found = [item for item in found if item[0] <= until]
             more = True
-        self._name([message for _, message in found], names)
+        messages = [message for _, message in found]
+        self._name(messages, names)
+        self._link(messages)
         last = until if more else found[-1][0] if found else cursor
         return {
             "cursor": _cursor(last),
             "has_more": more,
-            "messages": [message for _, message in found],
+            "messages": messages,
         }
 
     # ---- rows to messages
@@ -742,7 +764,8 @@ class Reader:
     def _expand(self, row: MsgLog, names: dict) -> list[tuple[datetime.datetime, int, dict]]:
         """The row's messages as (arrival time, n, message): each active child of an aggregate as ``<id>#n``, else
         the row itself with n = 0. An author whose name the row does not have gets it from _name; ``names`` collects
-        those that aggregate children carry."""
+        those that aggregate children carry. Where the row has only the slave message id of an answered message,
+        ``reply_to`` is (chat, slave message id) until _link."""
         misc = pickle.loads(bytes(row.pickle)) if row.pickle else {}
         aggregate, images = misc.get("aggregate"), misc.get("images", {})
         chat = row.slave_origin_uid
@@ -759,7 +782,10 @@ class Reader:
                 text += f"\n[{getattr(card, 'title', '') or ''}] {card.url}"
                 if getattr(card, "description", None):
                     text += f"\n{card.description}"
-            message = self._message(row.master_msg_id, row, row.time, sender, row.msg_type, text, misc.get("target"))
+            answered = misc.get("target")
+            if not answered and misc.get("reply_to"):
+                answered = chat, misc["reply_to"]
+            message = self._message(row.master_msg_id, row, row.time, sender, row.msg_type, text, answered)
             self._mark_failed(message, images.get((chat, row.slave_message_id), {}))
             ids, files = {1: (chat, row.slave_message_id)}, {1: row} if row.file_id else {}
             message |= _album_card(message, 1, ids, files, set(), images)
@@ -784,6 +810,7 @@ class Reader:
             sender = {"uid": uid, "name": "我" if me else name, "me": me}
             kind = files[n].msg_type if n in files else "Text"
             message = self._message(f"{row.master_msg_id}#{n}", row, child["received_time"], sender, kind, text, None)
+            message["reply_to"] = answered_by(child)
             message["media"] = n in files
             self._mark_failed(message, images.get(ids[n], {}))
             if child.get("source_time"):
@@ -865,6 +892,36 @@ class Reader:
                 if name and member_uid(child["author_uid"]) == uid:
                     names[places[n]] = name
         return names
+
+    def _link(self, messages: list[dict], running: Running | None = None) -> None:
+        """Put the message's id in each ``reply_to`` that is still a (chat, slave message id), or None if no list has
+        that message or the query takes longer than NAME_TIME. One query for all."""
+        replies = [message for message in messages if isinstance(message["reply_to"], tuple)]
+        if not replies:
+            return
+        chats, ids = zip(*{message["reply_to"] for message in replies})
+        single, part = (
+            table.select(table.master_msg_id).where(table.slave_origin_uid.in_(chats), table.slave_message_id.in_(ids))
+            for table in (MsgLog, MsgLogMember)
+        )
+        rows = MsgLog.select().where(MsgLog.master_msg_id.in_(single | part), self._scope(), _not_echo())
+        with connection_scope(database):
+            holders = (running or Running()).rows(rows.limit(MAX_SCAN), NAME_TIME) or []
+        shown: dict[tuple, list[tuple]] = {}  # the times and ids of the messages in the lists, by what replies have
+        for row in holders:
+            for n, child in enumerate(row.aggregate["children"] if row.aggregate else (), 1):
+                if child["status"] == "active":
+                    place = child["received_time"], f"{row.master_msg_id}#{n}"
+                    shown.setdefault((child["origin_uid"], child["source_id"]), []).append(place)
+            if not row.aggregate:
+                key = row.slave_origin_uid, row.slave_message_id
+                shown.setdefault(key, []).append((row.time, row.master_msg_id))
+        for message in replies:
+            at = self._utc(message["time"])
+            places = shown.get(message["reply_to"], [])
+            # Of several with this id the last one before the reply; one that was sent again can be after it.
+            nearest = min(places, key=lambda place: (place[0] > at, abs(place[0] - at)), default=(None, None))
+            message["reply_to"] = nearest[1]
 
     # ---- lookups
 
