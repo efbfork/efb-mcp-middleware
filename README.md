@@ -96,9 +96,13 @@ access_aud: null
 access_emails: []          # if not empty, only these Access users are let in
 ```
 
-The agent can read everything in `chats`, private chats included; narrow it to the chats you mean. A slave that
-reports your own sent messages back (QQ through go-cqhttp does) already shows them in Telegram: leave its channel out
-of `echo_channels`, or each message shows up twice.
+The agent can read everything in `chats`, private chats included; narrow it to the chats you mean.
+
+A message from the agent shows up in Telegram only if you list the chat's channel in `echo_channels`, or if the slave
+reports back the messages that EFB sent. WeChat does not, so list `blueset.wechat`. The QQ plugin does so only in older
+versions with `handle_own_messages` on. To find out, let the agent send to a QQ chat while `milkice.qq` is not listed.
+If nothing shows up in Telegram, list it. If the message shows up, leave it out, or messages can appear twice. Check
+again after you update the QQ plugin.
 
 ## Enable
 
