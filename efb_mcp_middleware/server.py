@@ -50,7 +50,11 @@ LOCAL = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
 
 Chat = Annotated[str, Field(description='A chat id as tools return it, e.g. "milkice.qq group_12345"')]
 TopicOrChat = Annotated[
-    str, Field(description="A chat id as tools return it, or the t.me/c link of the chat's topic in Telegram")
+    str,
+    Field(
+        description="A chat id as tools return it, only the number in it (as of a QQ group), or the t.me/c link of the "
+        "chat's topic in Telegram"
+    ),
 ]
 TopicGroup = Annotated[
     str | None, Field(description='A Telegram group with topics, by its id in list_chats, e.g. "-1001234567890"')
@@ -67,7 +71,10 @@ Short = Annotated[
         "any are set, an object with its other fields"
     ),
 ]
-From = Annotated[str | None, Field(alias="from", description='"me", "others" or a member uid')]
+From = Annotated[
+    str | None,
+    Field(alias="from", description='"me", "others", a member uid, or a name or part of one that fits one member'),
+]
 Type = Annotated[
     Literal["text", "image", "animation", "sticker", "video", "voice", "file", "link", "album_upload", "announcement"]
     | None,
@@ -299,13 +306,13 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         short: Short = False,
     ) -> dict:
         """Messages of a chat, or of all chats in a topic group, in time order: the newest, or those before/after a
-        time or message id. While has_more, pass cursor as before (or as after, if this call had after) for the next
-        page. For a sender or a type in all chats, use search_messages. Here and in the other lists, a text with
-        media_status stands for a QQ picture whose download failed: with backup, get_media has a copy; with failed, it
-        looks for one and else says whether to ask again later. original_time, where set, is when a message that came
-        late was sent. A card about a QQ group album has event (upload or comment) and batch_id, the number of the upload
-        in its album; one about an upload also has album, declared_count if QQ states it, and pictures, the ids to give
-        get_media."""
+        time or message id (one from another chat counts as its time). While has_more, pass cursor as before (or as
+        after, if this call had after) for the next page. For a sender or a type in all chats, use search_messages. Here
+        and in the other lists, a text with media_status stands for a QQ picture whose download failed: with backup,
+        get_media has a copy; with failed, it looks for one and else says whether to ask again later. original_time,
+        where set, is when a message that came late was sent. A card about a QQ group album has event (upload or
+        comment) and batch_id, the number of the upload in its album; one about an upload also has album, declared_count
+        if QQ states it, and pictures, the ids to give get_media."""
         answer = reader.get_messages(chat, before, after, from_, limit, topic_group)
         return as_table(answer) if short else answer
 
@@ -323,10 +330,11 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         short: Short = False,
     ) -> dict:
         """Messages containing all words of query (case ignored), newest first, between since and until: by default the
-        last 7 days, at most 30 days per call. With chat, topic_group, from or type, query can be left out. While
-        has_more, call again with the same arguments, since as this call returned it, and cursor as until for the next
-        page. A search that takes too long is stopped, and incomplete then says how far it got. Name the chat if you
-        know it: searches over several chats, and those for a sender or type without a query, wait for each other."""
+        last 7 days. Of a range of more than 30 days only the last 30 are searched, and note says so. With chat,
+        topic_group, from or type, query can be left out. While has_more, call again with the same arguments, since as
+        this call returned it, and cursor as until for the next page. A search that takes too long is stopped, and
+        incomplete then says how far it got. Name the chat if you know it: searches over several chats, and those for a
+        sender or type without a query, wait for each other."""
         running = Running()
         search = functools.partial(
             reader.search_messages, query, chat, from_, since, until, limit, topic_group, type, running

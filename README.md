@@ -16,10 +16,12 @@ locally; the optional [Cloudflare section](#public-https-cloudflare-access) puts
   picture never reached Telegram.
 - `list_chats` shows every chat in the log with the Telegram topic it is bridged to, and lists one topic group. With
   `topic_group`, `get_messages`, `search_messages` and `get_updates` read all chats of the group at once. A chat can
-  also be given as the `t.me/c` link of its topic.
+  also be given as the `t.me/c` link of its topic, or as only the number in its id, such as that of a QQ group. A chat
+  that does not exist is an error, not an empty answer.
 - `search_messages` finds messages that contain all words of a query, a phrase in quotes counting as one word. With
   `from` or `type` it also lists what one person wrote in all chats, or only pictures, files, uploads to QQ group albums
   or group announcements, without a query.
+- `from` takes a member's name too. If it fits several people, the error lists them with their uids.
 - Messages about QQ group albums have the [album, the upload and its pictures](#qq-group-albums) as fields, and an old
   id of a message that was sent again [leads to the new one](#messages-that-were-sent-again).
 - With `short`, `get_messages`, `search_messages`, `locate` and `get_updates` give each message as a row instead of an

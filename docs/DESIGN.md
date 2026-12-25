@@ -105,7 +105,15 @@ ID 约定：
 - `message` 写成 `master_msg_id`，合并消息里的子消息加 `#n`；
 - `topic_group` 是话题组的 Telegram ID（例如 `-1001234567890`），由 `list_chats` 给出。
 
-读取类工具的 `chat` 也可以写成话题的链接 `t.me/c/<id>/<topic>`。
+读取类工具的 `chat` 也可以写成话题的链接 `t.me/c/<id>/<topic>`，或者只写聊天 uid（`group_12345`）或其中的号码（`12345`），只有一个聊天符合时自动补全，
+有几个就报错并列出来（同一个号码可以既是好友又是 QQ 空间）。没有这个聊天就报错，不返回空结果。有名字、话题、消息，或者在 ETM 内存里的都算有，所以还没有消息的聊天照样返回空结果。
+`chats` 配置里没有 `*` 时，只在列出的聊天里找。`send_message` 只认完整的 ID，免得发错地方。
+
+`from` 除了 `me`、`others` 和 uid，也可以写名字：先找名字完全相同的人，没有再找名字里含有它的，不分大小写。只符合一个人就用他的 uid，几个人就报错并列出 uid 和名字，没有人也报错。
+- 找的范围是 ETM 内存里这些聊天的成员，加上合并消息里的作者：一个聊天看最近 30 天，几个聊天或全部聊天看最近 7 天。合并消息的文字里有作者名，所以先用文字筛，再读最近 500 条的 `pickle`（`SENDER_ROWS`）：
+  发言多的人 30 天有近 2000 条，全读在冷缓存下要 4 秒。这条查询最多 5 秒，超时就报错，让 Agent 改用 uid。
+  实测最忙的 12 个聊天里 41 个名字：40 个找到本人，1 个有几个人符合；中位 0.4 秒，最慢 3.3 秒（冷缓存）。
+- 全是数字（QQ）、8 位十六进制（微信）和 `__self__` 这样的按 uid 处理，不去找名字。
 
 每条结果都带前两个 ID，Agent 拿到后可以直接传给下一个工具。
 
@@ -113,8 +121,8 @@ ID 约定：
 |---|---|---|
 | `list_chats` | `query?`、`type?`、`active_since?`、`limit=50`（最多 500，最大的话题组有 312 个聊天）、`topic_group?` | 名称、类型、最后一条消息的时间、`active_since` 之后的条数、所在话题组（ID 和标题）和话题 ID |
 | `get_chat` | `chat` | 聊天详情和成员。成员只来自 `msglog` 和合并消息子消息里出现过的作者（不调用 slave 的 `get_chat`），按时间和数量限定，即“最近见过”的成员 |
-| `get_messages` | `chat` 和 `topic_group` 至少给一个、`before?`/`after?`（时间或消息 ID）、`from?`（`me`、`others` 或成员 uid，即 `slave_member_uid` 的第二段）、`limit=50`（最多 200）、`short=false` | 按时间排序的消息，带 `has_more` 和翻页游标 |
-| `search_messages` | `query?`、`chat?`、`from?`、`since?`、`until?`（时间或消息 ID）、`limit=30`（最多 200）、`topic_group?`、`type?`、`short=false`；`query`、`chat`、`topic_group`、`from`、`type` 至少给一个 | 命中的消息，从新到旧；不给时间范围时只搜最近 7 天。带 `has_more` 和翻页游标，没搜完时还有 `incomplete` |
+| `get_messages` | `chat` 和 `topic_group` 至少给一个、`before?`/`after?`（时间或消息 ID）、`from?`（`me`、`others`、成员 uid，即 `slave_member_uid` 的第二段，或者名字）、`limit=50`（最多 200）、`short=false` | 按时间排序的消息，带 `has_more` 和翻页游标 |
+| `search_messages` | `query?`、`chat?`、`from?`、`since?`、`until?`（时间或消息 ID）、`limit=30`（最多 200）、`topic_group?`、`type?`、`short=false`；`query`、`chat`、`topic_group`、`from`、`type` 至少给一个 | 命中的消息，从新到旧；不给时间范围时只搜最近 7 天，超过 30 天的只搜最后 30 天。带实际搜的 `since` 和 `until`、`has_more` 和翻页游标，没搜完时还有 `incomplete` |
 | `locate` | `ref`、`chat?`、`context=10`、`short=false` | 定位到的消息，加上前后各 `context` 条；重发过的消息给新的那条，带 `moved_from` |
 | `get_updates` | `since`（游标或时间）、`chats?`、`topic_group?`、`short=false` | 各聊天从 `since` 起的新消息（含合并消息后来追加的子消息），以及新的游标。一次最多约 100 条，`has_more` 为真就用返回的游标再调一次 |
 | `get_media` | `message`（一个 ID 或一组）、`max_side=1024`、`urls_only=false` | 图片或贴纸（包括当文件发的图片和 GIF）：MCP `ImageContent`，按 `max_side` 缩放，GIF 取第一帧；其他类型只给元数据，只有文字的写明只有文字，没有的 `#n` 报错。有文件的消息都带类型、大小和下载链接（1 小时内有效），QQ 发来的文件还带文件名。QQ 图片先从备份服务器取，没发到 Telegram 的也一样，没存就说明没存、值不值得以后再试。图片都用 `copy` 标明链接给的是哪一份：原图（`original`，MD5 相同）、重新编码过的副本（`re-encoded`）还是 Telegram 的（`telegram`，多半压缩或转换过）；合并消息里的图用 `#n` 逐张取，不带时返回 Telegram 里的第一张和所有没发到 Telegram 的。`urls_only` 或者给一组 ID 时不带图，只在 `files` 里列出每个文件的描述和链接（见下面“一次取很多文件”） |
@@ -124,7 +132,8 @@ ID 约定：
 
 `before`、`after`、`since`、`until` 写成时间时，跟每条消息自己的时间比，合并消息里就是每条子消息的接收时间，不是 `msglog.time`。
 所以一条合并消息可以一部分在边界这边、一部分在那边；查询时把边界外 2 小时内的行也读进来（和 `get_updates` 往回重读的一样长），再逐条筛。
-写成消息 ID 时只是行顺序里的一个位置，跟时间无关。
+写成消息 ID 时只是行顺序里的一个位置，跟时间无关。但它如果是别的聊天（或别的话题组）的消息，就按它的时间算。
+这时，还有 `since` 被挪动时，回答里多一个 `note` 说明。不存在的和不能读的 ID 仍然报错。
 
 按话题组翻页和单个聊天一样，按（时间, `master_msg_id`）排序。索引只在单个聊天内有这个顺序，跨聊天时 PostgreSQL 要把范围内的行全读出来再排序：
 最忙的组 30 天约 8.3 万行，只排 ID 也要 8.7 秒。所以从起点先读 1 小时，不够一批就把范围加倍，直到够一批或到 30 天为止；实测第一页 0.12 秒。
@@ -231,7 +240,7 @@ ID 约定：
 | 全部聊天、7 天、无命中 | 0.24 秒 |
 | 单个聊天、30 天 | 0.06 秒 |
 
-所以默认只搜最近 7 天；显式给时间范围时最多 30 天，超过 30 天直接拒绝。按聊天搜也是同样的上限。
+所以默认只搜最近 7 天；显式给时间范围时最多 30 天，更长的把 `since` 挪到 `until` 之前 30 天，并在 `note` 里写明挪到哪里、怎样接着往前搜。按聊天搜也是同样的上限。
 这条 30 天、全部聊天的查询就是验收时的计时依据。不改 ETM，也不给 ETM 的表加索引。
 合并消息的 `msglog.text` 里包含已删除的子消息，命中后要在 active 子消息切出的文字上再确认一次。
 
