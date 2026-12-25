@@ -13,9 +13,11 @@ from concurrent.futures import ThreadPoolExecutor
 from zoneinfo import ZoneInfo
 
 import pytest
+from efb_telegram_master import queued_log
 from efb_telegram_master.db import MsgLog, MsgLogMember, SlaveChatInfo, TopicAssoc, database
-from ehforwarderbot import coordinator
-from ehforwarderbot.chat import GroupChat
+from efb_telegram_master.message import ETMMsg
+from ehforwarderbot import MsgType, coordinator
+from ehforwarderbot.chat import ChatMember, GroupChat
 from ehforwarderbot.message import LinkAttribute
 from peewee import SqliteDatabase
 from playhouse.pool import PooledPostgresqlDatabase
@@ -82,8 +84,11 @@ def add(chat, at, text="", who="10001", sent_to="blueset.telegram", slave_id=Non
     return master_id
 
 
-def child(chat, uid, name, body, at, source_id, status="active"):
+def child(chat, uid, name, body, at, source_id, status="active", reply=None, vendor=None):
     channel, chat_uid = chat.split(" ")
+    group = GroupChat(module_id=channel, uid=chat_uid, with_self=False)
+    message = ETMMsg(type=MsgType.Text, chat=group, author=ChatMember(group, uid=uid), uid=source_id, text=body)
+    message.vendor_specific = vendor
     author = f"{channel} {uid} {chat_uid}"
     return {
         "origin_uid": chat,
@@ -94,7 +99,8 @@ def child(chat, uid, name, body, at, source_id, status="active"):
         "received_time": at,
         "source_time": None,
         "status": status,
-        "reply": None,
+        "reply": reply and {"origin_uid": chat, "source_id": reply, "author_name": "", "excerpt": ""},
+        "snapshot": queued_log.encode(message, None),
     }
 
 
@@ -255,26 +261,83 @@ def test_names_etm_has_in_memory_come_first(reader, chat_with_aggregate, monkeyp
     assert [m["name"] for m in reader.get_chat(QQ)["members"]] == ["张三", "王五", "李四四 (Li)"]
 
 
+def quoting(slave_id):
+    """The vendor data of a reply to ``slave_id`` that has that message's text in its own."""
+    return {"blueset.telegram.reply_to": slave_id}
+
+
+def linked(answer):
+    return {m["text"]: m["reply_to"] for m in answer["messages"] if m["reply_to"]}
+
+
+def test_a_reply_names_the_message_it_answers_in_every_answer(reader, chat_with_aggregate):
+    master_id, _ = chat_with_aggregate  # a3 in it is removed
+    add(WX, yesterday(20, 50), "in another chat", slave_id="p1")
+    photo = add(QQ, yesterday(20, 50), who="10002", file_id="photo", slave_id="p1")
+    sent = add(QQ, yesterday(20, 51), "typed", who="__self__", sent_to="milkice.qq", slave_id="777")
+    add(QQ, yesterday(20, 52), "typed", who="__self__", slave_id="777")  # QQ's echo, in no list
+    at = yesterday(21, 0)
+    aggregate(
+        QQ,
+        [
+            child(QQ, "10001", "张三", "to a part", at, "r1", vendor=quoting("a2")),
+            child(QQ, "10001", "张三", "to a photo", at, "r2", reply="p1"),
+            child(QQ, "10001", "张三", "to what I typed", at, "r3", vendor=quoting("777")),
+            child(QQ, "10001", "张三", "to a part before it", at, "r4", vendor=quoting("r1")),
+            child(QQ, "10001", "张三", "to a removed part", at, "r5", vendor=quoting("a3")),
+            child(QQ, "10001", "张三", "to nothing in the log", at, "r6", reply="gone"),
+            child(QQ, "10001", "张三", "blueset.telegram.reply_to", at, "r7"),
+        ],
+        merged := add(QQ, at, slave_id="r1"),
+    )
+    single = add(QQ, yesterday(21, 1), "a single one", misc={"reply_to": "a5"})
+    add(QQ, yesterday(21, 2), "typed in Telegram", sent_to="milkice.qq", misc={"target": photo})
+
+    found = {
+        "to a part": f"{master_id}#2",
+        "to a photo": photo,
+        "to what I typed": sent,
+        "to a part before it": f"{merged}#1",
+        "a single one": f"{master_id}#5",
+        "typed in Telegram": photo,
+    }
+    assert linked(reader.get_messages(QQ)) == found
+    assert linked(reader.search_messages(chat=QQ)) == found
+    assert linked(reader.get_updates(f"{at.isoformat()}Z", [QQ])) == {k: found[k] for k in list(found)[4:]}
+    located = reader.locate(single, context=10)
+    assert linked({"messages": [located["message"], *located["before"], *located["after"]]}) == found
+
+
+def test_of_several_messages_with_an_id_a_reply_names_the_last_one_before_it(reader):
+    _, last, _ = (add(QQ, yesterday(hour, 0), slave_id="same") for hour in (9, 10, 12))
+    # Only the new message of a part that was sent again is in the lists.
+    aggregate(QQ, [child(QQ, "10001", "张三", "moved", yesterday(9, 0), "again", status="redirected")])
+    new = add(QQ, yesterday(12, 0), "moved", slave_id="again")
+    add(QQ, yesterday(11, 30), "to the last", misc={"reply_to": "same"})
+    add(QQ, yesterday(11, 0), "to one sent again", misc={"reply_to": "again"})
+    assert linked(reader.get_messages(QQ)) == {"to the last": last, "to one sent again": new}
+
+
 @pytest.mark.parametrize(
-    "call",
+    "call, queries",
     [
-        lambda reader, photo: reader.get_messages(QQ),
-        lambda reader, photo: reader.search_messages("look"),
-        lambda reader, photo: reader.locate(photo),
-        lambda reader, photo: reader.get_updates("昨天 00:00"),
-        lambda reader, photo: reader.get_chat(QQ),
+        (lambda reader, photo: reader.get_messages(QQ), 2),
+        (lambda reader, photo: reader.search_messages("look"), 2),
+        (lambda reader, photo: reader.locate(photo), 2),
+        (lambda reader, photo: reader.get_updates("昨天 00:00"), 2),
+        (lambda reader, photo: reader.get_chat(QQ), 1),  # it gives no replies
     ],
 )
-def test_names_take_one_query_of_an_answer(reader, chat_with_aggregate, monkeypatch, call):
+def test_names_and_replies_take_one_query_each_of_an_answer(reader, chat_with_aggregate, monkeypatch, call, queries):
     _, photo = chat_with_aggregate
     for n in range(5):
-        add(QQ, yesterday(21, n), "look", who=f"1000{n}", file_id="photo")
+        add(QQ, yesterday(21, n), "look", who=f"1000{n}", file_id="photo", misc={"reply_to": f"a{n}"})
     lookups, rows = [], Running.rows
     monkeypatch.setattr(
         Running, "rows", lambda self, query, *time: time and lookups.append(1) or rows(self, query, *time)
     )
     call(reader, photo)
-    assert len(lookups) == 1
+    assert len(lookups) == queries
 
 
 @pytest.mark.parametrize(
@@ -639,6 +702,16 @@ def test_postgresql_finds_the_names_of_senders(postgres):
         aggregate(QQ, [child(QQ, "10003", "王五", "hit", t + 2 * minute, "b1")])
     found = {m["id"]: m["from"]["name"] for m in Reader().search_messages(type="image")["messages"]}
     assert [found[photo] for photo in photos] == ["李四", "王五", "10004"]
+
+
+def test_postgresql_finds_the_messages_that_replies_answer(postgres):
+    t = yesterday(10, 0)
+    with database.obj:
+        merged = aggregate(QQ, [child(QQ, "10001", "张三", "x", t, "a1"), child(QQ, "10002", "李四", "x", t, "a2")])
+        photo = add(QQ, t, file_id="photo", slave_id="p1")
+        for answered in ("a2", "p1", "gone"):
+            add(QQ, yesterday(10, 1), f"to {answered}", misc={"reply_to": answered})
+    assert linked(Reader().get_messages(QQ)) == {"to a2": f"{merged}#2", "to p1": photo}
 
 
 def test_locate_each_kind(reader, chat_with_aggregate):
