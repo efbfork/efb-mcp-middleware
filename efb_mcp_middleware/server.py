@@ -13,9 +13,11 @@ import re
 import secrets
 import socket
 import stat
+import sys
 import threading
 import time
-from typing import Annotated
+from typing import Annotated, BinaryIO
+from urllib.parse import quote
 
 import anyio
 import anyio.to_thread
@@ -76,6 +78,7 @@ FILE_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",  # the URL may hold a key
 }
+RANGE = re.compile(r"bytes=([0-9]{0,18})-([0-9]{0,18})")
 LINK_LIFE = 60 * 60  # seconds
 KEY = re.compile(r"key=([0-9]{1,9})\.([0-9]{1,12})\.([0-9a-f]{64})")
 QUERY = re.compile(rf"(?:part=([0-9]{{1,4}})&)?{KEY.pattern}")  # all that a URL with a key may ask
@@ -130,6 +133,33 @@ class Links:
         if identity is None or int(expires) <= time.time():
             return False
         return hmac.compare_digest(signature, self.sign(target, number, expires, identity))
+
+
+def asked_bytes(header: str, size: int) -> range | None:
+    """The bytes that a Range header asks for of a file with ``size`` bytes: an empty range if it has none of them, None
+    if the header is not one range of bytes and so does not count."""
+    asked = RANGE.fullmatch(header)
+    first, last = asked.groups() if asked else ("", "")
+    if not first:
+        return range(max(size - int(last), 0), size) if last else None
+    if last and int(last) < int(first):
+        return None
+    return range(int(first), min(int(last) + 1, size) if last else size)
+
+
+def skip(source: BinaryIO, count: int) -> None:
+    """Go to byte ``count`` of a file just opened. One that comes over HTTP is read up to there."""
+    if source.seekable():
+        source.seek(count)
+        return
+    while count and (piece := source.read(min(CHUNK, count))):
+        count -= len(piece)
+
+
+def attachment(name: str) -> str:
+    """The Content-Disposition for a file name: in full, and in ASCII for clients that read only that, as curl does."""
+    plain = re.sub(r"[^\w .()+-]", "_", name, flags=re.ASCII)
+    return f"attachment; filename=\"{plain}\"; filename*=UTF-8''{quote(name, safe='')}"
 
 
 def as_table(answer: dict) -> dict:
@@ -343,6 +373,9 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         other kinds only a description. The description of any file has its size and a url of the file, to GET as it
         is, for example with curl, or to give to the user to open. With a key in it, the url needs no header and works
         for an hour; it is private, because it opens the file for anyone who has it. If it stops working, call again.
+        A file sent in QQ also has its filename. A large file takes time, one of 200 MB a minute or more: set no short
+        time limit, and use curl -f -C - -o <file>, which goes on where it stopped if you run it again after a cut, if
+        need be with a new url.
         A QQ picture comes from a backup server if it is stored there, also one that never reached Telegram (the text
         says its download failed). If there is no copy of that one, error says so and whether calling again later can
         help; sent_later_as is the message in which the picture came later. copy says what the url of a picture gives:
@@ -362,8 +395,9 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
 
     @server.custom_route("/media/{message}", methods=["GET"])
     async def download(request: Request) -> Response:
-        """The file of a message, or with ?part=n of one part of a merged message, read and sent piece by piece. Its
-        type is not told here, so that a browser never opens what somebody sent."""
+        """The file of a message, or with ?part=n of one part of a merged message, read and sent piece by piece: all of
+        it, or the one range of bytes asked for. Its type is not told here, so that a browser never opens what somebody
+        sent."""
 
         def opened():
             part = request.query_params.get("part")
@@ -372,19 +406,42 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
                 return media.open(request.path_params["message"], number)
 
         try:
-            source, size = await anyio.to_thread.run_sync(opened)
+            file = await anyio.to_thread.run_sync(opened)
         except ValueError as error:
             return PlainTextResponse(str(error), 404, headers=FILE_HEADERS)
         except Unavailable as error:
             return PlainTextResponse(str(error), error.status, headers=FILE_HEADERS)
 
+        sent = range(sys.maxsize if file.size is None else file.size)  # the bytes of the file, here all of them
+        status, headers = 200, {**FILE_HEADERS}
+        if file.name:
+            headers["Content-Disposition"] = attachment(file.name)
+        if file.resumable and file.size is not None:
+            headers["Accept-Ranges"] = "bytes"
+            asked = None
+            # With If-Range the range counts only for the version named there, and no answer from here names one.
+            if request.method == "GET" and "if-range" not in request.headers:
+                asked = asked_bytes(request.headers.get("range", ""), file.size)
+            if asked:
+                sent, status = asked, 206
+                headers["Content-Range"] = f"bytes {asked.start}-{asked.stop - 1}/{file.size}"
+            elif asked is not None:
+                file.source.close()
+                headers["Content-Range"] = f"bytes */{file.size}"
+                return PlainTextResponse(f"The file has only {file.size} bytes", 416, headers=headers)
+        if file.size is not None:
+            headers["Content-Length"] = str(len(sent))
+
         async def pieces():
-            with source:
-                while request.method != "HEAD" and (piece := await anyio.to_thread.run_sync(source.read, CHUNK)):
+            with file.source:
+                if sent.start:
+                    await anyio.to_thread.run_sync(skip, file.source, sent.start)
+                left = 0 if request.method == "HEAD" else len(sent)
+                while left and (piece := await anyio.to_thread.run_sync(file.source.read, min(CHUNK, left))):
+                    left -= len(piece)
                     yield piece
 
-        headers = {**FILE_HEADERS, **({"Content-Length": size} if size else {})}
-        return StreamingResponse(pieces(), headers=headers, media_type="application/octet-stream")
+        return StreamingResponse(pieces(), status, headers=headers, media_type="application/octet-stream")
 
     @tool
     def send_message(

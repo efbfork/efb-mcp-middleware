@@ -23,6 +23,7 @@ import types
 from concurrent.futures import ThreadPoolExecutor
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import unquote
 
 import anyio
 import httpx
@@ -1053,6 +1054,91 @@ def test_a_file_is_downloaded_as_it_is_from_the_url_get_media_gives(bot, bridge,
             assert (head.headers["content-length"], head.content) == (str(len(content)), b"")
     for secret in (TOKEN, str(bot.files["doc-id"])):
         assert secret not in "".join(r.getMessage() for r in caplog.records if r.name.startswith("efb_mcp"))
+
+
+def test_a_file_sent_in_qq_has_its_name_and_a_type_by_its_ending(bot, bridge):
+    unknown = "application/octet-stream"
+    name = '摊位 "a"; 1.html'
+    add("-1001.6", f"Sent a file\n{name}", 3, "Document", "doc-id", unknown, kind="File")
+    add("-1001.7", "Sent a file\nmap.html", 3, "Document", "doc-id", "text/plain", kind="File")
+    add("-1001.8", "Sent a file\nmap.svg.gz", 3, "Document", "doc-id", unknown, kind="File")
+    add("-1001.9", "Sent a file\n..\\../etc/map.html", 3, "Document", "doc-id", None, kind="File")
+    add("-1001.10", "a page.html", 3, "Document", "doc-id", unknown, kind="File")
+    part = member("p2", "File", "Document", "doc-id", unknown, text="Sent a file\npart.html")
+    add(
+        "-1001.11", "", 3, "Document", "doc-id", unknown, {"aggregate": {"children": [member("p1"), part]}}, kind="File"
+    )
+    for message, mime, filename in (
+        ("-1001.6", "text/html", name),
+        ("-1001.7", "text/plain", "map.html"),
+        ("-1001.8", unknown, "map.svg.gz"),
+        ("-1001.9", "text/html", "map.html"),
+        ("-1001.10", unknown, None),
+        ("-1001.11#2", "text/html", "part.html"),
+    ):
+        about = answer(call(bridge.server, "get_media", {"message": message}))
+        assert (about["mime"], about.get("filename")) == (mime, filename), message
+        got = bridge.get(about["url"].removeprefix(bridge.url))
+        assert got.content == bot.files["doc-id"].read_bytes()
+        assert got.headers["content-type"] == unknown
+        sent = got.headers.get("content-disposition", "")
+        assert unquote(sent.partition("filename*=UTF-8''")[2]) == (filename or "")
+        if message == "-1001.6":
+            assert sent.startswith('attachment; filename="__ _a__ 1.html"; ')
+
+
+def test_a_download_that_was_cut_goes_on_where_it_stopped(bot, bridge, nas, telegram_files, tmp_path):
+    bridge.media.backup = nas.url
+    folder, address = telegram_files
+    content = os.urandom(3_000_000)
+    size = len(content)
+    for place in (tmp_path / "page.html", folder / "video.mp4"):
+        place.write_bytes(content)
+    bot.files |= {"page-id": tmp_path / "page.html", "video-id": f"{address}/video.mp4"}
+    add("-1001.6", "", 3, "Document", "page-id", "text/html", kind="File")
+    add("-1001.7", "", 3, "Video", "video-id", "video/mp4", kind="Video")
+    add("-1001.8", "[Image download failed]", 3, misc={"images": {(QQ, "s-1001.8"): nas.keep(content)}})
+    for path in ("/media/-1001.6", "/media/-1001.7", "/media/-1001.8"):  # on the disk, over HTTP, on the backup server
+        with httpx.stream("GET", bridge.url + path, headers={"Authorization": f"Bearer {TOKEN}"}) as got:
+            start = next(got.iter_bytes())
+        rest = bridge.get(path, Range=f"bytes={len(start)}-")
+        assert 0 < len(start) < size and rest.status_code == 206
+        assert rest.headers["content-range"] == f"bytes {len(start)}-{size - 1}/{size}"
+        assert rest.headers["content-length"] == str(size - len(start))
+        assert hashlib.md5(start + rest.content).digest() == hashlib.md5(content).digest()
+    for asked, first, end in (
+        ("5-5", 5, 6),
+        (f"9-{size + 5}", 9, size),
+        ("-7", size - 7, size),
+        (f"-{size + 1}", 0, size),
+    ):
+        got = bridge.get(path, Range=f"bytes={asked}")
+        assert (got.status_code, got.content) == (206, content[first:end]), asked
+        assert got.headers["content-range"] == f"bytes {first}-{end - 1}/{size}"
+    for asked in (f"{size}-", "-0"):
+        got = bridge.get(path, Range=f"bytes={asked}")
+        assert (got.status_code, got.headers["content-range"]) == (416, f"bytes */{size}"), asked
+    for headers in ({"Range": "bytes=0-1,5-6"}, {"Range": "bytes=6-5"}, {"Range": "bytes=-"}, {"Range": "lines=1-2"}):
+        assert bridge.get(path, **headers).status_code == 200, headers
+    got = bridge.get(path, **{"Range": "bytes=5-", "If-Range": '"another version"'})
+    assert (got.status_code, got.content) == (200, content)
+
+
+def test_a_picture_that_has_two_copies_is_never_put_together_from_both(bot, nas, bridge, tmp_path):
+    original, telegrams = png("red", (300, 200)), bot.files["photo-id"].read_bytes()
+    bridge.media.backup, bridge.media.sightings = nas.url, tmp_path / "queue.sqlite"
+    sighted(bridge.media.sightings, ("-1001.2", nas.keep(original)["md5"]))
+
+    def rest():
+        got = bridge.get("/media/-1001.2", Range="bytes=5-")
+        assert "accept-ranges" not in got.headers
+        return got.status_code, got.content
+
+    assert rest() == (200, original)
+    bridge.media.sightings.write_bytes(b"cannot be read")
+    assert rest() == (200, telegrams)
+    bridge.media.sightings = None  # nothing is known of another copy
+    assert bridge.get("/media/-1001.2", Range="bytes=5-").content == telegrams[5:]
 
 
 def test_a_download_that_is_refused_says_why(bot, bridge):

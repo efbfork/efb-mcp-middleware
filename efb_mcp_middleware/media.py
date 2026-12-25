@@ -8,6 +8,7 @@ import functools
 import hashlib
 import io
 import logging
+import mimetypes
 import os
 import pickle
 import re
@@ -49,6 +50,9 @@ FORMATS = ("JPEG", "PNG", "GIF", "WEBP", "BMP", "TIFF")
 BACKUP_FILE = r"/[0-9a-fA-F]{2}/[0-9a-fA-F]{2}/[0-9a-fA-F]{32}"
 NOT_STORED = "not stored: the picture never reached Telegram and the backup server has no copy"
 NOT_KNOWN = "not found: the download of the picture failed and no copy of it is known"
+# The text the QQ slave gives a file, which is the only place that has its name. The sender chose the name, so of one with
+# slashes only the end is taken: somebody may save the file under it.
+SENT_FILE = re.compile(r"Sent a file\n(?:.*[/\\])?([^/\\\n]+)")
 
 # The MD5 of a QQ message's picture, in the table where the qqimg.fallback middleware notes each one it sees. That
 # middleware writes there while a message waits, and a read holds up its write, so without the index there is no read.
@@ -90,6 +94,16 @@ class Parts(NamedTuple):
     pictures: dict[int, dict]  # what the message log has of its other pictures, {} for one it only says has failed
     ids: dict[int, tuple[str, str]]  # chat and slave message id of every part
     gone: set[int]  # recalled, or moved to a message of their own
+    names: dict[int, str]  # the file names that are known
+
+
+class Download(NamedTuple):
+    """A file to read and close."""
+
+    source: BinaryIO
+    size: int | None  # in bytes, if known
+    name: str | None
+    resumable: bool  # every download gives the same bytes, so one that was cut can be continued
 
 
 class Media:
@@ -177,6 +191,12 @@ class Media:
             note = "this part is no longer in the message" if i in parts.gone else "only text, no picture or file"
             return [{"id": message, "type": "Text", "mime": None, "note": note}]
         about = {"id": message, "type": file.media_type, "mime": file.mime}
+        if name := parts.names.get(i):
+            about["filename"] = name
+            if file.mime in (None, "", "application/octet-stream"):
+                kind, packed = mimetypes.guess_type(name)
+                if kind and not packed:  # of x.tar.gz it would be that of the tar in it
+                    about["mime"] = kind
         target = f"/media/{row.master_msg_id}"
         if file is not row:  # one of several files that the message can have
             about["id"] = f"{row.master_msg_id}#{i}"
@@ -248,10 +268,10 @@ class Media:
         target = f"/media/{row.master_msg_id}" + (f"?part={i}" if numbered else "")
         return _kept(data, {**about, **known}, self._link(target, key), max_side)
 
-    def open(self, message: str, part: int | None = None) -> tuple[BinaryIO, str | None]:
-        """The file of a message, or of part ``part`` of a merged one, to read and close, and its size in bytes if
-        known: the backup server's for a picture that it has, else Telegram's. ``message`` is the plain id only, without
-        #n. The database connection is given back before either is asked."""
+    def open(self, message: str, part: int | None = None) -> Download:
+        """The file of a message, or of part ``part`` of a merged one: the backup server's for a picture that it has,
+        else Telegram's. ``message`` is the plain id only, without #n. The database connection is given back before
+        either is asked."""
         if parse_message_id(message)[0] != message:
             raise ValueError(f"Not a message id: {message!r}")
         with connection_scope(database):
@@ -260,9 +280,10 @@ class Media:
             raise ValueError(f"No message {message}")
         parts = _parts(row)
         number = min(parts.files, default=1) if part is None else part
+        source = original = None
         if number in parts.files:
             file = parts.files[number]
-            source, original = None, self._original(file, parts.pictures.get(number, {}))
+            original = self._original(file, parts.pictures.get(number, {}))
             if original:
                 with contextlib.suppress(Unavailable):
                     source = self._from_backup(original["url"], BACKUP_WAIT)
@@ -277,13 +298,17 @@ class Media:
                 raise ValueError(f"Neither Telegram nor the backup server has this picture of message {message}")
             source = self._from_backup(image["url"])
         if isinstance(source, io.BufferedReader):
-            return source, str(os.fstat(source.fileno()).st_size)
-        return source, source.headers["Content-Length"]
+            size = os.fstat(source.fileno()).st_size
+        else:
+            length = source.headers["Content-Length"]
+            size = int(length) if length else None
+        # Where there may be two copies, the next download can give the other one.
+        return Download(source, size, parts.names.get(number), resumable=original is None)
 
     def _original(self, row, logged: dict) -> dict | None:
         """The MD5 and the backup server's address of the picture that Telegram has a copy of, if they are known: from
         the message log, which has ``logged`` for it, or for a QQ picture from the sightings, which do not tell whether
-        the server has it."""
+        the server has it; {} if these cannot be read now."""
         if not (self.backup and _is_picture(row)):
             return None
         if "url" in logged:
@@ -291,7 +316,7 @@ class Media:
         try:
             return self._sighted(row.slave_origin_uid, row.slave_message_id) or None
         except Unavailable:
-            return None
+            return {}
 
     def _sighted(self, chat: str, slave_id: str) -> dict:
         """The MD5 and the backup server's address of a QQ message's picture from the sightings, or {} if they have none.
@@ -387,6 +412,7 @@ def _parts(row) -> Parts:
         ids = {i: (c["origin_uid"], c["source_id"]) for i, c in children.items()}
         gone = {i for i, c in children.items() if c["status"] != "active"}
         texts = {i: member_message(c).text for i, c in children.items()}
+    names = {i: sent[1] for i, text in texts.items() if (sent := SENT_FILE.fullmatch(text or ""))}
     images, recalled = misc.get("images", {}), {ids[i] for i in gone}
     failed = {i for i, text in texts.items() if i not in files and FAILED_PICTURE.fullmatch(text or "")}
     pictures = {i: images.get(key, {}) for i, key in ids.items() if (key in images or i in failed) and i not in gone}
@@ -394,7 +420,7 @@ def _parts(row) -> Parts:
     others = [(chat, id) for chat, id in others if (chat, id.rpartition("_")[0]) not in recalled]
     more = dict(enumerate(others, len(ids) + 1))
     pictures |= {i: images[key] for i, key in more.items()}
-    return Parts(bool(aggregate), files, pictures, ids | more, gone)
+    return Parts(bool(aggregate), files, pictures, ids | more, gone, names)
 
 
 def _kept(data: bytes, about: dict, url: str, max_side: int | None) -> list:
