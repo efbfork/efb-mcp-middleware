@@ -309,6 +309,7 @@ def test_each_tool_answers_in_its_shape(bot):
         assert "No topic group" in call(server, name, {**arguments, "topic_group": "-1009"}).content[0].text
     found = answer(call(server, "search_messages", {"query": "WORLD"}))
     assert [m["id"] for m in found["messages"]] == ["-1001.1"]
+    assert answer(call(server, "search_messages", {"query": "WORLD", "source": "-milkice.qq"}))["messages"] == []
     located = answer(call(server, "locate", {"ref": "t.me/c/1/2", "context": 1}))
     assert (located["message"]["id"], located["before"][0]["id"], located["after"][0]["id"]) == (
         "-1001.2",

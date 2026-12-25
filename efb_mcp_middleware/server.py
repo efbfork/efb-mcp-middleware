@@ -84,6 +84,13 @@ Type = Annotated[
         "group announcements"
     ),
 ]
+Source = Annotated[
+    str | None,
+    Field(
+        description='Only chats of this channel, the first word of a chat id, e.g. "milkice.qq"; with - before it only '
+        'those of the others: "-qzone.mirror" leaves out the QQ Zone posters'
+    ),
+]
 # Tool calls running at once. Each holds one of ETM's database connections (8 by default) while it reads, and
 # forwarding needs the rest.
 CONCURRENT_CALLS = 3
@@ -304,13 +311,7 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
             int, Field(ge=1, le=500, description="With more than 250, clients can cut off the answer")
         ] = 50,
         topic_group: TopicGroup = None,
-        source: Annotated[
-            str | None,
-            Field(
-                description='Only chats of this channel, the first word of a chat id, e.g. "milkice.qq"; with - before '
-                'it only those of the others: "-qzone.mirror" leaves out the QQ Zone posters'
-            ),
-        ] = None,
+        source: Source = None,
     ) -> dict:
         """Chats, most recently active first, with the last message time and the number of messages since
         active_since (default: the last 7 days), and the Telegram topic each is bridged to. query matches name, alias
@@ -372,19 +373,21 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         limit: Limit = 30,
         topic_group: TopicGroup = None,
         type: Type = None,
+        source: Source = None,
         short: Short = False,
     ) -> dict:
         """Messages whose text has all words of query (case ignored), newest first, between since and until: by default
         the last 7 days. The sender's name is not searched; for that use from. Of a card of type link, the title,
         address and description that text shows are not searched either: list such cards with type and no query. Of a
-        range of more than 30 days only the last 30 are searched, and note says so. With chat, topic_group, from or
-        type, query can be left out. While has_more, call again with the same arguments, since as this call returned it,
-        and cursor as until for the next page. A search that takes too long is stopped, and incomplete then says how far
-        it got. Name the chat if you know it: searches over several chats, and those for a sender or type without a
-        query, wait for each other."""
+        range of more than 30 days only the last 30 are searched, and note says so. Without chat and source, QQ Zone
+        posts are left out, and note says so too: set source to "qzone.mirror" to search only those. With chat,
+        topic_group, from or type, query can be left out. While has_more, call again with the same arguments, since as
+        this call returned it, and cursor as until for the next page. A search that takes too long is stopped, and
+        incomplete then says how far it got. Name the chat if you know it: searches over several chats, and those for a
+        sender or type without a query, wait for each other."""
         running = Running()
         search = functools.partial(
-            reader.search_messages, query, chat, from_, since, until, limit, topic_group, type, running
+            reader.search_messages, query, chat, from_, since, until, limit, topic_group, type, source, running
         )
         # In one chat too, a search for a sender or type reads the pickles of many merged messages, unless a word leaves
         # out most of them.

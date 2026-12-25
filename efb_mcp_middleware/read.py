@@ -285,6 +285,11 @@ def _matches(message: dict, sender: str | None, type: str | None = None) -> bool
     return sender is None or who["uid"] == sender
 
 
+def _of_source(chat: str, source: str | None) -> bool:
+    """Whether ``chat`` is of the channel ``source``, or with "-" before it of another. Without a source each is."""
+    return not source or (chat.partition(" ")[0] == source.removeprefix("-")) != source.startswith("-")
+
+
 def _pickled(text, pickled=MsgLog.pickle):
     """Whether a row's pickle has ``text``, in UTF-8, somewhere in it."""
     # By its full name PostgreSQL's position takes the same arguments as SQLite's instr.
@@ -445,9 +450,7 @@ class Reader:
                 known = set(activity)
             else:
                 known = set(topics) if topic_group else {*infos, *topics, *self._logged()}
-            if source:
-                channel, others = source.removeprefix("-"), source.startswith("-")
-                known = {chat for chat in known if (chat.partition(" ")[0] == channel) != others}
+            known = {chat for chat in known if _of_source(chat, source)}
             posters = qzone.names() if self._mirrored(known) else {}
         chats = [self._chat(chat, infos.get(chat), *activity.get(chat, (None, 0))) for chat in known]
         for chat in chats:
@@ -615,6 +618,7 @@ class Reader:
         limit=30,
         topic_group=None,
         type=None,
+        source=None,
         running=None,
     ) -> dict:
         """Messages with all words of ``query`` (case ignored) from ``from_`` and of ``type`` (as in results, or one of
@@ -622,7 +626,9 @@ class Reader:
         (default: the last 7 days; of a longer range only the last 30 days). ``until`` is a time or a message id; while
         ``has_more``, pass ``cursor`` as ``until`` with the same ``since`` to get the next page. ``incomplete`` is there
         only if the search ended before the page was full and the range read: after SEARCH_TIME or MAX_SCAN rows, or
-        because ``running`` was stopped. ``from_`` and ``note`` are as in get_messages."""
+        because ``running`` was stopped. ``source`` is as in list_chats. Without it and ``chat`` the posts of the QQ Zone
+        mirror are left out, since looking through them is slow, and ``note`` says so. ``from_`` and other notes are as in
+        get_messages."""
         words = [quoted or word for quoted, word in WORDS.findall(query)]
         if not (words or chat or topic_group or from_ or type):
             raise ValueError("Give a query, a chat, from or type")
@@ -634,6 +640,7 @@ class Reader:
         def take(rows, below=None) -> bool:
             """Add the hits of ``rows`` between the times given, newest first, only the children numbered below ``below``
             if given. False if the search's time was up before it had their texts."""
+            rows = [row for row in rows if _of_source(row.slave_origin_uid, source)]  # until may be of another source
             items = [item for row in rows for item in reversed(self._expand(row, names))]
             if words and not self._fill_in([message for *_, message in items], running):
                 return False
@@ -660,8 +667,11 @@ class Reader:
                     f"a search covers 30 days, so since was moved to {moved}; give that as until for older ones"
                 )
             sender = self._sender(from_, chats, running)
+            if not chat and not source and self._mirrored(chats):
+                source = f"-{qzone.CHANNEL}"
+                notes.append(f"QQ Zone posts were not searched; for those set source to {qzone.CHANNEL}")
             texts = [MsgLog.text.contains(word) for word in words]
-            if words and self._mirrored(chats):
+            if words and _of_source(qzone.CHATS, source) and self._mirrored(chats):
                 texts = [functools.reduce(operator.and_, texts) | qzone.may_have(words)]
             clauses = [
                 *texts,
@@ -669,6 +679,9 @@ class Reader:
                 _not_echo(),
                 self._within(chats),
             ]
+            if source:
+                theirs = MsgLog.slave_origin_uid.startswith(f"{source.removeprefix('-')} ")
+                clauses.append(~theirs if source.startswith("-") else theirs)
             floor = start - AGGREGATE_SPAN  # rows from here on can have parts after start
             if below:
                 take([self.row(anchor)], below)
@@ -910,10 +923,10 @@ class Reader:
             for message in unnamed:
                 message["from"]["name"] = near.get(place) or names.get(place[:2]) or place[1]
 
-    @staticmethod
-    def _mirrored(chats) -> bool:
+    def _mirrored(self, chats) -> bool:
         """Whether posts of the QQ Zone mirror can be in ``chats`` (None: every readable chat) and its tables are there."""
-        return (chats is None or any(chat.startswith(qzone.CHATS) for chat in chats)) and qzone.installed()
+        chats = self.chats if chats is None else chats
+        return any(chat == "*" or chat.startswith(qzone.CHATS) for chat in chats) and qzone.installed()
 
     def _fill_in(self, messages: list[dict], running: Running | None = None) -> bool:
         """Give the posts of the QQ Zone mirror among ``messages`` their text, the time they were published and the
