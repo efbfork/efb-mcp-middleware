@@ -340,11 +340,12 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         text with media_status stands for a QQ picture whose download failed: with backup, get_media has a copy; with
         failed, it looks for one and else says whether to ask again later. original_time, where set, is when a message
         that came late was sent, or when a QQ Zone post, in a chat "qzone.mirror <QQ number>", was published; time, by
-        which all are listed and searched, is when a message reached Telegram. reply_to is the message that a reply
-        answers; it is null if that one is not in the log, and for older replies in QQ, which only quote it at the start
-        of their text. A card about a QQ group album has event (upload or comment) and batch_id, the number of the
-        upload in its album; one about an upload also has album, declared_count if QQ states it, and pictures, the ids
-        to give get_media."""
+        which all are listed and searched, is when a message reached Telegram. A card that shares a QQ Zone post has
+        shared_post, the message with that post, if it is in such a chat. reply_to is the message that a reply answers;
+        it is null if that one is not in the log, and for older replies in QQ, which only quote it at the start of their
+        text. A card about a QQ group album has event (upload or comment) and batch_id, the number of the upload in its
+        album; one about an upload also has album, declared_count if QQ states it, and pictures, the ids to give
+        get_media."""
         running = Running()
         read = functools.partial(reader.get_messages, chat, before, after, from_, limit, topic_group, running)
         # Nearly every message fits others, so that reads no more than a call without from.

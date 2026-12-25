@@ -10,9 +10,10 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from base64 import b64encode
+from base64 import b64decode, b64encode
 from pathlib import Path
 from typing import NamedTuple
+from urllib.parse import parse_qs
 from urllib.request import Request
 
 from efb_telegram_master.db import BaseModel, MsgLog, database
@@ -26,6 +27,13 @@ LINK = re.compile(r"\{url:([^}]*?),text:([^}]*)\} ?")
 POSTER = re.compile(r"qzone\.qq\.com/(\d+)/")  # in the address of a post
 # Where a word of a text may not be in the post's JSON as it is: JSON escapes some characters, and text() adds others.
 BREAK = re.compile(r'[\s\x00-\x1f"\\@「」：\[\]]+')
+# The link to a post, as on a card that shares it: a web address, or one for the QQ app, which has its fields in base64.
+POST_LINK = re.compile(
+    r"(?:https?://(?:mobile|h5)\.qzone\.qq\.com/(?:l|ugc/share/?)|mqqapi://qzoneschema/?)\?([\w%&=.+/-]+)", re.ASCII
+)
+# The keys that can be made from such a link: of a post, and of something shared to QQ Zone from an app. That of an album
+# upload ends with a number that the link does not have.
+POST_KEY = re.compile(r"[0-9]+_(?:311_[0-9a-f]{24}|202_[0-9]+)_")
 
 
 class QzonePost(BaseModel):
@@ -156,6 +164,26 @@ def text(raw: str) -> str:
         passed_on and f"「{passed_on}」",
     ]
     return "\n".join(part for part in parts if part)
+
+
+def shared(text: str) -> tuple[str, str] | None:
+    """The chat and slave message id that the mirror's message with the post shared in ``text`` has, if there is one. This
+    goes by the last link in the text, which on a card is its own. None without a link that says which post it is."""
+    links = POST_LINK.findall(text.replace("\\/", "/"))  # some cards are logged as their JSON
+    if not links:
+        return None
+    fields = parse_qs(links[-1])
+    if "schema" in fields:
+        try:
+            fields = parse_qs(b64decode(fields["schema"][0] + "==").decode().partition("?")[2])
+        except ValueError:  # anybody can type such a link
+            return None
+    poster, app, post = (
+        next((fields[name][0] for name in names if name in fields), "")
+        for names in (("u", "uin", "res_uin", "uw"), ("a", "appid"), ("i", "cellid"))
+    )
+    key = f"{poster}_{app}_{post}_"
+    return (f"{CHATS}{poster}", key) if POST_KEY.fullmatch(key) else None
 
 
 def _words(*parts: str | None) -> str:
