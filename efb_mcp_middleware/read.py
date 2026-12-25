@@ -19,7 +19,7 @@ from efb_telegram_master.aggregate import member_message
 from efb_telegram_master.db import MsgLog, MsgLogMember, SlaveChatInfo, TopicAssoc, database
 from efb_telegram_master.db_runtime import connection_scope
 from ehforwarderbot import coordinator
-from peewee import SQL, OperationalError, PostgresqlDatabase, Select, fn
+from peewee import SQL, Function, OperationalError, PostgresqlDatabase, Select, fn
 from peewee import Tuple as Key
 from telegram.error import BadRequest, Forbidden
 from telegram.helpers import escape_markdown
@@ -70,6 +70,15 @@ EXPANDABLE_END = re.compile(r"(?m)^(?:\*\*)?>.*\|\|$")  # an expandable quote en
 QUOTE = re.compile(r"(?s)(?:\[CQ:at,[^\]]*\])?「.*?」\n(?:- - - - - - - - - - - - - - -)?\n")
 # The whole text the QQ slave gives instead of a picture it could not download, with the picture's link if that may work.
 FAILED_PICTURE = re.compile(r"\[Image download failed[^\]\n]*\](?:\nhttps?://\S+)?")
+# The kinds of files a merged message can show. Its row has the type of the first only.
+MERGED_MEDIA = ("Image", "Animation", "Video", "Voice")
+# Types of messages that ETM saves as a text or a picture: words that are in the text of each, and how it starts. The QQ
+# slave gave an upload to a group album the heading of a channel post before; comments on albums have other titles.
+CARDS = {
+    "album_upload": ("】\n\n群相册《", re.compile(r"【(?:群相册|频道帖子)】\n\n群相册《")),
+    "announcement": ("群公告", re.compile(r"[\[［]群公告[\]］]")),
+}
+WORDS = re.compile(r'(?<!\S)"([^"]+)"(?!\S)|(\S+)')  # of a query: a text in quotes is one, with its spaces
 CLOCK = re.compile(r"\d{1,2}:\d{2}(?::\d{2})?")
 ISO_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")  # not "20261217": Python 3.11+ reads it as a date
 
@@ -177,11 +186,42 @@ def _not_echo():
     return ~(echo & fn.EXISTS(sent))
 
 
-def _matches(message: dict, sender: str | None) -> bool:
+def _matches(message: dict, sender: str | None, type: str | None = None) -> bool:
     who = message["from"]
+    if type in CARDS:
+        if not CARDS[type][1].match(message["text"]):
+            return False
+    elif type and message["type"] != type and not (type == "image" and "media_status" in message):
+        return False
     if sender in ("me", "others"):
         return who["me"] == (sender == "me")
     return sender is None or who["uid"] == sender
+
+
+def _may_match(sender: str | None, type: str | None) -> list:
+    """Clauses that leave out most rows without a message for which _matches is true, but none with one: the columns of a
+    merged message have only its first sender and its first file's type, the pickle has all of them as plain text."""
+
+    def pickled(text: str):
+        # By its full name PostgreSQL's position takes the same arguments as SQLite's instr.
+        name = "pg_catalog.position" if isinstance(database.obj, PostgresqlDatabase) else "instr"
+        return Function(name, (MsgLog.pickle, text.encode())) > 0
+
+    clauses = []
+    if sender and sender != "others":
+        uid = f" {SELF if sender == 'me' else sender}"  # after the channel's id
+        clauses.append(MsgLog.slave_member_uid.contains(uid) | pickled(uid))
+    if type in CARDS:
+        clauses.append(MsgLog.text.contains(CARDS[type][0]))
+    elif type and type != "text":
+        kind = type.capitalize()
+        rows = MsgLog.msg_type == kind
+        if kind in MERGED_MEDIA:
+            rows |= MsgLog.msg_type.in_([other for other in MERGED_MEDIA if other != kind]) & pickled(kind)
+        if kind == "Image":
+            rows |= MsgLog.text.contains("[Image download failed")
+        clauses.append(rows)
+    return clauses
 
 
 def _beyond(time: datetime.datetime, row_id: str | None, later: bool):
@@ -340,7 +380,7 @@ class Reader:
         pass ``cursor`` again as ``before`` (if this call had no ``after``) or as ``after`` to get the next page. One
         call reads at most 30 days."""
         if not chat and not topic_group:
-            raise ValueError("Give a chat or a topic group")
+            raise ValueError("Give a chat or a topic group, or use search_messages, which can do without")
         with connection_scope(database):
             chats = self._chats([chat] if chat else [], topic_group)
             low, high = self._position(chats, after, later=True), self._position(chats, before, later=False)
@@ -412,17 +452,27 @@ class Reader:
         return {"messages": page[::-1] if descending else page, "has_more": cursor is not None, "cursor": cursor}
 
     def search_messages(
-        self, query: str, chat=None, from_=None, since=None, until=None, limit=30, topic_group=None, running=None
+        self,
+        query="",
+        chat=None,
+        from_=None,
+        since=None,
+        until=None,
+        limit=30,
+        topic_group=None,
+        type=None,
+        running=None,
     ) -> dict:
-        """Messages containing ``query`` (case ignored) of all chats, ``chat`` or ``topic_group``, newest first, in
-        ``since``..``until`` (default: the last 7 days; at most 30 days). ``until`` is a time or a message id; while
-        ``has_more``, pass ``cursor`` as ``until`` with the same ``since`` to get the next page. ``incomplete`` is there
-        only if the search ended before the page was full and the range read: after SEARCH_TIME or MAX_SCAN rows, or
-        because ``running`` was stopped."""
-        if not query.strip():
-            raise ValueError("Empty query")
+        """Messages with all words of ``query`` (case ignored) from ``from_`` and of ``type`` (as in results, or one of
+        CARDS), each if given, in all chats, ``chat`` or ``topic_group``, newest first, in ``since``..``until``
+        (default: the last 7 days; at most 30 days). ``until`` is a time or a message id; while ``has_more``, pass
+        ``cursor`` as ``until`` with the same ``since`` to get the next page. ``incomplete`` is there only if the search
+        ended before the page was full and the range read: after SEARCH_TIME or MAX_SCAN rows, or because ``running``
+        was stopped."""
+        words = [quoted or word for quoted, word in WORDS.findall(query)]
+        if not (words or chat or topic_group or from_ or type):
+            raise ValueError("Give a query, a chat, from or type")
         running = running or Running()
-        needle = query.lower()
         names: dict = {}
         found: list[dict] = []
 
@@ -433,7 +483,8 @@ class Reader:
             for received, n, message in reversed(self._expand(row, names)):
                 if received < start or border and received >= border or below is not None and n >= below:
                     continue
-                if needle in message["text"].lower() and _matches(message, from_):
+                text = message["text"].lower()
+                if all(word.lower() in text for word in words) and _matches(message, from_, type):
                     found.append(message)
 
         with connection_scope(database):
@@ -443,14 +494,20 @@ class Reader:
             start = self._utc(since) if since else end - RECENT
             if end - start > WINDOW:
                 raise ValueError("Search at most 30 days at a time")
-            clauses = [MsgLog.text.contains(query), _not_echo(), self._within(chats)]
+            clauses = [
+                *(MsgLog.text.contains(word) for word in words),
+                *_may_match(from_, type),
+                _not_echo(),
+                self._within(chats),
+            ]
             floor = start - AGGREGATE_SPAN  # rows from here on can have parts after start
             if below:
                 take(self.row(anchor), below)
             # Within one chat the index gives the order, and a query stops at its LIMIT. Over several chats a query reads
-            # every row of its time range, so go back in ranges that do not overlap, each read by one query.
+            # every row of its time range, so go back in ranges that do not overlap, each read by one query. So also in
+            # one chat for a sender or type: reading the pickles of weeks can take longer than a search may.
             several = chats is None or len(chats) > 1
-            reach = SLICE if several else WINDOW
+            reach = SLICE if several or from_ or type else WINDOW
             edge = (top, anchor)  # everything from here on has been read
             scanned, exhausted = 0, False
             while len(found) <= limit and scanned < MAX_SCAN and not exhausted:

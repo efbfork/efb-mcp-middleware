@@ -54,7 +54,7 @@ EFB 进程
 - **合并消息**：一条 Telegram 消息可能合并了 1 到 35 条源消息，明细在 `pickle['aggregate']`。只展开 `status=active`
   的子消息，按 UTF-16 偏移切出各自的文字。每条子消息单独返回，用 `master_msg_id#<序号>` 作 ID。
   - 一条合并消息里常有多个作者（近期样本里约 76%），而 `msglog.slave_member_uid` 只记第一条子消息的作者，所以作者、
-    `from` 过滤和“我”都要按展开后的子消息判断，不能在 SQL 里按 `slave_member_uid` 过滤；翻页时要一直读到凑够 `limit` 条匹配的子消息。
+    `from` 过滤和“我”都要按展开后的子消息判断，不能在 SQL 里只按 `slave_member_uid` 过滤（搜索怎样先筛一遍见 §3）；翻页时要一直读到凑够 `limit` 条匹配的子消息。
   - `msglog.time` 是第一条子消息的时间，只在插入时写一次；之后子消息还会继续追加（实测首尾间隔 p90 约 11 分钟，最长约 1.8 小时）。
     照片后来并进文字时，这一行保留照片存进数据库的时间，比前几条子消息的接收时间稍晚（实测几秒）。
     每条子消息自己的接收时间是 `received_time`（不带时区的 UTC）。
@@ -99,7 +99,7 @@ ID 约定：
 | `list_chats` | `query?`、`type?`、`active_since?`、`limit=50`（最多 500，最大的话题组有 312 个聊天）、`topic_group?` | 名称、类型、最后一条消息的时间、`active_since` 之后的条数、所在话题组（ID 和标题）和话题 ID |
 | `get_chat` | `chat` | 聊天详情和成员。成员只来自 `msglog` 和合并消息子消息里出现过的作者（不调用 slave 的 `get_chat`），按时间和数量限定，即“最近见过”的成员 |
 | `get_messages` | `chat` 和 `topic_group` 至少给一个、`before?`/`after?`（时间或消息 ID）、`from?`（`me`、`others` 或成员 uid，即 `slave_member_uid` 的第二段）、`limit=50`（最多 200）、`short=false` | 按时间排序的消息，带 `has_more` 和翻页游标 |
-| `search_messages` | `query`、`chat?`、`from?`、`since?`、`until?`（时间或消息 ID）、`limit=30`（最多 200）、`topic_group?`、`short=false` | 命中的消息，从新到旧；不给时间范围时只搜最近 7 天。带 `has_more` 和翻页游标，没搜完时还有 `incomplete` |
+| `search_messages` | `query?`、`chat?`、`from?`、`since?`、`until?`（时间或消息 ID）、`limit=30`（最多 200）、`topic_group?`、`type?`、`short=false`；`query`、`chat`、`topic_group`、`from`、`type` 至少给一个 | 命中的消息，从新到旧；不给时间范围时只搜最近 7 天。带 `has_more` 和翻页游标，没搜完时还有 `incomplete` |
 | `locate` | `ref`、`chat?`、`context=10`、`short=false` | 定位到的消息，加上前后各 `context` 条 |
 | `get_updates` | `since`（游标或时间）、`chats?`、`topic_group?`、`short=false` | 各聊天从 `since` 起的新消息（含合并消息后来追加的子消息），以及新的游标。一次最多约 100 条，`has_more` 为真就用返回的游标再调一次 |
 | `get_media` | `message`（一个 ID 或一组）、`max_side=1024`、`urls_only=false` | 图片或贴纸（包括当文件发的图片和 GIF）：MCP `ImageContent`，按 `max_side` 缩放，GIF 取第一帧；其他类型只给元数据，只有文字的写明只有文字，没有的 `#n` 报错。有文件的消息都带类型、大小和下载链接（1 小时内有效），QQ 发来的文件还带文件名。QQ 图片先从备份服务器取，没发到 Telegram 的也一样，没存就说明没存、值不值得以后再试。图片都用 `copy` 标明链接给的是哪一份：原图（`original`，MD5 相同）、重新编码过的副本（`re-encoded`）还是 Telegram 的（`telegram`，多半压缩或转换过）；合并消息里的图用 `#n` 逐张取，不带时返回 Telegram 里的第一张和所有没发到 Telegram 的。`urls_only` 或者给一组 ID 时不带图，只在 `files` 里列出每个文件的描述和链接（见下面“一次取很多文件”） |
@@ -199,11 +199,25 @@ ID 约定：
 这条 30 天、全部聊天的查询就是验收时的计时依据。不改 ETM，也不给 ETM 的表加索引。
 合并消息的 `msglog.text` 里包含已删除的子消息，命中后要在 active 子消息切出的文字上再确认一次。
 
+`query` 按空白拆成词（全角空格也算），一条消息的文字里每个词都要有，不分大小写和先后。引号 `"…"` 里的算一个词，连同里面的空格。
+
+`from` 和 `type` 也要按展开后的子消息判断，但不能为此读出范围内的每一行，所以 SQL 先筛一遍，宁可多留，不能漏掉：
+
+- 合并消息的 `slave_member_uid` 和 `msg_type` 只记第一个作者和第一个媒体，其余的在 `pickle` 里。作者的 uid 和媒体类型的名字在 `pickle` 里都是明文，
+  所以列不符合时在 `pickle` 里找这几个字节（PostgreSQL 用 `position`，SQLite 用 `instr`）。`msg_type` 不是媒体的行不用找。
+- `from=others` 和 `type=text` 几乎每行都符合，不在 SQL 里筛。
+- `type` 的取值是结果里常见的那些 `type`（没有位置和状态），另外有两种 QQ 卡片，按文字的开头认：`album_upload` 是上传到群相册的通知（包括标题还是“频道帖子”的旧格式，
+  不包括评论、回复和新建相册），`announcement` 是群公告。`type=image` 也返回下载失败的图，它们在 ETM 里是文字。
+
+实测（全部聊天、3 天）：按人搜要两次调用，10 秒和 4 秒；没读过的更早 3 天一次 5.3 秒；群相册上传不用读 `pickle`，0.4 秒。
+
 单个聊天内索引就是顺序，查询凑够 `LIMIT` 就停。跨聊天（不给 `chat`）时，不管命中几条，时间范围内的行都要读出来，所以：
 
 - 从新到旧分段读：1 小时、2 小时、4 小时，直到每段 1 天。各段不重叠，每段只查一次，所以一次调用里没有一行读两遍，常见的词在头几段就凑够一页。
   一段不超过 1 天，因为范围有几周长时，PostgreSQL 可能不走索引，改读整张表。
-- 整个桥同时只跑一个跨聊天的搜索。等待不占 `CONCURRENT_CALLS` 的名额，但算在这次调用的时间里。指定了聊天的搜索不用等。
+  单个聊天里按 `from` 或 `type` 搜也这样分段：几周的 `pickle` 可能 10 秒读不完，分段后已经读过的部分不会白读。
+- 整个桥同时只跑一个跨聊天的搜索。等待不占 `CONCURRENT_CALLS` 的名额，但算在这次调用的时间里。指定了聊天的搜索不用等，
+  但只给 `from` 或 `type`、没有 `query` 的也要排队：它要读很多 `pickle`。实测三个这样的搜索（最忙的三个聊天、29 天）同时跑，系统负载 12 秒内从 3.5 升到 6.2。
 
 转发用的是同一个数据库，所以每次搜索都有时间限制，也能中途停下：
 

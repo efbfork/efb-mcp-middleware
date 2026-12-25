@@ -244,6 +244,83 @@ def test_search_confirms_active_child_text(reader, chat_with_aggregate):
         reader.search_messages("third", since=(now() - datetime.timedelta(days=31)).isoformat() + "Z")
 
 
+def test_search_needs_no_query_with_a_chat_a_sender_or_a_type(reader, chat_with_aggregate):
+    merged, after_it = chat_with_aggregate
+    minute = datetime.timedelta(minutes=1)
+    single = add(WX, yesterday(20, 30), "alone", who="10002")
+    mine = add(WX, yesterday(20, 31), "typed", who="__self__", sent_to="blueset.wechat")
+    # The row has the first member's uid only.
+    later = aggregate(WX, [child(WX, who, who, who, yesterday(20, 32) + minute, f"w{who}") for who in ("1", "10002")])
+
+    def found(**kwargs):
+        return [m["id"] for m in reader.search_messages(**kwargs)["messages"]]
+
+    assert found(from_="10002") == [f"{later}#2", single, after_it, f"{merged}#5", f"{merged}#2"]
+    assert found(from_="10002", chat=WX) == [f"{later}#2", single]
+    assert found(from_="10002", query="second") == [f"{merged}#2"]
+    assert found(from_="1000") == []  # only the start of a uid
+    assert found(from_="me") == [mine]
+    assert found(chat=WX) == [f"{later}#2", f"{later}#1", mine, single] == found(chat=WX, query=" ")
+    assert found(chat=WX, from_="others") == [f"{later}#2", f"{later}#1", single]
+    for query in ("", " \u3000"):
+        with pytest.raises(ValueError, match="Give a query"):
+            reader.search_messages(query)
+
+
+@pytest.mark.parametrize(
+    "query, found",
+    [
+        ("本子 多少", ["both", "far"]),
+        ("多少\u3000本子", ["both", "far"]),
+        ("HOW much", ["english"]),
+        ('"本子 多少"', ["both"]),
+        ('本子 "3 元"', ["far"]),
+        ('5" 屏', ["inch"]),
+        ('"', ["inch"]),
+        ("张三 本子", []),  # a merged message's heading has the name
+        ("甲 乙", []),  # in two parts of one merged message
+    ],
+)
+def test_all_words_of_a_query_are_in_a_message(reader, query, found):
+    t = yesterday(10, 0)
+    aggregate(QQ, [child(QQ, "10001", "张三", body, t, body) for body in ("本子甲", "乙")])
+    bodies = {
+        "both": "这个本子 多少",
+        "far": "多少钱？3 元一本子",
+        "one": "多少",
+        "english": "how MUCH",
+        "inch": '5" 屏',
+    }
+    names = {add(QQ, t, body): name for name, body in bodies.items()}
+    assert sorted(names.get(m["id"], m["id"]) for m in reader.search_messages(query)["messages"]) == found
+
+
+def test_album_uploads_and_announcements_are_types_to_search_for(reader):
+    t = yesterday(10, 0)
+    upload = "\n\n群相册《样张》\n上传3张图片\n\nhttps://example.com/album"
+    cards = {
+        "upload": "【群相册】" + upload,
+        "upload under the old title": "【频道帖子】" + upload,
+        "comment": "【群相册】\n\n评论了群相册《样张》\n好看",
+        "new album": "【群相册】\n\n创建了群相册《样张》",
+        "post": "【频道帖子】\n\n新刊",
+        "quoted": "看这个：【群相册】" + upload,
+        "announcement": "[群公告]\n\n周六集合",
+        "old announcement": "［群公告］ 【通知】周六集合",
+        "about one": "看一下群公告",
+    }
+    names = {add(QQ, t, text, file_id="f" if name == "upload" else None): name for name, text in cards.items()}
+    part = aggregate(WX, [child(WX, "1", "Q", text, t, f"p{n}") for n, text in enumerate(("hi", cards["upload"]))])
+    names[f"{part}#2"] = "part"
+
+    def found(**kwargs):
+        return sorted(names[m["id"]] for m in reader.search_messages(**kwargs)["messages"])
+
+    assert found(type="album_upload") == ["part", "upload", "upload under the old title"]
+    assert found(type="album_upload", chat=WX) == found(type="album_upload", from_="1") == ["part"]
+    assert found(type="announcement", query="集合") == ["announcement", "old announcement"]
+
+
 def search_pages(reader, query, **kwargs):
     """Follow search's cursor to the end: the pages' message ids and the cursors given."""
     ids, cursors, until, since = [], [], None, None
@@ -281,14 +358,17 @@ def test_search_cursor_resumes_inside_aggregates_and_same_second_rows(reader):
 def test_search_cursor_after_scan_cap_is_the_last_row_read(reader, monkeypatch):
     monkeypatch.setattr(read, "MAX_SCAN", 3)
     t = yesterday(9, 0)
-    rows = [add(QQ, t - n * datetime.timedelta(minutes=1), "needle", who=who) for n, who in enumerate("ABAAABA")]
-    ids, cursors = search_pages(reader, "needle", from_="B", limit=10)
+    senders = ("__self__" if n not in (1, 5) else "10001" for n in range(7))
+    rows = [add(QQ, t - n * datetime.timedelta(minutes=1), "needle", who=who) for n, who in enumerate(senders)]
+    ids, cursors = search_pages(reader, "needle", from_="others", limit=10)
     assert ids == [rows[1], rows[5]]
     assert cursors == [rows[2], rows[5]]
 
 
-@pytest.mark.parametrize("arguments", [{"query": "张三"}, {"query": "word", "from_": "nobody"}])
-def test_search_over_several_chats_reads_no_row_twice(reader, monkeypatch, arguments):
+@pytest.mark.parametrize(
+    "arguments", [{"query": "张三"}, {"query": "word", "from_": "nobody"}, {"from_": "nobody", "chat": QQ}]
+)
+def test_search_over_several_chats_or_for_a_sender_reads_no_row_twice(reader, monkeypatch, arguments):
     """Neither a member's name, which is only in the headings of merged messages, nor a sender without a match."""
     monkeypatch.setattr(read, "BATCH", 2)
     for n in range(8):
@@ -396,6 +476,14 @@ def test_a_query_ends_when_its_time_is_up_or_it_is_stopped(postgres, monkeypatch
         assert "busy" in search.result(timeout=2)["incomplete"]
         assert not waits() and connection() == before
     assert "incomplete" not in Reader().search_messages("x")
+
+
+def test_postgresql_finds_the_sender_of_a_later_part(postgres):
+    t = yesterday(10, 0)
+    with database.obj:
+        merged = aggregate(QQ, [child(QQ, who, who, "hit", t, f"p{who}") for who in ("10001", "10002")])
+        add(QQ, t, "hit")
+    assert [m["id"] for m in Reader().search_messages(from_="10002")["messages"]] == [f"{merged}#2"]
 
 
 def test_locate_each_kind(reader, chat_with_aggregate):
