@@ -49,6 +49,8 @@ AGGREGATE_SPAN = datetime.timedelta(hours=2)
 SETTLE = datetime.timedelta(seconds=60)
 NAME_REACH = 200  # rows of its chat before a message, and after it, that are searched for the name of its sender
 NAME_TIME = 5  # seconds this may take for the messages of an answer, also after a search that has used up its time
+SENDER_ROWS = 500  # merged messages with a name given as the sender, the latest, that are read to find who it is
+PEOPLE_SHOWN = 20  # of those whom such a name fits
 UPDATES_MAX = 1000  # new rows per get_updates call
 UPDATES_PAGE = 100  # messages one get_updates call returns, more only for messages that share the last one's time
 LOOKBACK_MAX = 5000  # rows re-read behind the cursor per get_updates call
@@ -87,6 +89,7 @@ CARDS = {
     "announcement": ("群公告", re.compile(r"[\[［]群公告[\]］]")),
 }
 WORDS = re.compile(r'(?<!\S)"([^"]+)"(?!\S)|(\S+)')  # of a query: a text in quotes is one, with its spaces
+UID = re.compile(r"[0-9]+|[0-9a-f]{8}|__\w+__")  # a member's in QQ, in WeChat, and one the framework gives, as SELF
 CLOCK = re.compile(r"\d{1,2}:\d{2}(?::\d{2})?")
 ISO_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")  # not "20261217": Python 3.11+ reads it as a date
 
@@ -128,6 +131,12 @@ def member_uid(member: str | None) -> str | None:
 def _known(name: str | None, uid: str | None) -> str | None:
     """``name``, or None if it is blank or the uid, which ETM takes for the name of a member it does not know."""
     return name if name and name != uid else None
+
+
+def _etm_chats() -> dict:
+    """The chats ETM has in memory, by (channel, chat uid). This only looks: its get_chat would ask QQ for another."""
+    manager = getattr(getattr(coordinator, "master", None), "chat_manager", None)
+    return manager.cache if manager else {}
 
 
 def _is_markdown(text: str) -> bool:
@@ -439,9 +448,9 @@ class Reader:
 
     def get_messages(self, chat=None, before=None, after=None, from_=None, limit=50, topic_group=None) -> dict:
         """Messages of ``chat``, or of all chats with a topic in ``topic_group``, in time order: the newest ``limit``,
-        or those before/after a time or message id. ``from_`` is "me", "others" or a member uid. While ``has_more``,
-        pass ``cursor`` again as ``before`` (if this call had no ``after``) or as ``after`` to get the next page. One
-        call reads at most 30 days."""
+        or those before/after a time or message id. ``from_`` is "me", "others", a member's uid or name. While
+        ``has_more``, pass ``cursor`` again as ``before`` (if this call had no ``after``) or as ``after`` to get the
+        next page. One call reads at most 30 days. ``note`` is there only if an argument was not taken as it is."""
         names: dict = {}
         page = self._page(names, chat, before, after, from_, limit, topic_group)
         self._name(page["messages"], names)
@@ -451,9 +460,12 @@ class Reader:
         """What get_messages returns, before _name."""
         if not chat and not topic_group:
             raise ValueError("Give a chat or a topic group, or use search_messages, which can do without")
+        notes: list[str] = []
         with connection_scope(database):
             chats = self._chats([chat] if chat else [], topic_group)
-            low, high = self._position(chats, after, later=True), self._position(chats, before, later=False)
+            low = self._position(chats, after, later=True, notes=notes)
+            high = self._position(chats, before, later=False, notes=notes)
+            sender = self._sender(from_, chats, Running())
             since, until = low and low[3], high and high[3]
             descending = after is None
             start, end = (high, low) if descending else (low, high)
@@ -479,7 +491,7 @@ class Reader:
                         later = past_start != descending  # keep the children numbered above the anchor's
                         items = [item for item in items if (item[1] > edge[2] if later else item[1] < edge[2])]
                 for _, _, message in reversed(items) if descending else items:
-                    if _matches(message, from_):
+                    if _matches(message, sender):
                         found.append(message)
 
             if start and start[2]:
@@ -517,7 +529,12 @@ class Reader:
                 if (descending or boundary < _now()) and ((end_beyond and end[2] > 1) or rest.exists()):
                     cursor = _resume(boundary, border, not descending)
         page = found[:limit]
-        return {"messages": page[::-1] if descending else page, "has_more": cursor is not None, "cursor": cursor}
+        return {
+            **({"note": "; ".join(notes)} if notes else {}),
+            "messages": page[::-1] if descending else page,
+            "has_more": cursor is not None,
+            "cursor": cursor,
+        }
 
     def search_messages(
         self,
@@ -533,15 +550,16 @@ class Reader:
     ) -> dict:
         """Messages with all words of ``query`` (case ignored) from ``from_`` and of ``type`` (as in results, or one of
         CARDS), each if given, in all chats, ``chat`` or ``topic_group``, newest first, in ``since``..``until``
-        (default: the last 7 days; at most 30 days). ``until`` is a time or a message id; while ``has_more``, pass
-        ``cursor`` as ``until`` with the same ``since`` to get the next page. ``incomplete`` is there only if the search
-        ended before the page was full and the range read: after SEARCH_TIME or MAX_SCAN rows, or because ``running``
-        was stopped."""
+        (default: the last 7 days; of a longer range only the last 30 days). ``until`` is a time or a message id; while
+        ``has_more``, pass ``cursor`` as ``until`` with the same ``since`` to get the next page. ``incomplete`` is there
+        only if the search ended before the page was full and the range read: after SEARCH_TIME or MAX_SCAN rows, or
+        because ``running`` was stopped. ``from_`` and ``note`` are as in get_messages."""
         words = [quoted or word for quoted, word in WORDS.findall(query)]
         if not (words or chat or topic_group or from_ or type):
             raise ValueError("Give a query, a chat, from or type")
         running = running or Running()
         names: dict = {}
+        notes: list[str] = []
         found: list[dict] = []
 
         def take(row, below=None):
@@ -552,19 +570,26 @@ class Reader:
                 if received < start or border and received >= border or below is not None and n >= below:
                     continue
                 text = message["text"].lower()
-                if all(word.lower() in text for word in words) and _matches(message, from_, type):
+                if all(word.lower() in text for word in words) and _matches(message, sender, type):
                     found.append(message)
 
         with connection_scope(database):
             chats = self._chats([chat] if chat else [], topic_group)
-            top, anchor, below, border = self._position(chats, until, later=False) or (_now(), None, None, None)
+            place = self._position(chats, until, later=False, notes=notes)
+            top, anchor, below, border = place or (_now(), None, None, None)
             end = min(top, border) if border else top
             start = self._utc(since) if since else end - RECENT
             if end - start > WINDOW:
-                raise ValueError("Search at most 30 days at a time")
+                # In whole seconds, as the answer gives it: a search with that as until leaves nothing out.
+                start = (end - WINDOW).replace(microsecond=0)
+                moved = self._out(start)
+                notes.append(
+                    f"a search covers 30 days, so since was moved to {moved}; give that as until for older ones"
+                )
+            sender = self._sender(from_, chats, running)
             clauses = [
                 *(MsgLog.text.contains(word) for word in words),
-                *_may_match(from_, type),
+                *_may_match(sender, type),
                 _not_echo(),
                 self._within(chats),
             ]
@@ -575,7 +600,7 @@ class Reader:
             # every row of its time range, so go back in ranges that do not overlap, each read by one query. So also in
             # one chat for a sender or type: reading the pickles of weeks can take longer than a search may.
             several = chats is None or len(chats) > 1
-            reach = SLICE if several or from_ or type else WINDOW
+            reach = SLICE if several or sender or type else WINDOW
             edge = (top, anchor)  # everything from here on has been read
             scanned, exhausted = 0, False
             while len(found) <= limit and scanned < MAX_SCAN and not exhausted:
@@ -609,6 +634,7 @@ class Reader:
             incomplete = {"incomplete": f"{why} with cursor as until, or {less}"}
         return {
             **incomplete,
+            **({"note": "; ".join(notes)} if notes else {}),
             "messages": found[:limit],
             "has_more": cursor is not None,
             "cursor": cursor,
@@ -802,11 +828,9 @@ class Reader:
 
     @staticmethod
     def _in_memory(chat: str, uid: str | None) -> str | None:
-        """The name ETM shows for a member of ``chat``, if they wrote there since it started. This looks only at the chats
-        ETM has in memory: its get_chat would ask QQ for another."""
+        """The name ETM shows for a member of ``chat``, if they wrote there since it started."""
         channel, _, chat_uid = chat.partition(" ")
-        manager = getattr(getattr(coordinator, "master", None), "chat_manager", None)
-        known = manager and manager.cache.get((channel, chat_uid))
+        known = _etm_chats().get((channel, chat_uid))
         members = known.members if known else ()
         return next((m.long_name for m in members if m.uid == uid and _known(m.long_name, uid)), None)
 
@@ -852,12 +876,12 @@ class Reader:
             hits = self._by_slave_id(f"{slave_id}.fill", chat)
         return next((f"{row.master_msg_id}#{n}" if n else row.master_msg_id for row, n in hits), None)
 
-    def _position(self, chats: list[str] | None, ref, later: bool):
+    def _position(self, chats: list[str] | None, ref, later: bool, notes: list[str]):
         """A before value (or after, if ``later``) as (time, master_msg_id or None, n or None, border or None), or None:
         a place in the order of the rows, and the time each message itself must be before (after). A message id is only
-        a place; it must be of one of ``chats`` if given, else of a readable chat. For a time the place is
-        AGGREGATE_SPAN beyond it. A cursor can have both, but in the other direction than its call's it is only a
-        place."""
+        a place; if ``chats`` are given and it is of another readable chat, it counts as its time, and ``notes`` gets a
+        line that says so. For a time the place is AGGREGATE_SPAN beyond it. A cursor can have both, but in the other
+        direction than its call's it is only a place."""
         if ref is None:
             return None
         ref, border = ref.strip(), None
@@ -869,14 +893,55 @@ class Reader:
         if MESSAGE_ID.fullmatch(ref):
             row_id, n = parse_message_id(ref)
             row = self.row(row_id)
-            if row is None or chats and row.slave_origin_uid not in chats:
+            if row is None:
                 place = f" in {chats[0]}" if chats and len(chats) == 1 else " in this topic group" if chats else ""
                 raise ValueError(f"No message {ref}{place}")
-            return row.time, row.master_msg_id, n, border
-        time = self._utc(ref)
-        if cursor:
-            return time, None, None, border
+            if not chats or row.slave_origin_uid in chats:
+                return row.time, row.master_msg_id, n, border
+            time = next((received for received, part, _ in self._expand(row, {}) if part == n), row.time)
+            notes.append(f"{ref} is a message of {row.slave_origin_uid}, so only its time counts: {self._out(time)}")
+        else:
+            time = self._utc(ref)
+            if cursor:
+                return time, None, None, border
         return time - AGGREGATE_SPAN if later else time + AGGREGATE_SPAN, None, None, time
+
+    def _sender(self, who: str | None, chats: list[str] | None, running: Running) -> str | None:
+        """The sender for _matches: a name becomes the uid of the one person it fits, all else stays as it is. It fits
+        those with exactly this name, or if there are none, those with it as a part of theirs, among the members ETM has
+        in memory and the authors of merged messages: in one chat those of the last 30 days, else of the last 7."""
+        who = (who or "").strip()
+        if not who or who in ("me", "others") or UID.fullmatch(who):
+            return who or None
+        days = WINDOW if chats and len(chats) == 1 else RECENT
+        # The text of a merged message has its authors' names as headings.
+        merged = MsgLog.text.contains(who) & _pickled(b"aggregate")
+        query = MsgLog.select(MsgLog.pickle).where(MsgLog.time >= _now() - days, self._within(chats), merged)
+        rows = running.rows(query.order_by(MsgLog.time.desc()).limit(SENDER_ROWS), NAME_TIME)
+        if rows is None:
+            raise ValueError("The database is busy: give the uid as from, or try again in a few minutes")
+        seen = [(SELF, "我")]
+        scope = set(chats or self.chats)
+        for key, chat in list(_etm_chats().items()):
+            if "*" in scope or " ".join(key) in scope:
+                seen += [(member.uid, member.long_name) for member in chat.members]
+        for row in rows:
+            children = (row.aggregate or {}).get("children", [])
+            seen += [(member_uid(child["author_uid"]), child.get("author_name")) for child in children]
+        if any(uid == who for uid, _ in seen):
+            return who
+        for fits in (str.__eq__, str.__contains__):
+            people: dict[str, str] = {}  # each with the latest name that fits, those seen last first
+            for uid, name in seen:
+                if _known(name, uid) and fits(name.casefold(), who.casefold()):
+                    people.setdefault(uid, name)
+            if len(people) == 1:
+                return next(iter(people))
+            if people:
+                shown = ", ".join(f"{uid} {name}" for uid, name in list(people.items())[:PEOPLE_SHOWN])
+                more = f" and {len(people) - PEOPLE_SHOWN} more" if len(people) > PEOPLE_SHOWN else ""
+                raise ValueError(f"{who!r} fits several people, give the uid of one as from: {shown}{more}")
+        raise ValueError(f"Nobody called {who!r} was seen here in the last {days.days} days; give the uid as from")
 
     def _by_slave_id(self, slave_id: str, chat) -> list[tuple[MsgLog, int | None]]:
         """Rows holding a slave message id: as a single row, or as an aggregate child (in msglogmember). The two are
@@ -927,8 +992,10 @@ class Reader:
         return self._scope() if chats is None else MsgLog.slave_origin_uid.in_(chats)
 
     def _readable(self, chat: str) -> str:
-        """The id of a chat given by its id or by its topic's link, if it is readable."""
-        link = TOPIC_LINK.fullmatch(chat.strip())
+        """The id of a chat given by its id, by its topic's link, or by the id without the channel or also without the
+        kind, as in group_<number>, if one readable chat has it."""
+        chat = chat.strip()
+        link = TOPIC_LINK.fullmatch(chat)
         if link:
             in_topic = (TopicAssoc.topic_chat_id == f"-100{link[1]}") & (TopicAssoc.message_thread_id == link[2])
             with connection_scope(database):
@@ -936,9 +1003,29 @@ class Reader:
             if topic is None:
                 raise ValueError(f"No chat has the topic {chat}")
             return topic.slave_uid
-        if "*" not in self.chats and chat not in self.chats:
-            raise ValueError(f"Chat {chat!r} is not readable")
-        return chat
+        known = self._known_chats(chat) if "*" in self.chats else self.chats
+        if chat in known:
+            return chat
+        uids = {other: other.partition(" ")[2] for other in known}
+        fits = sorted(other for other, uid in uids.items() if chat and chat in (uid, uid.partition("_")[2]))
+        if len(fits) > 1:
+            raise ValueError(f"{chat!r} fits several chats: {', '.join(fits)}")
+        if not fits:
+            why = f"No chat {chat!r}; list_chats has the ids" if "*" in self.chats else f"Chat {chat!r} is not readable"
+            raise ValueError(why)
+        return fits[0]
+
+    def _known_chats(self, chat: str) -> set[str]:
+        """``chat`` alone if it has messages, else all chats that have messages, a name or a topic or are in ETM's
+        memory."""
+        with connection_scope(database):
+            # In the order of the index: without one PostgreSQL may read the table until it meets a row of the chat.
+            if MsgLog.select().where(MsgLog.slave_origin_uid == chat).order_by(MsgLog.time.desc()).exists():
+                return {chat}
+            named = SlaveChatInfo.select(SlaveChatInfo.slave_channel_id, SlaveChatInfo.slave_chat_uid)
+            named = named.where(SlaveChatInfo.slave_chat_group_id.is_null()).limit(10000)
+            topics = [topic.slave_uid for topic in self._topics(None)]
+            return {*self._logged(), *map(self._chat_id, named), *topics, *map(" ".join, list(_etm_chats()))}
 
     def _chats(self, chats: list[str], topic_group: str | None) -> list[str] | None:
         """The ids of the chats a call is about: ``chats``, which must be in ``topic_group`` if both are given, or all

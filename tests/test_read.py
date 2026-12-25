@@ -319,8 +319,17 @@ def test_search_confirms_active_child_text(reader, chat_with_aggregate):
     assert len(reader.search_messages("third")["messages"]) == 1
     since = (now() - datetime.timedelta(days=12)).isoformat() + "Z"
     assert len(reader.search_messages("third", chat=QQ, since=since)["messages"]) == 2
-    with pytest.raises(ValueError, match="30 days"):
-        reader.search_messages("third", since=(now() - datetime.timedelta(days=31)).isoformat() + "Z")
+
+
+def test_a_search_of_a_longer_range_covers_its_last_30_days(reader):
+    end = yesterday(12, 0)
+    inside, before = (add(QQ, end - datetime.timedelta(days=days), "hit") for days in (29, 31))
+    since = (end - datetime.timedelta(days=40)).isoformat() + "Z"
+    result = reader.search_messages("hit", since=since, until=end.isoformat() + "Z")
+    assert [m["id"] for m in result["messages"]] == [inside]
+    assert reader._utc(result["since"]) == end - datetime.timedelta(days=30) and result["since"] in result["note"]
+    rest = reader.search_messages("hit", since=since, until=result["since"])
+    assert [m["id"] for m in rest["messages"]] == [before] and "note" not in rest
 
 
 def test_search_needs_no_query_with_a_chat_a_sender_or_a_type(reader, chat_with_aggregate):
@@ -479,8 +488,6 @@ def test_search_cursor_resumes_inside_aggregates_and_same_second_rows(reader):
     assert [m["id"] for m in reader.search_messages("hit", until=f"{merged}#3")["messages"]] == [*children[2:], oldest]
 
     with pytest.raises(ValueError, match="No message"):
-        reader.search_messages("hit", chat=QQ, until=newest)
-    with pytest.raises(ValueError, match="No message"):
         Reader(chats=[WX]).search_messages("hit", until=oldest)
 
 
@@ -495,7 +502,7 @@ def test_search_cursor_after_scan_cap_is_the_last_row_read(reader, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "arguments", [{"query": "张三"}, {"query": "word", "from_": "nobody"}, {"from_": "nobody", "chat": QQ}]
+    "arguments", [{"query": "张三"}, {"query": "word", "from_": "10009"}, {"from_": "10009", "chat": QQ}]
 )
 def test_search_over_several_chats_or_for_a_sender_reads_no_row_twice(reader, monkeypatch, arguments):
     """Neither a member's name, which is only in the headings of merged messages, nor a sender without a match."""
@@ -615,6 +622,14 @@ def test_postgresql_finds_the_sender_of_a_later_part(postgres):
     assert [m["id"] for m in Reader().search_messages(from_="10002")["messages"]] == [f"{merged}#2"]
 
 
+def test_postgresql_finds_a_chat_by_its_number_and_a_sender_by_name(postgres):
+    with database.obj:
+        merged = aggregate(QQ, [child(QQ, "10001", "Ann", "hit", yesterday(10, 0), "a1")])
+    assert [m["id"] for m in Reader().get_messages("1", from_="ann")["messages"]] == [f"{merged}#1"]
+    with pytest.raises(ValueError, match="No chat '2'"):
+        Reader().get_messages("2")
+
+
 def test_postgresql_finds_the_names_of_senders(postgres):
     t = yesterday(10, 0)
     minute = datetime.timedelta(minutes=1)
@@ -700,6 +715,117 @@ def test_chats_and_members(reader, chat_with_aggregate):
     assert narrow.search_messages("second")["messages"] == []
     with pytest.raises(ValueError, match="not readable"):
         narrow.get_messages(QQ)
+
+
+READS = [
+    lambda reader, chat: reader.get_messages(chat),
+    lambda reader, chat: reader.search_messages("x", chat),
+    lambda reader, chat: reader.get_chat(chat),
+    lambda reader, chat: reader.locate("x", chat),
+    lambda reader, chat: reader.get_updates("昨天 00:00", [chat]),
+]
+
+
+@pytest.mark.parametrize("read_chat", READS)
+def test_a_chat_that_does_not_exist_is_an_error(reader, read_chat):
+    add(UNLISTED, yesterday(12, 0), "hi")
+    for unknown in ("9", "group_9", "milkice.qq group_9", "group_"):
+        with pytest.raises(ValueError, match=f"No chat '{unknown}'"):
+            read_chat(reader, unknown)
+    for hidden in ("3", UNLISTED):
+        with pytest.raises(ValueError, match="not readable"):
+            read_chat(Reader(chats=[QQ]), hidden)
+
+
+def test_a_chat_without_messages_exists(reader, monkeypatch):
+    TopicAssoc.create(topic_chat_id="-1007", message_thread_id="12", slave_uid=UNLISTED)
+    in_memory = types.SimpleNamespace(
+        cache={("milkice.qq", "group_4"): GroupChat(module_id="milkice.qq", uid="group_4")}
+    )
+    monkeypatch.setattr(coordinator, "master", types.SimpleNamespace(chat_manager=in_memory), raising=False)
+    for chat in (QQ, UNLISTED, "milkice.qq group_4"):
+        assert reader.get_messages(chat)["messages"] == []
+        assert reader.get_chat(chat)["chat"] == chat
+
+
+def test_a_chat_can_be_given_by_its_number(reader):
+    hit = add(UNLISTED, yesterday(12, 0), "hit")
+    other = add(QQ, yesterday(12, 0), "hit")
+    for reads in (reader, Reader(chats=[UNLISTED])):
+        for number in ("3", " group_3 "):
+            assert [m["id"] for m in reads.get_messages(number)["messages"]] == [hit]
+    assert [m["id"] for m in reader.search_messages("hit", "1")["messages"]] == [other]
+
+    add("milkice.qq private_3", yesterday(12, 0), "hit")
+    with pytest.raises(ValueError, match="'3' fits several chats: milkice.qq group_3, milkice.qq private_3"):
+        reader.get_messages("3")
+    add("milkice.qq private_1_3", yesterday(12, 0), "hit")  # who wrote from a group: 3 is that group
+    assert [m["id"] for m in reader.get_messages("1")["messages"]] == [other]
+    add("blueset.wechat 0a1b2c3d", yesterday(12, 0), "hit")
+    with pytest.raises(ValueError, match="No chat ''"):
+        reader.get_updates("昨天 00:00", [""])
+
+
+def test_a_sender_can_be_given_by_name(reader, monkeypatch):
+    t = yesterday(12, 0)
+    minute = datetime.timedelta(minutes=1)
+    people = (("10001", "Ann"), ("10002", "Annie (安妮)"), ("10003", "Bob"), ("10003", "Bobby"))
+    merged = aggregate(
+        QQ, [child(QQ, uid, name, "hit", t + n * minute, f"p{n}") for n, (uid, name) in enumerate(people)]
+    )
+    photo = add(QQ, t + 5 * minute, who="10002", file_id="photo")
+    elsewhere = aggregate(UNLISTED, [child(UNLISTED, "10004", "Bob", "hit", t, "e")])
+    mine = add(QQ, t + 6 * minute, "hit", who="__self__")
+
+    def found(who, chat=QQ, reader=reader):
+        ids = [m["id"] for m in reader.get_messages(chat, from_=who)["messages"]]
+        assert [m["id"] for m in reader.search_messages(chat=chat, from_=who)["messages"]] == ids[::-1]
+        return ids
+
+    assert found("ann") == [f"{merged}#1"]  # exactly this name, so not Annie
+    assert found("安妮") == [f"{merged}#2", photo]  # a part of the name, also for a message that has only the uid
+    assert found("Bob") == [f"{merged}#3", f"{merged}#4"]  # one person under two names
+    assert found("我") == [mine]
+    with pytest.raises(ValueError, match=r"'Bo' fits several people.*: 10003 Bob\w*, 10004 Bob$"):
+        reader.search_messages(from_="Bo")
+    assert [m["id"] for m in Reader(chats=[UNLISTED]).search_messages(from_="Bo")["messages"]] == [f"{elsewhere}#1"]
+    for nobody in ("Eve", "hit"):
+        with pytest.raises(ValueError, match=f"Nobody called '{nobody}' was seen here in the last 30 days"):
+            found(nobody)
+    assert found("0a1b2c3d") == []  # as the uids in WeChat are
+
+    # A member with no merged message there is known if ETM has them in memory.
+    group = GroupChat(module_id="milkice.qq", uid="group_1", with_self=False)
+    group.add_member(name="Zoe", uid="10005")
+    manager = types.SimpleNamespace(cache={("milkice.qq", "group_1"): group})
+    monkeypatch.setattr(coordinator, "master", types.SimpleNamespace(chat_manager=manager), raising=False)
+    zoe = add(QQ, t + 7 * minute, who="10005", file_id="photo")
+    assert found("Zoe") == [zoe] == [m["id"] for m in reader.search_messages(from_="Zoe")["messages"]]
+    with pytest.raises(ValueError, match="Nobody"):
+        found("Zoe", UNLISTED)
+    with pytest.raises(ValueError, match="Nobody"):
+        Reader(chats=[UNLISTED]).search_messages(from_="Zoe")
+
+
+def test_an_id_from_another_chat_counts_as_its_time(reader):
+    t = yesterday(12, 0)
+    minute = datetime.timedelta(minutes=1)
+    sent = [add(QQ, t + n * minute, f"hit {n}") for n in range(5)]
+    other = aggregate(WX, [child(WX, "1", "老王", "hit", t + n * minute, f"w{n}") for n in (0, 2)])
+
+    earlier = reader.get_messages(QQ, before=f"{other}#2")
+    assert [m["id"] for m in earlier["messages"]] == sent[:2]
+    assert earlier["note"].startswith(f"{other}#2 is a message of {WX}") and "T12:02:00" in earlier["note"]
+    later = reader.get_messages(QQ, after=f"{other}#2", limit=1)
+    assert [m["id"] for m in later["messages"]] == [sent[3]]
+    rest = reader.get_messages(QQ, after=later["cursor"])
+    assert [m["id"] for m in rest["messages"]] == sent[4:] and "note" not in rest
+    found = reader.search_messages("hit", QQ, until=f"{other}#2")
+    assert [m["id"] for m in found["messages"]] == sent[1::-1] and "note" in found
+    with pytest.raises(ValueError, match="No message -1001.1 in milkice.qq group_1"):
+        reader.get_messages(QQ, before="-1001.1")
+    with pytest.raises(ValueError, match=f"No message {other}#2 in {QQ}"):
+        Reader(chats=[QQ]).get_messages(QQ, before=f"{other}#2")
 
 
 def test_messages_between_a_time_and_a_child_further_than_30_days(reader):

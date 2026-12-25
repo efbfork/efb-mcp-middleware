@@ -339,6 +339,7 @@ def test_the_short_form_gives_each_message_as_a_row(bot):
     located = {"chat": QQ, "columns": columns, "message": rows[1], "before": rows[:1], "after": rows[2:3]}
     assert short("locate", ref="-1001.2", context=1) == located
     assert short("locate", ref="unknown") == {"columns": columns, "candidates": []}
+    assert "since was moved" in short("search_messages", query="x", since="2020-01-01")["note"]
     MsgLog.update(slave_origin_uid="milkice.qq group_2").where(MsgLog.master_msg_id == "-1001.5").execute()
     updates = short("get_updates", since=(now() - datetime.timedelta(minutes=7)).isoformat() + "Z")
     assert "chat" not in updates and updates["columns"] == ["time", "id", "chat", *columns[2:]]
@@ -355,8 +356,8 @@ def test_refusals_come_back_as_error_results(bot):
     assert refused.is_error and "not allowed" in refused.content[0].text
     wrong = call(server, "get_media", {"message": "not-an-id"})
     assert wrong.is_error and "Not a message id" in wrong.content[0].text
-    too_long = call(server, "search_messages", {"query": "x", "since": "2020-01-01"})
-    assert too_long.is_error and "30 days" in too_long.content[0].text
+    unknown = call(server, "get_messages", {"chat": "12345"})
+    assert unknown.is_error and "No chat '12345'" in unknown.content[0].text
 
 
 def test_searches_that_read_much_take_turns_and_hold_up_no_other_call(bot, monkeypatch):
