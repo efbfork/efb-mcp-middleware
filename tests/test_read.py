@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from efb_telegram_master.db import MsgLog, MsgLogMember, SlaveChatInfo, TopicAssoc, database
 from ehforwarderbot import coordinator
+from ehforwarderbot.chat import GroupChat
 from ehforwarderbot.message import LinkAttribute
 from peewee import SqliteDatabase
 from playhouse.pool import PooledPostgresqlDatabase
@@ -196,6 +197,84 @@ def test_aggregate_children_names_and_from_filter(reader, chat_with_aggregate):
     later = reader.get_messages(QQ, after=f"{master_id}#2")
     assert [m["id"] for m in later["messages"]] == [f"{master_id}#4", f"{master_id}#5", photo]
     assert parse_message_id(f"{master_id}#4") == (master_id, 4)
+
+
+def test_a_message_has_the_same_name_in_every_answer(reader, monkeypatch):
+    start = yesterday(20, 0)
+
+    def at(minute):
+        return start + datetime.timedelta(minutes=minute)
+
+    def names(answer):
+        return {m["id"]: m["from"]["name"] for m in answer["messages"]}
+
+    aggregate(QQ, [child(QQ, "10001", "Bob", "hi", at(0), "a1")])
+    for n in (1, 2, 3):
+        aggregate(QQ, [child(QQ, "10002", "Eve", "x", at(n), f"e{n}")])
+    add(QQ, at(4), "@Bob", who="10002", misc={"substitutions": {(0, 4): "milkice.qq 10001 group_1"}})
+    photo = add(QQ, at(5), who="10001", file_id="photo")
+    second = add(QQ, at(6), who="10003", file_id="photo")  # of somebody named only later
+    aggregate(QQ, [child(QQ, "10002", "Eve", "x", at(8), "b1"), child(QQ, "10003", "Al", "x", at(8), "b2")])
+    aggregate(QQ, [child(QQ, "10001", "Robert", "my new name", at(9), "c1")])
+
+    before = f"{at(4).isoformat()}Z"
+    answers = [
+        reader.get_messages(QQ),
+        reader.get_messages(QQ, before=second, limit=1),
+        reader.get_messages(QQ, after=before),
+        reader.search_messages(type="image"),
+        reader.get_updates(before),
+        {"messages": [reader.locate(photo, context=0)["message"]]},
+        {"messages": reader.locate(second, context=1)["before"]},
+    ]
+    assert [names(answer)[photo] for answer in answers] == ["Bob"] * 7
+    assert names(reader.get_messages(QQ, after=photo, limit=1)) == {second: "Al"}
+
+    # Further from the merged messages, only an answer that has one of them has a name.
+    monkeypatch.setattr(read, "NAME_REACH", 2)
+    assert names(reader.get_messages(QQ, before=second, limit=1)) == {photo: "10001"}
+    assert names(reader.get_messages(QQ))[photo] in ("Bob", "Robert")
+
+
+def test_names_etm_has_in_memory_come_first(reader, chat_with_aggregate, monkeypatch):
+    """ETM takes the uid as the name of a member it has to make up."""
+    _, photo = chat_with_aggregate
+    unnamed = aggregate(QQ, [child(QQ, "10003", "10003", "hi", yesterday(21, 0), "u1")])
+    elsewhere = add(UNLISTED, yesterday(21, 0), "hi")
+    group = GroupChat(module_id="milkice.qq", uid="group_1", with_self=False)
+    group.add_member(name="Li", alias="李四四", uid="10002")
+    group.add_member(name="王五", uid="10003")
+    group.add_member(name="10001", uid="10001")
+    manager = types.SimpleNamespace(cache={("milkice.qq", "group_1"): group})  # without get_chat, which can ask QQ
+    monkeypatch.setattr(coordinator, "master", types.SimpleNamespace(chat_manager=manager), raising=False)
+    last = add(QQ, yesterday(21, 1), "look", who="10001", file_id="photo-2")
+
+    found = {m["id"]: m["from"]["name"] for m in reader.search_messages(since="昨天 00:00", from_="others")["messages"]}
+    assert (found[photo], found[f"{unnamed}#1"], found[last]) == ("李四四 (Li)", "王五", "张三")
+    assert found[elsewhere] == "10001"
+    assert [m["name"] for m in reader.get_chat(QQ)["members"]] == ["张三", "王五", "李四四 (Li)"]
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda reader, photo: reader.get_messages(QQ),
+        lambda reader, photo: reader.search_messages("look"),
+        lambda reader, photo: reader.locate(photo),
+        lambda reader, photo: reader.get_updates("昨天 00:00"),
+        lambda reader, photo: reader.get_chat(QQ),
+    ],
+)
+def test_names_take_one_query_of_an_answer(reader, chat_with_aggregate, monkeypatch, call):
+    _, photo = chat_with_aggregate
+    for n in range(5):
+        add(QQ, yesterday(21, n), "look", who=f"1000{n}", file_id="photo")
+    lookups, rows = [], Running.rows
+    monkeypatch.setattr(
+        Running, "rows", lambda self, query, *time: time and lookups.append(1) or rows(self, query, *time)
+    )
+    call(reader, photo)
+    assert len(lookups) == 1
 
 
 @pytest.mark.parametrize(
@@ -484,6 +563,17 @@ def test_postgresql_finds_the_sender_of_a_later_part(postgres):
         merged = aggregate(QQ, [child(QQ, who, who, "hit", t, f"p{who}") for who in ("10001", "10002")])
         add(QQ, t, "hit")
     assert [m["id"] for m in Reader().search_messages(from_="10002")["messages"]] == [f"{merged}#2"]
+
+
+def test_postgresql_finds_the_names_of_senders(postgres):
+    t = yesterday(10, 0)
+    minute = datetime.timedelta(minutes=1)
+    with database.obj:
+        aggregate(QQ, [child(QQ, "10001", "张三", "hit", t, "a1"), child(QQ, "10002", "李四", "hit", t, "a2")])
+        photos = [add(QQ, t + minute, who=who, file_id="photo") for who in ("10002", "10003", "10004")]
+        aggregate(QQ, [child(QQ, "10003", "王五", "hit", t + 2 * minute, "b1")])
+    found = {m["id"]: m["from"]["name"] for m in Reader().search_messages(type="image")["messages"]}
+    assert [found[photo] for photo in photos] == ["李四", "王五", "10004"]
 
 
 def test_locate_each_kind(reader, chat_with_aggregate):

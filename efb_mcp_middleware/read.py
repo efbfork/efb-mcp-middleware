@@ -19,7 +19,7 @@ from efb_telegram_master.aggregate import member_message
 from efb_telegram_master.db import MsgLog, MsgLogMember, SlaveChatInfo, TopicAssoc, database
 from efb_telegram_master.db_runtime import connection_scope
 from ehforwarderbot import coordinator
-from peewee import SQL, Function, OperationalError, PostgresqlDatabase, Select, fn
+from peewee import SQL, Asc, Desc, Function, OperationalError, PostgresqlDatabase, Select, ValuesList, fn
 from peewee import Tuple as Key
 from telegram.error import BadRequest, Forbidden
 from telegram.helpers import escape_markdown
@@ -46,6 +46,8 @@ AGGREGATE_SPAN = datetime.timedelta(hours=2)
 # A row is saved once Telegram confirms it, stamped with the time its first source arrived, so it can show up a little
 # after newer rows; get_updates returns only what arrived at least this long ago.
 SETTLE = datetime.timedelta(seconds=60)
+NAME_REACH = 200  # rows of its chat before a message, and after it, that are searched for the name of its sender
+NAME_TIME = 5  # seconds this may take for the messages of an answer, also after a search that has used up its time
 UPDATES_MAX = 1000  # new rows per get_updates call
 UPDATES_PAGE = 100  # messages one get_updates call returns, more only for messages that share the last one's time
 LOOKBACK_MAX = 5000  # rows re-read behind the cursor per get_updates call
@@ -115,6 +117,11 @@ def _resume(place: str | datetime.datetime, border: datetime.datetime | None, la
 def member_uid(member: str | None) -> str | None:
     """The member's own id: the second of ``<channel> <uid> <chat_uid>``."""
     return member.split(" ")[1] if member and " " in member else member
+
+
+def _known(name: str | None, uid: str | None) -> str | None:
+    """``name``, or None if it is blank or the uid, which ETM takes for the name of a member it does not know."""
+    return name if name and name != uid else None
 
 
 def _is_markdown(text: str) -> bool:
@@ -198,26 +205,27 @@ def _matches(message: dict, sender: str | None, type: str | None = None) -> bool
     return sender is None or who["uid"] == sender
 
 
+def _pickled(text, pickled=MsgLog.pickle):
+    """Whether a row's pickle has ``text``, in UTF-8, somewhere in it."""
+    # By its full name PostgreSQL's position takes the same arguments as SQLite's instr.
+    name = "pg_catalog.position" if isinstance(database.obj, PostgresqlDatabase) else "instr"
+    return Function(name, (pickled, text)) > 0
+
+
 def _may_match(sender: str | None, type: str | None) -> list:
     """Clauses that leave out most rows without a message for which _matches is true, but none with one: the columns of a
     merged message have only its first sender and its first file's type, the pickle has all of them as plain text."""
-
-    def pickled(text: str):
-        # By its full name PostgreSQL's position takes the same arguments as SQLite's instr.
-        name = "pg_catalog.position" if isinstance(database.obj, PostgresqlDatabase) else "instr"
-        return Function(name, (MsgLog.pickle, text.encode())) > 0
-
     clauses = []
     if sender and sender != "others":
         uid = f" {SELF if sender == 'me' else sender}"  # after the channel's id
-        clauses.append(MsgLog.slave_member_uid.contains(uid) | pickled(uid))
+        clauses.append(MsgLog.slave_member_uid.contains(uid) | _pickled(uid.encode()))
     if type in CARDS:
         clauses.append(MsgLog.text.contains(CARDS[type][0]))
     elif type and type != "text":
         kind = type.capitalize()
         rows = MsgLog.msg_type == kind
         if kind in MERGED_MEDIA:
-            rows |= MsgLog.msg_type.in_([other for other in MERGED_MEDIA if other != kind]) & pickled(kind)
+            rows |= MsgLog.msg_type.in_([other for other in MERGED_MEDIA if other != kind]) & _pickled(kind.encode())
         if kind == "Image":
             rows |= MsgLog.text.contains("[Image download failed")
         clauses.append(rows)
@@ -267,10 +275,11 @@ class Running:
             if self.connection:
                 self.connection.cancel()
 
-    def rows(self, query: Select) -> list[MsgLog] | None:
-        """The rows of ``query``, or None if the search was stopped or its time was up before it had them. SQLite cannot
-        limit the time of a query, so there one that has started runs to its end."""
-        milliseconds = int(self.left() * 1000)
+    def rows(self, query: Select, seconds: float | None = None) -> list | None:
+        """The rows of ``query``, or None if the search was stopped or its time was up before it had them. With
+        ``seconds`` the query has these instead of the time left. SQLite cannot limit the time of a query, so there one
+        that has started runs to its end."""
+        milliseconds = int((self.left() if seconds is None else seconds) * 1000)
         if milliseconds < 1:  # 0 would mean no limit
             return None
         postgres = isinstance(database.obj, PostgresqlDatabase)
@@ -364,13 +373,12 @@ class Reader:
                 .limit(MAX_SCAN)
             )
         names: dict = {}
-        found = [item for row in rows for item in self._expand(row, names)]
-        self._name([message for _, _, message in found], names)
-        members: dict[str, dict] = {}
-        for _, _, message in sorted(found, key=lambda item: item[0]):
-            members[message["from"]["uid"]] = {**message["from"], "last_seen": message["time"]}
+        found = sorted((item for row in rows for item in self._expand(row, names)), key=lambda item: item[0])
+        last = {message["from"]["uid"]: message for _, _, message in found}
+        self._name(list(last.values()), names)
+        members = [{**message["from"], "last_seen": message["time"]} for message in last.values()]
         result = self._chat(chat, info, rows[0].time if rows else None, len(rows)) if info else {"chat": chat}
-        result["members"] = sorted(members.values(), key=lambda m: m["last_seen"], reverse=True)
+        result["members"] = sorted(members, key=lambda m: m["last_seen"], reverse=True)
         result["members_seen_since"] = self._out(since)
         return result
 
@@ -379,6 +387,13 @@ class Reader:
         or those before/after a time or message id. ``from_`` is "me", "others" or a member uid. While ``has_more``,
         pass ``cursor`` again as ``before`` (if this call had no ``after``) or as ``after`` to get the next page. One
         call reads at most 30 days."""
+        names: dict = {}
+        page = self._page(names, chat, before, after, from_, limit, topic_group)
+        self._name(page["messages"], names)
+        return page
+
+    def _page(self, names: dict, chat=None, before=None, after=None, from_=None, limit=50, topic_group=None) -> dict:
+        """What get_messages returns, before _name."""
         if not chat and not topic_group:
             raise ValueError("Give a chat or a topic group, or use search_messages, which can do without")
         with connection_scope(database):
@@ -394,7 +409,6 @@ class Reader:
                 clauses.append(_beyond(start[0], start[1], later=not descending))
             if end:
                 clauses.append(_beyond(end[0], end[1], later=descending))
-            names: dict = {}
             found: list[dict] = []
 
             def take(row, *edges):
@@ -448,7 +462,6 @@ class Reader:
                 if (descending or boundary < _now()) and ((end_beyond and end[2] > 1) or rest.exists()):
                     cursor = _resume(boundary, border, not descending)
         page = found[:limit]
-        self._name(page, names)
         return {"messages": page[::-1] if descending else page, "has_more": cursor is not None, "cursor": cursor}
 
     def search_messages(
@@ -526,7 +539,7 @@ class Reader:
                     edge, reach = (low, None), min(2 * reach, SEARCH_SLICE)
                 else:
                     exhausted = True
-        self._name(found, names)
+        self._name(found[:limit], names, running)
         cursor, incomplete = None, {}
         if len(found) > limit:
             cursor = _resume(found[limit - 1]["id"], border, later=False)
@@ -580,15 +593,14 @@ class Reader:
                 elif n is not None:
                     items = [item for item in items if item[1] == n]
                 picked += [message for _, _, message in items[:1]]
-        self._name(picked, names)
         if len(picked) != 1:
+            self._name(picked, names)
             return {"candidates": picked}
         message = picked[0]
-        return {
-            "message": message,
-            "before": self.get_messages(message["chat"], before=message["id"], limit=context)["messages"],
-            "after": self.get_messages(message["chat"], after=message["id"], limit=context)["messages"],
-        }
+        before = self._page(names, message["chat"], before=message["id"], limit=context)["messages"]
+        after = self._page(names, message["chat"], after=message["id"], limit=context)["messages"]
+        self._name([message, *before, *after], names)
+        return {"message": message, "before": before, "after": after}
 
     def get_updates(self, since: str, chats=None, topic_group=None) -> dict:
         """Messages that arrived after ``since`` (a cursor from an earlier call, or a time), including children
@@ -640,7 +652,8 @@ class Reader:
 
     def _expand(self, row: MsgLog, names: dict) -> list[tuple[datetime.datetime, int, dict]]:
         """The row's messages as (arrival time, n, message): each active child of an aggregate as ``<id>#n``, else
-        the row itself with n = 0. Records the author names aggregate children carry in ``names``."""
+        the row itself with n = 0. An author whose name the row does not have gets it from _name; ``names`` collects
+        those that aggregate children carry."""
         misc = pickle.loads(bytes(row.pickle)) if row.pickle else {}
         aggregate, images = misc.get("aggregate"), misc.get("images", {})
         chat = row.slave_origin_uid
@@ -666,15 +679,16 @@ class Reader:
         items = []
         for n, child in enumerate(aggregate["children"], 1):
             uid = member_uid(child["author_uid"])
-            if child.get("author_name"):
-                names[chat, uid] = child["author_name"]
+            name = _known(child.get("author_name"), uid)
+            if name:
+                names[chat, uid] = name
             span = spans.get((child["origin_uid"], child["source_id"]))
             if child["status"] != "active" or span is None:
                 continue
             # A child's text reads "Name: HH:MM\n" (in ETM's display time zone), then its body.
             text = encoded[span["start"] * 2 : span["end"] * 2].decode("utf-16-le").partition("\n")[2]
             me = uid == SELF
-            sender = {"uid": uid, "name": "我" if me else child.get("author_name") or uid, "me": me}
+            sender = {"uid": uid, "name": "我" if me else name, "me": me}
             kind = files[n].msg_type if n in files else "Text"
             message = self._message(f"{row.master_msg_id}#{n}", row, child["received_time"], sender, kind, text, None)
             message["media"] = n in files
@@ -701,13 +715,62 @@ class Reader:
         if not message["media"] and FAILED_PICTURE.fullmatch(message["text"]):
             message["media_status"] = "backup" if "url" in image else "failed"
 
-    @staticmethod
-    def _name(messages: list[dict], names: dict) -> None:
-        """Name the authors of single rows from the aggregate children seen in the same call, else by uid."""
+    def _name(self, messages: list[dict], names: dict, running: Running | None = None) -> None:
+        """Name the authors that have none yet (a row of its own has only the uid): as ETM knows them now, else as a
+        merged message near theirs does. Neither depends on what else is in the answer, so a message has the same name in
+        every answer. Only for those still left ``names`` counts, then the uid."""
+        places: dict[tuple, list[dict]] = {}  # messages by what the name depends on
         for message in messages:
             sender = message["from"]
             if sender["name"] is None:
-                sender["name"] = names.get((message["chat"], sender["uid"])) or sender["uid"]
+                sender["name"] = self._in_memory(message["chat"], sender["uid"])
+            if sender["name"] is None:
+                place = message["chat"], sender["uid"], self._utc(message["time"])
+                places.setdefault(place, []).append(message)
+        near = self._nearby(list(places), running or Running()) if places else {}
+        for place, unnamed in places.items():
+            for message in unnamed:
+                message["from"]["name"] = near.get(place) or names.get(place[:2]) or place[1]
+
+    @staticmethod
+    def _in_memory(chat: str, uid: str | None) -> str | None:
+        """The name ETM shows for a member of ``chat``, if they wrote there since it started. This looks only at the chats
+        ETM has in memory: its get_chat would ask QQ for another."""
+        channel, _, chat_uid = chat.partition(" ")
+        manager = getattr(getattr(coordinator, "master", None), "chat_manager", None)
+        known = manager and manager.cache.get((channel, chat_uid))
+        members = known.members if known else ()
+        return next((m.long_name for m in members if m.uid == uid and _known(m.long_name, uid)), None)
+
+    @staticmethod
+    def _nearby(places: list[tuple], running: Running) -> dict[tuple, str]:
+        """For each place, a (chat, uid, time), the member's name in the last merged message before it with a part of
+        theirs, else in the first one after it, among NAME_REACH rows each way. One query for all places."""
+        values = [
+            (n, chat, f" {uid} {chat.partition(' ')[2]}".encode(), at) for n, (chat, uid, at) in enumerate(places)
+        ]
+        wanted = ValuesList(values, alias="wanted")
+        # PostgreSQL and SQLite both name the columns of a VALUES list like this.
+        number, chat, author, time = (getattr(wanted.c, f"column{n}") for n in (1, 2, 3, 4))
+
+        def nearest(side, order):
+            rows = MsgLog.select(MsgLog.time, MsgLog.pickle).where(MsgLog.slave_origin_uid == chat, side)
+            rows = rows.order_by(order(MsgLog.time)).limit(NAME_REACH).alias("near")
+            theirs = _pickled(author, rows.c.pickle) & _pickled(b"aggregate", rows.c.pickle)
+            return Select([rows], [rows.c.pickle]).where(theirs).order_by(order(rows.c.time)).limit(1)
+
+        merged = fn.COALESCE(nearest(MsgLog.time <= time, Desc), nearest(MsgLog.time > time, Asc))
+        query = Select([wanted], [number, merged]).tuples().bind(database)
+        with connection_scope(database):
+            found = running.rows(query, NAME_TIME) or []
+        names = {}
+        for n, raw in found:
+            chat, uid, _ = places[n]
+            for child in pickle.loads(bytes(raw))["aggregate"]["children"] if raw else ():
+                name = _known(child.get("author_name"), uid)
+                if name and member_uid(child["author_uid"]) == uid:
+                    names[places[n]] = name
+        return names
 
     # ---- lookups
 
