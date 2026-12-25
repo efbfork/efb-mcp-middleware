@@ -32,6 +32,7 @@ locally; the optional [Cloudflare section](#public-https-cloudflare-access) puts
 - Where [efb-qzone-middleware](https://github.com/efbfork/efb-qzone-middleware) mirrors QQ Zone posts to Telegram, they
   are read and searched like messages, with the poster's name and, as `original_time`, the time each was published. The
   chats of the posters are `qzone.mirror <QQ number>`; `list_chats` with `source` set to `-qzone.mirror` leaves them out.
+  `get_media` gives their [pictures and videos](#pictures-of-qq-zone-posts).
 - With `short`, `get_messages`, `search_messages`, `locate` and `get_updates` give each message as a row instead of an
   object, in about half the size. 200 messages then normally fit into one answer: Claude Code puts an answer of more
   than 50,000 characters into a file and shows the agent only its start.
@@ -314,6 +315,7 @@ downloads it. For every picture, `copy` says what the `url` gives:
 | `re-encoded` | the backup server's copy of the same picture, encoded again |
 | `backup` | one of these two, when [many files](#many-files-at-once) are described without being read whole: the original if its own MD5 is `md5` |
 | `telegram` | Telegram's copy: usually compressed or converted, for a picture sent as a file mostly unchanged. WeChat pictures always come from there |
+| `mirror` | a picture or video of a [QQ Zone post](#pictures-of-qq-zone-posts), as it was saved from QQ Zone |
 
 - In the lists of messages, a picture whose download failed is a text with `media_status`: `backup` if the message log
   says that the backup server has a copy, else `failed`. Ask `get_media` for one with `failed` too: it looks for a copy.
@@ -337,6 +339,22 @@ downloads it. For every picture, `copy` says what the `url` gives:
   the middleware that uploads QQ pictures there, and only as `<server_base_url>/<2 hex>/<2 hex>/<32 hex>`. It follows no
   redirect and never tells the address. It reads the setting when EFB starts; without it, no picture is fetched from a
   backup server, and EFB's log says so at start.
+
+#### Pictures of QQ Zone posts
+
+The id of a post, a message in a chat `qzone.mirror <QQ number>`, gives all its pictures and videos: the picture of a
+shared link first, then the post's own, then those of the post that it passes on. If there are several, each has its own
+id with `#<n>`. For a post without any, `note` says that there is only text.
+
+- The files come from the folder that the mirror sends saved files from: `saved_url`, `saved_user` and
+  `saved_password_file` in the profile's `qzone.mirror/config.yaml`. The bridge reads these settings when EFB starts. It
+  only reads files there, follows no redirect and never tells the address.
+- A file that is not in the folder has an `error` that starts with `not saved`. Its message in Telegram may still show it,
+  because the mirror can also send a file straight from QQ, but the message log does not say how to fetch it from there.
+- If the server does not answer, or does not have the folder because its disk is not mounted, `error` says to try again
+  later.
+- A picture that holds a video is given as the video, or as a still picture if only that was saved.
+- QQ hands out only the first 9 pictures of a post, so of a post with more the others are missing.
 
 ### QQ group albums
 

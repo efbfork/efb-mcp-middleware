@@ -432,7 +432,9 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         converted. A note instead of a file says that there is only text. In a merged message, or one for an
         album upload, each picture has its own id with #n; the id without it gives the first that Telegram has and all
         that never reached it. The id of a message that was sent again gives every file of the new message, each with the
-        id you gave as moved_from.
+        id you gave as moved_from. A QQ Zone post, in a chat "qzone.mirror <QQ number>", is listed as text, but its
+        id gives all its pictures and videos (of more than 9 pictures QQ hands out only the first 9); copy is then
+        mirror: the file as it was saved from QQ Zone.
         To download many files, set urls_only or give a list of ids: files then has only the descriptions, for a picture
         with width, height and md5 (that of the original in QQ) where they are known. The files are not read whole, so
         copy is backup for one from the backup server: it is the original if its own MD5 is md5. A call gives at most 50
