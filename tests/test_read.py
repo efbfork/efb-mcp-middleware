@@ -1,5 +1,6 @@
 """The read layer against ETM's own models on SQLite."""
 
+import base64
 import contextlib
 import datetime
 import functools
@@ -1395,3 +1396,68 @@ def test_list_chats_does_not_wait_for_titles_that_do_not_come(reader, group, mon
     assert titles() == {QQ: "同学", UNLISTED: "同学", WX: "-1008"}
     answered.set()
     assert titles()[WX] == "同学"
+
+
+SHARED = "0123456789abcdef01234567"  # the id of a post, which its key and the links to it have
+KEY = f"20001_311_{SHARED}_"
+WEB = "https://mobile.qzone.qq.com/l?"
+CARD_LINK = f"{WEB}a=311&i={SHARED}&sharetag=1a2b&u=20001&sg=84&g=1502"
+IN_APP = base64.b64encode(f"mqzone://arouse/detail?appid=311&cellid={SHARED}&oldlink=a%3Db&uin=20001".encode()).decode()
+
+
+@pytest.mark.parametrize(
+    "card, key",
+    [
+        (f"【QQ空间】\n\n看这个...\n\nhttps://example.com/p?a=4&i=1\n{CARD_LINK}&uin=20001", KEY),
+        (f"[分享] 【QQ空间】\n\n看这个\n\n\nmqqapi://qzoneschema/?schema={IN_APP}", KEY),
+        (json.dumps({"meta": {"news": {"jumpUrl": CARD_LINK, "tag": "QQ空间"}}}).replace("/", "\\/"), KEY),
+        (f"看https://h5.qzone.qq.com/ugc/share/?subid=&res_uin=20001&cellid={SHARED}&appid=311，不错", KEY),
+        (f"【QQ空间】小明 2026-12-16 21:30:05\n\n接着 {WEB}a=202&i=1700000000&u=20001\n\n{CARD_LINK}", KEY),
+        (f"【QQ空间】\n\n小游戏\n\n{WEB}a=202&i=1700000000&u=20001", "20001_202_1700000000_"),
+        (f"【QQ空间】\n\n日志\n\n{WEB}a=2&i=1700000000&u=20001", None),
+        (f"【QQ空间相册】\n\n空间相册《春游》\n\n{WEB}a=4&albumid=V1a2&res_uin=20001", None),
+        (f"【QQ空间说说】\n\n看这个\n\n{WEB}appid=311&uw=20001", None),  # some cards do not say which post
+        ("mqqapi://qzoneschema/?schema=A", None),
+        (f"{WEB}a=311&i=%00&u=20001", None),  # PostgreSQL takes no such character
+    ],
+)
+def test_a_card_names_the_message_with_the_post_it_shares(reader, card, key):
+    keys = (KEY, "20001_202_1700000000_", "20001_2_1700000000_")
+    posts = {key: add(MIRROR, yesterday(9, 0), who="20001", slave_id=key) for key in keys}
+    add(QQ, yesterday(10, 0), card)
+    (message,) = reader.get_messages(QQ)["messages"]
+    assert message.get("shared_post") == posts.get(key)
+    assert qzone.shared(card) == (key and (MIRROR, key))
+
+
+def test_every_answer_has_the_shared_post_once_it_is_sent(reader):
+    at = yesterday(10, 0)
+    texts = ("看这个", f"【QQ空间】\n\n看这个\n\n{CARD_LINK}")
+    card = aggregate(QQ, [child(QQ, "10001", "张三", text, at, f"a{n}") for n, text in enumerate(texts)]) + "#2"
+
+    def shared(reader):
+        located = reader.locate(card)
+        answers = [
+            reader.get_messages(QQ)["messages"],
+            reader.search_messages("看这个")["messages"],
+            reader.get_updates("昨天 09:00", [QQ])["messages"],
+            [located["message"], *located["before"]],
+        ]
+        assert [len(messages) for messages in answers] == [2] * 4
+        return [{m["id"]: m["shared_post"] for m in messages if "shared_post" in m} for messages in answers]
+
+    assert shared(reader) == [{}] * 4
+    sent = add(MIRROR, yesterday(11, 0), who="20001", slave_id=KEY)
+    assert shared(reader) == [{card: sent}] * 4
+    assert shared(Reader(chats=[QQ])) == [{}] * 4
+
+
+def test_only_an_answer_with_a_link_to_a_post_looks_for_it(reader, monkeypatch):
+    lookups, rows = [], Running.rows
+    monkeypatch.setattr(Running, "rows", lambda self, query, *time: lookups.append(1) or rows(self, query, *time))
+    aggregate(QQ, [child(QQ, "10001", "张三", "https://user.qzone.qq.com/20001", yesterday(10, 0), "a1")])
+    reader.get_messages(QQ)
+    assert lookups == []
+    aggregate(QQ, [child(QQ, "10001", "张三", CARD_LINK, yesterday(11, n), f"b{n}") for n in range(3)])
+    reader.get_messages(QQ)
+    assert lookups == [1]

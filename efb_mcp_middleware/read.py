@@ -978,11 +978,14 @@ class Reader:
 
     def _link(self, messages: list[dict], running: Running | None = None) -> None:
         """Put the message's id in each ``reply_to`` that is still a (chat, slave message id), or None if no list has
-        that message or the query takes longer than NAME_TIME. One query for all."""
-        replies = [message for message in messages if isinstance(message["reply_to"], tuple)]
-        if not replies:
+        that message or the query takes longer than NAME_TIME, and give a message with the link of a QQ Zone post, as a
+        card that shares one has, the id of the mirror's message as ``shared_post``, if there is one. One query for
+        all."""
+        links = [(m, "reply_to", m["reply_to"]) for m in messages if isinstance(m["reply_to"], tuple)]
+        links += [(m, "shared_post", post) for m in messages if (post := qzone.shared(m["text"]))]
+        if not links:
             return
-        chats, ids = zip(*{message["reply_to"] for message in replies})
+        chats, ids = zip(*{key for _, _, key in links})
         single, part = (
             table.select(table.master_msg_id).where(table.slave_origin_uid.in_(chats), table.slave_message_id.in_(ids))
             for table in (MsgLog, MsgLogMember)
@@ -990,7 +993,7 @@ class Reader:
         rows = MsgLog.select().where(MsgLog.master_msg_id.in_(single | part), self._scope(), _not_echo())
         with connection_scope(database):
             holders = (running or Running()).rows(rows.limit(MAX_SCAN), NAME_TIME) or []
-        shown: dict[tuple, list[tuple]] = {}  # the times and ids of the messages in the lists, by what replies have
+        shown: dict[tuple, list[tuple]] = {}  # the times and ids of the messages in the lists, by what links have
         for row in holders:
             for n, child in enumerate(row.aggregate["children"] if row.aggregate else (), 1):
                 if child["status"] == "active":
@@ -999,12 +1002,13 @@ class Reader:
             if not row.aggregate:
                 key = row.slave_origin_uid, row.slave_message_id
                 shown.setdefault(key, []).append((row.time, row.master_msg_id))
-        for message in replies:
+        for message, field, key in links:
             at = self._utc(message["time"])
-            places = shown.get(message["reply_to"], [])
-            # Of several with this id the last one before the reply; one that was sent again can be after it.
+            places = shown.get(key, [])
+            # Of several with this id the last one before the message; one that was sent again can be after it.
             nearest = min(places, key=lambda place: (place[0] > at, abs(place[0] - at)), default=(None, None))
-            message["reply_to"] = nearest[1]
+            if nearest[1] or field == "reply_to":
+                message[field] = nearest[1]
 
     # ---- lookups
 

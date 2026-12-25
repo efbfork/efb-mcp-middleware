@@ -33,6 +33,8 @@ locally; the optional [Cloudflare section](#public-https-cloudflare-access) puts
   are read and searched like messages, with the poster's name and, as `original_time`, the time each was published. The
   chats of the posters are `qzone.mirror <QQ number>`; `list_chats` with `source` set to `-qzone.mirror` leaves them out.
   `get_media` gives their [pictures and videos](#pictures-of-qq-zone-posts).
+  A card that shares such a post in another chat has `shared_post`, the id of the mirror's message, as soon as the post
+  is in Telegram. Cards about albums and blogs never have it, nor do those few whose link does not say which post it is.
 - With `short`, `get_messages`, `search_messages`, `locate` and `get_updates` give each message as a row instead of an
   object, in about half the size. 200 messages then normally fit into one answer: Claude Code puts an answer of more
   than 50,000 characters into a file and shows the agent only its start.
