@@ -32,6 +32,7 @@ import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from efb_telegram_master import queued_log
+from efb_telegram_master.aggregate import member_message
 from efb_telegram_master.db import MsgLog, MsgLogMember, SlaveChatInfo, TopicAssoc, database
 from efb_telegram_master.message import ETMMsg
 from efb_telegram_master.msg_type import TGMsgType
@@ -128,6 +129,19 @@ def member(source_id, kind="Text", tg_kind="Text", file_id=None, mime=None, bot_
         "reply": None,
         "status": status,
     }
+
+
+def merged(*children):
+    """What ETM keeps of a merged message with these parts: also the text of those that are still in it, and where each
+    is there."""
+    visible, ranges, start = [], [], 0
+    for child in children:
+        if child["status"] == "active":
+            visible.append(f"Bob: 06:31\n{member_message(child).text}")
+            end = start + len(visible[-1])
+            ranges.append({"origin_uid": QQ, "source_id": child["source_id"], "start": start, "end": end})
+            start = end + 2
+    return {"children": children, "confirmed_text": "\n\n".join(visible), "confirmed_ranges": ranges}
 
 
 def picture(path, size, color, fmt="PNG", **save):
@@ -690,6 +704,85 @@ def test_pictures_of_an_album_upload_without_a_part_of_their_own_are_each_given_
         single = colors(call(bridge.server, "get_media", {"message": one}).content)
         assert single[1]["md5"] == about["md5"] and len(single) == 2 and about["copy"] == "original"
         assert bridge.get(single[1]["url"].removeprefix(bridge.url)).content == content
+
+
+UPLOAD = "【群相册】\n\n群相册《样张》\n上传3张图片\n\nhttps://example.com/album"
+
+
+def test_an_upload_names_its_pictures_by_the_ids_that_get_media_takes(bot, nas, bridge):
+    bridge.media.backup = nas.url
+    stored = nas.keep(png("blue"))
+    photo = ("Image", "Photo", "photo-id", "image/jpeg")
+    parts = [
+        member("other", *photo),
+        member("card", text=UPLOAD),
+        member("card_1", *photo),
+        member("card_2", *photo, status="removed"),
+        member("second", *photo, text=UPLOAD),
+        member("second_1", *photo),
+    ]
+    images = {(QQ, "card_3"): stored, (QQ, "other_2"): stored}
+    add("-1001.7", "", 3, "Photo", "photo-id", "image/jpeg", {"aggregate": merged(*parts), "images": images})
+    images = {(QQ, "s-1001.8"): stored, (QQ, "s-1001.8_2"): stored}
+    add("-1001.8", UPLOAD, 2, "Photo", "photo-id", "image/jpeg", {"images": images})
+    add("-1001.9", UPLOAD, 1, "Photo", "photo-id", "image/jpeg")
+
+    messages = answer(call(bridge.server, "get_messages", {"chat": QQ}))["messages"]
+    pictures = {m["id"]: m["pictures"] for m in messages if "pictures" in m}
+    assert pictures == {
+        "-1001.7#2": ["-1001.7#3", "-1001.7#7"],
+        "-1001.7#5": ["-1001.7#5", "-1001.7#6"],
+        "-1001.8": ["-1001.8#1", "-1001.8#2"],
+        "-1001.9": ["-1001.9"],
+    }
+    for ids in pictures.values():
+        files = answer(call(bridge.server, "get_media", {"message": ids}))["files"]
+        assert [about["id"] for about in files if "url" in about] == ids
+
+
+@pytest.fixture
+def sent_again(bot, nas, bridge):
+    """Message -1001.8: an upload with two pictures in Telegram and one on the backup server, and what get_media gives of
+    it for an old id."""
+    bridge.media.backup = nas.url
+    photo = ("Image", "Photo", "photo-id", "image/jpeg")
+    parts = [member("new", text=UPLOAD), member("new_1", *photo), member("new_2", *photo)]
+    misc = {"aggregate": merged(*parts), "images": {(QQ, "new_3"): nas.keep(png("blue"))}}
+    add("-1001.8", "", 2, "Photo", "photo-id", "image/jpeg", misc)
+    return lambda old: [(f"-1001.8#{n}", old) for n in (2, 3, 4)]
+
+
+def followed(server, old):
+    """The ids and moved_from that locate, get_media and get_media with urls_only give for ``old``."""
+    located = answer(call(server, "locate", {"ref": old}))
+    shown = call(server, "get_media", {"message": old}).content
+    files = answer(call(server, "get_media", {"message": old, "urls_only": True}))["files"]
+    abouts = [json.loads(item.text) for item in shown if item.type == "text"]
+    given = [[(about["id"], about.get("moved_from")) for about in some] for some in (abouts, files)]
+    return (located["message"]["id"], located.get("moved_from")), *given
+
+
+def test_the_id_of_a_part_that_was_sent_again_leads_to_the_new_message(bot, bridge, sent_again):
+    old = member("old", status="redirected", text=UPLOAD) | {"replacement_master_msg_id": "-1001.8"}
+    photo = member("photo", "Image", "Photo", "photo-id", "image/jpeg")
+    add("-1001.6", "", 4, "Photo", "photo-id", "image/jpeg", {"aggregate": merged(old, member("a", text="words"))})
+    for id in ("-1001.6", "-1001.6#1"):
+        assert followed(bridge.server, id) == (("-1001.8#1", id), sent_again(id), sent_again(id))
+    assert followed(bridge.server, "-1001.6#2") == (("-1001.6#2", None), *[[("-1001.6#2", None)]] * 2)
+    # What else is in the message keeps its place: its id without a number gives the picture that it still has.
+    add("-1001.7", "", 3, "Photo", "photo-id", "image/jpeg", {"aggregate": merged(photo, old)})
+    assert followed(bridge.server, "-1001.7") == (("-1001.7#1", None), *[[("-1001.7#1", None)]] * 2)
+    assert followed(bridge.server, "-1001.7#2") == (("-1001.8#1", "-1001.7#2"), *[sent_again("-1001.7#2")] * 2)
+
+
+def test_an_old_id_in_the_list_of_messages_sent_again_leads_to_the_new_message(bot, bridge, sent_again):
+    # The first is no longer in the log, the second still is, and the new message of the third is not.
+    bridge.reader.moved = {"-1001.70": "-1001.8", "-1001.2": "-1001.8", "-1001.4": "-1001.99"}
+    for id in ("-1001.70", "-1001.70#2", "-1001.2", "-1001.2#1"):
+        assert followed(bridge.server, id) == (("-1001.8#1", id), sent_again(id), sent_again(id))
+    assert followed(bridge.server, "-1001.4") == (("-1001.4", None), *[[("-1001.4", None)]] * 2)
+    located = answer(call(bridge.server, "locate", {"ref": "-1001.70", "short": True}))
+    assert located["moved_from"] == "-1001.70" and located["message"][-1]["pictures"][0] == "-1001.8#2"
 
 
 def test_each_picture_of_a_merged_message_is_listed_and_given_by_its_own_id(bot, nas, bridge, tmp_path):

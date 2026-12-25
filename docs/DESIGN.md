@@ -60,6 +60,9 @@ EFB 进程
     每条子消息自己的接收时间是 `received_time`（不带时区的 UTC）。
   - 一条合并消息可以有多张图：每张图在 Telegram 里的文件 ID 和类型在它那条子消息的 `snapshot` 里，`msglog` 这一行的 `file_id` 只是第一张的。
     子消息都没有文件 ID 时，这一行的文件是第一条子消息的（一张照片后来并进了文字）。
+  - 子消息晚到时，`source_time` 是它原来的发送时间（slave 给出才有，也是不带时区的 UTC），返回为 `original_time`；`time` 照旧是到达时间，排序和筛选都按它。
+    单独成一条的图片和文件，ETM 不记原来的时间，所以没有这个字段。
+  - `status=redirected` 的子消息已经单独重发，`replacement_master_msg_id` 是新消息的 ID，旧 ID 靠它找到新消息，见 §3。
 - **链接卡片**：`pickle['attributes']` 里的标题、URL 和简介拼进文字里。
 - **作者名**：合并消息取子消息的 `author_name`。单独成行的消息（图片、贴纸等）在 msglog 里只有 `uid`，名字按这个顺序找：
   1. ETM 内存里这个聊天的成员，名字和 Telegram 里显示的一样。只看已经在内存里的聊天，不调用 `get_chat`，它可能去问 QQ。成员在 EFB 启动后发过言才会在里面。
@@ -112,7 +115,7 @@ ID 约定：
 | `get_chat` | `chat` | 聊天详情和成员。成员只来自 `msglog` 和合并消息子消息里出现过的作者（不调用 slave 的 `get_chat`），按时间和数量限定，即“最近见过”的成员 |
 | `get_messages` | `chat` 和 `topic_group` 至少给一个、`before?`/`after?`（时间或消息 ID）、`from?`（`me`、`others` 或成员 uid，即 `slave_member_uid` 的第二段）、`limit=50`（最多 200）、`short=false` | 按时间排序的消息，带 `has_more` 和翻页游标 |
 | `search_messages` | `query?`、`chat?`、`from?`、`since?`、`until?`（时间或消息 ID）、`limit=30`（最多 200）、`topic_group?`、`type?`、`short=false`；`query`、`chat`、`topic_group`、`from`、`type` 至少给一个 | 命中的消息，从新到旧；不给时间范围时只搜最近 7 天。带 `has_more` 和翻页游标，没搜完时还有 `incomplete` |
-| `locate` | `ref`、`chat?`、`context=10`、`short=false` | 定位到的消息，加上前后各 `context` 条 |
+| `locate` | `ref`、`chat?`、`context=10`、`short=false` | 定位到的消息，加上前后各 `context` 条；重发过的消息给新的那条，带 `moved_from` |
 | `get_updates` | `since`（游标或时间）、`chats?`、`topic_group?`、`short=false` | 各聊天从 `since` 起的新消息（含合并消息后来追加的子消息），以及新的游标。一次最多约 100 条，`has_more` 为真就用返回的游标再调一次 |
 | `get_media` | `message`（一个 ID 或一组）、`max_side=1024`、`urls_only=false` | 图片或贴纸（包括当文件发的图片和 GIF）：MCP `ImageContent`，按 `max_side` 缩放，GIF 取第一帧；其他类型只给元数据，只有文字的写明只有文字，没有的 `#n` 报错。有文件的消息都带类型、大小和下载链接（1 小时内有效），QQ 发来的文件还带文件名。QQ 图片先从备份服务器取，没发到 Telegram 的也一样，没存就说明没存、值不值得以后再试。图片都用 `copy` 标明链接给的是哪一份：原图（`original`，MD5 相同）、重新编码过的副本（`re-encoded`）还是 Telegram 的（`telegram`，多半压缩或转换过）；合并消息里的图用 `#n` 逐张取，不带时返回 Telegram 里的第一张和所有没发到 Telegram 的。`urls_only` 或者给一组 ID 时不带图，只在 `files` 里列出每个文件的描述和链接（见下面“一次取很多文件”） |
 | `send_message` | `chat`、`text?`、`image?`（base64 或本机路径）、`reply_to?` | 发送结果、新消息 ID |
@@ -180,7 +183,28 @@ ID 约定：
  "type": "image", "text": "看这个", "reply_to": "-1001234567890.88120", "media": true}
 ```
 
-下载失败的图多一个 `media_status`，见 §2。
+下载失败的图多一个 `media_status`，晚到的消息多一个 `original_time`，见 §2。
+
+**群相册的消息**多几个字段，都从 QQ 插件写的卡片文字里取，不查库。文字必须从头就是卡片的格式，聊天里提到“群相册”、引用卡片、新建相册和频道帖子都没有这些字段。
+
+| 字段 | 内容 |
+|---|---|
+| `event` | `upload`（上传）或 `comment`（评论和回复） |
+| `album` | 相册名，只有上传有 |
+| `batch_id` | 这次上传的编号，取自卡片的链接：网页链接里是（编码过的）`p`，旧格式的 `mqzone://` 链接里是 `batchid`。评论的链接里是被评论的那次上传。不同相册会有相同的编号，所以只在一个相册内唯一；写成字符串，免得被当成数字舍入 |
+| `declared_count` | QQ 说的张数，图片和视频一起算。旧格式里没有，就不写 |
+| `pictures` | 这次上传的图片和视频的 ID，可以直接传给 `get_media` |
+
+- 图片都和卡片在同一条 Telegram 消息里，slave 消息 ID 是 `<卡片的 ID>_<n>`：有自己的子消息，或者只在 `pickle['images']` 里（编号接在子消息后面，和 `get_media` 的一致）。卡片自己带的图也算。
+- 实测 7 天 264 次上传：208 次写了张数，207 次一张不少，1 次少了。旧格式里有 3 次，整次上传后来在另一条消息里重发过（见下），这里只列本条里的；为它们给每条都多查一次不值得。
+
+**重发过的消息**：旧 ID 在 `locate` 和 `get_media` 里直接给新消息，用 `moved_from` 写明原来问的 ID。
+
+- 先查配置目录里的 `mcp.bridge/moved.json`（`{"<旧 ID>": "<新 ID>"}`，启动时读），再看 `redirected` 的子消息。需要这个文件，是因为消息删掉重发后，`msglog` 里没有旧的那行，或者旧的那行没有指向；
+  旧消息还在时也按文件来，因为写进去就是要换成新的。
+- 问的是整条合并消息时，`locate` 看第一条子消息；`get_media` 只在剩下的部分都没有文件时才转过去，否则照旧给剩下的图。
+- `get_media` 给新消息的全部文件，不是只给第一张：问旧 ID 的人要的是那次上传的所有图。
+- 只转一次，新消息不可读或不存在时当作没有指向。`/media` 和 `before`、`after` 不转：链接都是按新 ID 给的，翻页的游标指的是行的位置。
 
 带 `short` 时每条消息是一行，数据一样，只是省掉重复的字段名和空字段：
 

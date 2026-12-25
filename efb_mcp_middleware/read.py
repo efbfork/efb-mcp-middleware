@@ -13,6 +13,7 @@ import re
 import threading
 from concurrent.futures import ThreadPoolExecutor, wait
 from time import monotonic
+from urllib.parse import unquote
 from zoneinfo import ZoneInfo
 
 from efb_telegram_master.aggregate import member_message
@@ -74,10 +75,15 @@ QUOTE = re.compile(r"(?s)(?:\[CQ:at,[^\]]*\])?「.*?」\n(?:- - - - - - - - - - 
 FAILED_PICTURE = re.compile(r"\[Image download failed[^\]\n]*\](?:\nhttps?://\S+)?")
 # The kinds of files a merged message can show. Its row has the type of the first only.
 MERGED_MEDIA = ("Image", "Animation", "Video", "Voice")
-# Types of messages that ETM saves as a text or a picture: words that are in the text of each, and how it starts. The QQ
-# slave gave an upload to a group album the heading of a channel post before; comments on albums have other titles.
+# How the QQ slave starts the text of a card about a group album: an upload, with the album's name and the number of files
+# if QQ states one, and a comment or an answer to one. An upload had the heading of a channel post before.
+ALBUM_UPLOAD = re.compile(r"【(?:群相册|频道帖子)】\n\n群相册《(.*)》(?:\n上传(\d{1,4})[张个])?")
+ALBUM_COMMENT = re.compile(r"【群相册】\n\n(?:评论了|回复了)")
+# The number of the upload in the link of such a card, decoded: a web address, or one for the QQ app before.
+ALBUM_BATCH = re.compile(r"(?:/photo/group/batch\?(?:\S*&)?p|[?&]batchid)=(\d+)", re.IGNORECASE)
+# Types of messages that ETM saves as a text or a picture: words that are in the text of each, and how it starts.
 CARDS = {
-    "album_upload": ("】\n\n群相册《", re.compile(r"【(?:群相册|频道帖子)】\n\n群相册《")),
+    "album_upload": ("】\n\n群相册《", ALBUM_UPLOAD),
     "announcement": ("群公告", re.compile(r"[\[［]群公告[\]］]")),
 }
 WORDS = re.compile(r'(?<!\S)"([^"]+)"(?!\S)|(\S+)')  # of a query: a text in quotes is one, with its spaces
@@ -178,6 +184,46 @@ def part_files(row: MsgLog, aggregate: dict) -> dict[int, MsgLog]:
                 sender_bot_id=part.file_bot_id,
             )
     return files if kept else {1: row}
+
+
+def moved_parts(aggregate: dict | None) -> dict[int, str]:
+    """The parts of a merged message that were sent again in a message of their own, by number, each with its id."""
+    children = aggregate["children"] if aggregate else []
+    return {n: c["replacement_master_msg_id"] for n, c in enumerate(children, 1) if c["status"] == "redirected"}
+
+
+def other_pictures(images: dict, ids: dict[int, tuple[str, str]], gone: set[int]) -> dict[int, tuple[str, str]]:
+    """The pictures in a row's ``images`` that have no part of their own, those of album uploads, as <id of the card>_<n>:
+    their keys, numbered after the parts. ``ids`` has the keys of the parts; the pictures of one in ``gone`` are left
+    out."""
+    recalled = {ids[n] for n in gone}
+    others = [key for key in images if key not in ids.values()]
+    others = [(chat, id) for chat, id in others if (chat, id.rpartition("_")[0]) not in recalled]
+    return dict(enumerate(others, len(ids) + 1))
+
+
+def _album_card(message: dict, n: int, ids: dict[int, tuple[str, str]], files, gone: set[int], images: dict) -> dict:
+    """The fields that only ``message``, part ``n`` of its row, has if it is a QQ card about a group album; {} for any
+    other. The pictures of an upload are the one it may have itself and those with the slave message id <its own>_<n>, by
+    the ids that get_media takes."""
+    upload = ALBUM_UPLOAD.match(message["text"])
+    if not upload and not ALBUM_COMMENT.match(message["text"]):
+        return {}
+    batch = ALBUM_BATCH.search(unquote(message["text"]))
+    fields = {"event": "upload" if upload else "comment", **({"batch_id": batch[1]} if batch else {})}
+    if not upload:
+        return fields
+    fields["album"] = upload[1]
+    if upload[2]:
+        fields["declared_count"] = int(upload[2])
+    others = {i: key for i, key in ids.items() if i not in gone} | other_pictures(images, ids, gone)
+    chat, card = ids[n]
+    pictures = [n] if n in files or ids[n] in images else []
+    pictures += [i for i, (origin, id) in others.items() if (origin, id.rpartition("_")[0]) == (chat, card)]
+    row_id = message["id"].partition("#")[0]
+    # Without #n, the id of a message that is not merged stands for all its pictures.
+    fields["pictures"] = [message["id"]] if pictures == [n] else [f"{row_id}#{i}" for i in pictures]
+    return fields
 
 
 def _not_echo():
@@ -303,9 +349,18 @@ class Running:
 
 
 class Reader:
-    def __init__(self, timezone: str = "Asia/Shanghai", chats: list[str] | tuple[str, ...] = ("*",)):
+    """``moved`` has the ids of messages that were sent again, each with that of the new one, for those of which the
+    message log does not tell it."""
+
+    def __init__(
+        self,
+        timezone: str = "Asia/Shanghai",
+        chats: list[str] | tuple[str, ...] = ("*",),
+        moved: dict[str, str] | None = None,
+    ):
         self.tz = ZoneInfo(timezone)
         self.chats = list(chats)
+        self.moved = moved or {}
         self.titles: dict[str, str | None] = {}  # topic groups' titles; None: Telegram does not tell this bot
 
     # ---- tools
@@ -564,17 +619,23 @@ class Reader:
     def locate(self, ref: str, chat=None, context=10) -> dict:
         """Find a message by Telegram link, master_msg_id (or its alt, optionally with #n), time, or slave message
         id (without ``chat``: of the last 30 days), and return it with ``context`` messages either side. Several matches in different chats come back as
-        ``candidates`` for the agent to choose from; nothing found is an empty ``candidates``."""
+        ``candidates`` for the agent to choose from; nothing found is an empty ``candidates``. For the id of a message
+        that was sent again it is the new message, and ``moved_from`` has that id."""
         if chat:
             chat = self._readable(chat)
         ref = ref.strip()
         link = TME_LINK.search(ref)
         if link:
             ref = f"-100{link[1]}.{link[2]}"
+        moved = {}
         with connection_scope(database):
             if MESSAGE_ID.fullmatch(ref):
                 row_id, n = parse_message_id(ref)
                 row = self.row(row_id)
+                aggregate = pickle.loads(bytes(row.pickle)).get("aggregate") if row and row.pickle else None
+                new = self.moved.get(row_id) or moved_parts(aggregate).get(n or 1)
+                if new and (again := self.row(new)):
+                    row, n, moved = again, None, {"moved_from": ref}
                 hits = [(row, n)] if row else []
             else:
                 try:
@@ -600,7 +661,7 @@ class Reader:
         before = self._page(names, message["chat"], before=message["id"], limit=context)["messages"]
         after = self._page(names, message["chat"], after=message["id"], limit=context)["messages"]
         self._name([message, *before, *after], names)
-        return {"message": message, "before": before, "after": after}
+        return {**moved, "message": message, "before": before, "after": after}
 
     def get_updates(self, since: str, chats=None, topic_group=None) -> dict:
         """Messages that arrived after ``since`` (a cursor from an earlier call, or a time), including children
@@ -672,18 +733,22 @@ class Reader:
                     text += f"\n{card.description}"
             message = self._message(row.master_msg_id, row, row.time, sender, row.msg_type, text, misc.get("target"))
             self._mark_failed(message, images.get((chat, row.slave_message_id), {}))
+            ids, files = {1: (chat, row.slave_message_id)}, {1: row} if row.file_id else {}
+            message |= _album_card(message, 1, ids, files, set(), images)
             return [(row.time, 0, message)]
         encoded = aggregate["confirmed_text"].encode("utf-16-le")
         spans = {(r["origin_uid"], r["source_id"]): r for r in aggregate["confirmed_ranges"]}
         files = part_files(row, aggregate)
+        ids = {n: (c["origin_uid"], c["source_id"]) for n, c in enumerate(aggregate["children"], 1)}
+        gone = {n for n, c in enumerate(aggregate["children"], 1) if c["status"] != "active"}
         items = []
         for n, child in enumerate(aggregate["children"], 1):
             uid = member_uid(child["author_uid"])
             name = _known(child.get("author_name"), uid)
             if name:
                 names[chat, uid] = name
-            span = spans.get((child["origin_uid"], child["source_id"]))
-            if child["status"] != "active" or span is None:
+            span = spans.get(ids[n])
+            if n in gone or span is None:
                 continue
             # A child's text reads "Name: HH:MM\n" (in ETM's display time zone), then its body.
             text = encoded[span["start"] * 2 : span["end"] * 2].decode("utf-16-le").partition("\n")[2]
@@ -692,7 +757,10 @@ class Reader:
             kind = files[n].msg_type if n in files else "Text"
             message = self._message(f"{row.master_msg_id}#{n}", row, child["received_time"], sender, kind, text, None)
             message["media"] = n in files
-            self._mark_failed(message, images.get((child["origin_uid"], child["source_id"]), {}))
+            self._mark_failed(message, images.get(ids[n], {}))
+            if child.get("source_time"):
+                message["original_time"] = self._out(child["source_time"])
+            message |= _album_card(message, n, ids, files, gone, images)
             items.append((child["received_time"], n, message))
         return items
 

@@ -123,6 +123,30 @@ def efb(tmp_path, monkeypatch):
         server.should_exit = True
 
 
+@pytest.mark.parametrize(
+    "content, moved",
+    [
+        (None, {}),
+        ('{"-1001.7": "-1001.8"}', {"-1001.7": "-1001.8"}),
+        ("{", {}),
+        ('["-1001.7"]', {}),
+        ('{"7": "8"}', {}),
+    ],
+)
+def test_the_list_of_messages_sent_again_is_read_at_the_start_and_a_broken_one_only_logged(
+    efb, monkeypatch, caplog, content, moved
+):
+    if content:
+        (efb.folder / "moved.json").write_text(content)
+    readers, build = [], efb_mcp_middleware.build
+    monkeypatch.setattr(
+        efb_mcp_middleware, "build", lambda reader, *more: readers.append(reader) or build(reader, *more)
+    )
+    efb.start()
+    assert readers[0].moved == moved
+    assert ("moved.json" in caplog.text) == (content is not None and not moved)
+
+
 def test_tokens_work_side_by_side_and_change_without_a_restart(efb):
     efb.start()
     assert efb.status() == efb.status("from-the-config-file") == 401

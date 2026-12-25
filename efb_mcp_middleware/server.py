@@ -302,7 +302,10 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         time or message id. While has_more, pass cursor as before (or as after, if this call had after) for the next
         page. For a sender or a type in all chats, use search_messages. Here and in the other lists, a text with
         media_status stands for a QQ picture whose download failed: with backup, get_media has a copy; with failed, it
-        looks for one and else says whether to ask again later."""
+        looks for one and else says whether to ask again later. original_time, where set, is when a message that came
+        late was sent. A card about a QQ group album has event (upload or comment) and batch_id, the number of the upload
+        in its album; one about an upload also has album, declared_count if QQ states it, and pictures, the ids to give
+        get_media."""
         answer = reader.get_messages(chat, before, after, from_, limit, topic_group)
         return as_table(answer) if short else answer
 
@@ -354,7 +357,8 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         short: Short = False,
     ) -> dict:
         """Find one message and return it with context messages either side. Matches in several chats come back
-        as candidates to choose from."""
+        as candidates to choose from. For the id of a message that was sent again as a new one, message is the new one
+        and moved_from the id you gave."""
         answer = reader.locate(ref, chat, context)
         return as_table(answer) if short else answer
 
@@ -396,7 +400,8 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         the original file, a re-encoded copy, or telegram: Telegram's copy, which it has usually compressed or
         converted. A note instead of a file says that there is only text. In a merged message, or one for an
         album upload, each picture has its own id with #n; the id without it gives the first that Telegram has and all
-        that never reached it.
+        that never reached it. The id of a message that was sent again gives every file of the new message, each with the
+        id you gave as moved_from.
         To download many files, set urls_only or give a list of ids: files then has only the descriptions, for a picture
         with width, height and md5 (that of the original in QQ) where they are known. The files are not read whole, so
         copy is backup for one from the backup server: it is the original if its own MD5 is md5. A call gives at most 50
