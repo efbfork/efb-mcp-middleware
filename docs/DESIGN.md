@@ -49,7 +49,8 @@ EFB 进程
 - **“我”**：`slave_member_uid`（合并消息里是子消息的 `author_uid`）按空格拆开，第二段是 `__self__` 就是“我”。
   `slave_member_uid` 的格式是 `<channel> <uid> <chat_uid>`。这条规则同时覆盖从 Telegram 发的和在手机上自己发的，
   已在生产库上核对过（近 30 天：Telegram 发出的行都带 `__self__`；对面一侧的行里 WeChat 1,118 条、QQ 243 条是手机上自己发的）。
-- **QQ 回显去重**：旧版 QQ 插件开了 `handle_own_messages` 时，会把 Telegram 发出的每条消息再报告一遍；新版不再报告 EFB 自己发出的。报告过的消息，同一个
+- **QQ 回显去重**：旧版 QQ 插件开了 `handle_own_messages` 时，会把 Telegram 发出的每条消息再报告一遍
+  （文件和视频除外，它们的报告 ID 不同）；新版不再报告 EFB 自己发出的这些消息。报告过的消息，同一个
   `slave_origin_uid` 和 `slave_message_id` 下，除了 `sent_to` 是 slave 的那行，还有一行 `sent_to` 是 ETM、成员是 `__self__` 的。
   后一行在所有列表、搜索和 `get_updates` 里丢掉，否则 `from=me` 会返回两遍。WeChat 没有这种情况。
 - **合并消息**：一条 Telegram 消息可能合并了 1 到 35 条源消息，明细在 `pickle['aggregate']`。只展开 `status=active`
