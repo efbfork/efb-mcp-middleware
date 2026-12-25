@@ -807,6 +807,31 @@ def test_a_sender_can_be_given_by_name(reader, monkeypatch):
         Reader(chats=[UNLISTED]).search_messages(from_="Zoe")
 
 
+@pytest.mark.parametrize(
+    ("chat", "uid"),
+    [
+        ("milkice.qq private_5", "private_5"),
+        ("milkice.qq private_5_1", "private_5_1"),
+        ("milkice.qq friend_5", "friend_5"),
+        ("blueset.wechat weixin", "weixin"),
+        ("blueset.wechat __invalid_1f-2e__", "__invalid_1f-2e__"),
+        (QQ, "member_5"),
+        (QQ, "anonymous_A/1==|匿名"),
+    ],
+)
+def test_a_uid_is_not_looked_up_as_a_name(reader, chat, uid):
+    """Of someone who has no name here: neither ETM's memory nor a merged message knows them."""
+    hit = add(chat, yesterday(12, 0), "hit", who=uid)
+    add(chat, yesterday(12, 1), "hit", who="__self__")
+    assert reader.get_messages(chat)["messages"][0]["from"]["uid"] == uid
+    for found in (
+        reader.get_messages(chat, from_=uid),
+        reader.search_messages(chat=chat, from_=uid),
+        reader.search_messages(from_=uid),
+    ):
+        assert [m["id"] for m in found["messages"]] == [hit]
+
+
 def test_an_id_from_another_chat_counts_as_its_time(reader):
     t = yesterday(12, 0)
     minute = datetime.timedelta(minutes=1)

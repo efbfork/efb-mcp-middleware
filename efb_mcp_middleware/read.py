@@ -89,7 +89,9 @@ CARDS = {
     "announcement": ("群公告", re.compile(r"[\[［]群公告[\]］]")),
 }
 WORDS = re.compile(r'(?<!\S)"([^"]+)"(?!\S)|(\S+)')  # of a query: a text in quotes is one, with its spaces
-UID = re.compile(r"[0-9]+|[0-9a-f]{8}|__\w+__")  # a member's in QQ, in WeChat, and one the framework gives, as SELF
+# A sender's uid: in QQ and QQ Zone, in WeChat, a reserved one, as SELF, and others in QQ: in a private chat, of a member
+# in old messages, of an anonymous member.
+UID = re.compile(r"[0-9]+|[0-9a-f]{8}|__\S+__|(?:private|friend|member)_[0-9_]+|anonymous_\S+")
 CLOCK = re.compile(r"\d{1,2}:\d{2}(?::\d{2})?")
 ISO_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")  # not "20261217": Python 3.11+ reads it as a date
 
@@ -913,6 +915,9 @@ class Reader:
         who = (who or "").strip()
         if not who or who in ("me", "others") or UID.fullmatch(who):
             return who or None
+        # In a private chat the other's uid is the chat's, which WeChat's own accounts have as a word: weixin.
+        if any(chat.partition(" ")[2] == who for chat in chats or self._logged()):
+            return who
         days = WINDOW if chats and len(chats) == 1 else RECENT
         # The text of a merged message has its authors' names as headings.
         merged = MsgLog.text.contains(who) & _pickled(b"aggregate")
