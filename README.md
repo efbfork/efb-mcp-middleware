@@ -23,7 +23,8 @@ locally; the optional [Cloudflare section](#public-https-cloudflare-access) puts
   `from` or `type` it also lists what one person wrote in all chats, or only pictures, files, uploads to QQ group albums
   or group announcements, without a query.
 - `from` takes the name of a member, or of the poster of a QQ Zone post, too. If it fits several people, the error lists
-  them with their uids.
+  them with their uids. `get_messages` with `from` looks back to the first message of the chat if it has to, for up to
+  10 seconds. If a page is not full but there may be more messages, `incomplete` says how far the call got.
 - Messages about QQ group albums have the [album, the upload and its pictures](#qq-group-albums) as fields, and an old
   id of a message that was sent again [leads to the new one](#messages-that-were-sent-again).
 - `reply_to` is the id of the message that a reply answers. For replies in QQ this needs ETM and the QQ plugin of

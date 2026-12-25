@@ -1287,6 +1287,60 @@ def test_paging_from_a_time_gives_each_part_on_its_side_once(reader, group, monk
     assert pages(cut_short, "until", text(border), since=text(early)) == between(early, border)[::-1]
 
 
+def assert_says_how_far(reader, page, words):
+    """A page that is not full and not the last names the time its cursor goes on from."""
+    place = page["cursor"].partition("@")[0]
+    time = reader.row(place).time if read.MESSAGE_ID.fullmatch(place) else reader._utc(place)
+    assert f"Only messages {words} {reader._out(time)} were searched" in page["incomplete"]
+
+
+@pytest.mark.parametrize("step", ["before", "after"])
+@pytest.mark.parametrize("where", [{"chat": QQ}, {"topic_group": "-1007"}])
+def test_a_sender_who_seldom_writes_is_found_in_one_call(reader, group, step, where):
+    day = datetime.timedelta(days=1)
+    start = now() - 300 * day
+    for n in range(60):
+        add(QQ, start + n * 5 * day, "others write often")
+    single = add(QQ, start + 100 * day, who="10009")
+    parts = [child(QQ, uid, uid, "part", start + 180 * day, uid) for uid in ("10001", "10009")]
+    theirs = [single, f"{aggregate(QQ, parts)}#2"]
+    edge = {} if step == "before" else {"after": (start - day).isoformat() + "Z"}
+
+    for sender, sent in (("10009", theirs), ("10008", [])):
+        page = reader.get_messages(**where, **edge, from_=sender)
+        assert [m["id"] for m in page["messages"]] == sent
+        assert not page["has_more"] and page["cursor"] is None and "incomplete" not in page
+
+    # When its time is up first, a page says how far it got, also if it is empty, and the next goes on from there.
+    ids, empty, page = [], 0, {"has_more": True, "cursor": edge.get("after")}
+    while page["has_more"]:
+        page = reader.get_messages(**where, **{step: page["cursor"]}, from_="10009", running=Short(12))
+        new = [m["id"] for m in page["messages"]]
+        ids = new + ids if step == "before" else ids + new
+        empty += not new
+        if page["has_more"]:
+            assert_says_how_far(reader, page, "back to" if step == "before" else "up to")
+    assert ids == theirs and empty > 1 and "incomplete" not in page
+    page = reader.get_messages(**where, **edge, from_="10009", running=Short(0))
+    assert page["messages"] == [] and page["has_more"] and "busy" in page["incomplete"]
+
+
+def test_a_page_ended_by_the_30_days_or_the_rows_says_how_far_it_got(reader, monkeypatch):
+    old = add(QQ, now() - datetime.timedelta(days=40), "old")
+    page = reader.get_messages(QQ)
+    assert page["messages"] == [] and page["has_more"]
+    assert_says_how_far(reader, page, "back to")
+    page = reader.get_messages(QQ, before=page["cursor"])
+    assert [m["id"] for m in page["messages"]] == [old] and not page["has_more"] and "incomplete" not in page
+
+    monkeypatch.setattr(read, "MAX_SCAN", 3)
+    mine = [add(QQ, now() - datetime.timedelta(hours=n), "mine", who="__self__") for n in range(1, 5)]
+    page = reader.get_messages(QQ, from_="others")
+    assert page["messages"] == [] and page["cursor"] == mine[2]
+    assert_says_how_far(reader, page, "back to")
+    assert [m["id"] for m in reader.get_messages(QQ, before=mine[2], from_="others")["messages"]] == [old]
+
+
 def test_list_chats_with_topics_and_chats_without_a_name(reader, group, monkeypatch):
     asked = []
 

@@ -379,21 +379,27 @@ def test_searches_that_read_much_take_turns_and_hold_up_no_other_call(bot, monke
     async def run():
         async with Client(server) as client, anyio.create_task_group() as group:
 
-            async def wait_for_a_turn(arguments):
-                waited.append(answer(await client.call_tool("search_messages", arguments)))
+            async def wait_for_a_turn(tool, arguments):
+                waited.append(answer(await client.call_tool(tool, arguments)))
 
             group.start_soon(client.call_tool, "search_messages", {"query": "first"})
             await anyio.to_thread.run_sync(running.wait, 5)
-            # As many as there are calls at once. One for a sender reads much in one chat too.
-            for arguments in ({"query": "hello"}, {"type": "text"}, {"from": "10001", "chat": QQ}):
-                group.start_soon(wait_for_a_turn, arguments)
+            # More than there are calls at once. One for a sender reads much in one chat too.
+            for tool, arguments in (
+                ("search_messages", {"query": "hello"}),
+                ("search_messages", {"type": "text"}),
+                ("search_messages", {"from": "10001", "chat": QQ}),
+                ("get_messages", {"from": "10001", "chat": QQ}),
+            ):
+                group.start_soon(wait_for_a_turn, tool, arguments)
             for arguments in ({}, {"from": "10001"}):
                 found = answer(await client.call_tool("search_messages", {"query": "hello", "chat": QQ, **arguments}))
                 assert [m["id"] for m in found["messages"]] == ["-1001.1"]
-            assert not (await client.call_tool("list_chats", {})).is_error
+            for tool, arguments in (("list_chats", {}), ("get_messages", {"chat": QQ})):
+                assert not (await client.call_tool(tool, arguments)).is_error
             assert not waited
             with anyio.fail_after(10):  # the time of a search runs while it waits
-                while len(waited) < 3:
+                while len(waited) < 4:
                     await anyio.sleep(0.05)
             go_on.set()
 
