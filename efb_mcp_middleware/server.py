@@ -240,7 +240,8 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         "efb",
         instructions="Chats bridged by EH Forwarder Bot (QQ, WeChat) into Telegram. Message ids are "
         "<telegram chat>.<telegram message>, with #n for one part of a merged message; pass ids and cursors "
-        f"back as given. Times without an offset are read in {reader.tz.key}, the zone of the times in results.",
+        f"back as given. Times without an offset are read in {reader.tz.key}, the zone of the times in results. The "
+        "description of get_messages explains the fields of a message.",
     )
 
     calls = threading.BoundedSemaphore(CONCURRENT_CALLS)
@@ -299,7 +300,9 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         query: str | None = None,
         type: str | None = None,
         active_since: Time | None = None,
-        limit: Annotated[int, Field(ge=1, le=500)] = 50,
+        limit: Annotated[
+            int, Field(ge=1, le=500, description="With more than 250, clients can cut off the answer")
+        ] = 50,
         topic_group: TopicGroup = None,
         source: Annotated[
             str | None,
@@ -333,19 +336,19 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         short: Short = False,
     ) -> dict:
         """Messages of a chat, or of all chats in a topic group, in time order: the newest, or those before/after a time
-        or message id (one from another chat counts as its time). While has_more, pass cursor as before (or as after, if
-        this call had after) for the next page; without it, there are no more. With from, a call looks as far back (or
-        on) as the chat goes, unless that takes too long. If a page is not full but there may be more, incomplete says
-        how far the call got. For a sender or a type in all chats, use search_messages. Here and in the other lists, a
-        text with media_status stands for a QQ picture whose download failed: with backup, get_media has a copy; with
-        failed, it looks for one and else says whether to ask again later. original_time, where set, is when a message
-        that came late was sent, or when a QQ Zone post, in a chat "qzone.mirror <QQ number>", was published; time, by
-        which all are listed and searched, is when a message reached Telegram. A card that shares a QQ Zone post has
-        shared_post, the message with that post, if it is in such a chat. reply_to is the message that a reply answers;
-        it is null if that one is not in the log, and for older replies in QQ, which only quote it at the start of their
-        text. A card about a QQ group album has event (upload or comment) and batch_id, the number of the upload in its
-        album; one about an upload also has album, declared_count if QQ states it, and pictures, the ids to give
-        get_media."""
+        or message id (one from another chat counts as its time). To follow chats, use get_updates; for a sender or a
+        type in all chats, use search_messages. While has_more, pass cursor as before (or as after, if this call had
+        after) for the next page; without it, there are no more. With from, a call looks as far back (or on) as the chat
+        goes, unless that takes too long. If a page is not full but there may be more, incomplete says how far the call
+        got. Here and in the other lists, a text with media_status stands for a QQ picture whose download failed: with
+        backup, get_media has a copy; with failed, it looks for one and else says whether to ask again later.
+        original_time, where set, is when a message that came late was sent, or when a QQ Zone post, in a chat
+        "qzone.mirror <QQ number>", was published; time, by which all are listed and searched, is when a message reached
+        Telegram. A card that shares a QQ Zone post has shared_post, the id of the message with that post, if it is in
+        such a chat. reply_to is the id of the message that a reply answers; it is null if that one is not in the log,
+        and for older replies in QQ, which only quote it at the start of their text. A card about a QQ group album has
+        event (upload or comment) and batch_id, the number of the upload in its album; one about an upload also has
+        album, declared_count if QQ states it, and pictures, the ids to give get_media."""
         running = Running()
         read = functools.partial(reader.get_messages, chat, before, after, from_, limit, topic_group, running)
         # Nearly every message fits others, so that reads no more than a call without from.
@@ -355,7 +358,13 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
     @tool
     async def search_messages(
         context: Context,
-        query: Annotated[str, Field(description='Words, or phrases in "quotes", that must all be in a message')] = "",
+        query: Annotated[
+            str,
+            Field(
+                description="Words, separated by spaces, that must all be in a message, in any order, also inside "
+                'longer words; a "phrase in quotes" counts as one word. No wildcards'
+            ),
+        ] = "",
         chat: TopicOrChat | None = None,
         from_: From = None,
         since: Time | None = None,
@@ -365,12 +374,12 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         type: Type = None,
         short: Short = False,
     ) -> dict:
-        """Messages containing all words of query (case ignored), newest first, between since and until: by default the
-        last 7 days. Of a range of more than 30 days only the last 30 are searched, and note says so. With chat,
-        topic_group, from or type, query can be left out. While has_more, call again with the same arguments, since as
-        this call returned it, and cursor as until for the next page. A search that takes too long is stopped, and
-        incomplete then says how far it got. Name the chat if you know it: searches over several chats, and those for a
-        sender or type without a query, wait for each other."""
+        """Messages whose text has all words of query (case ignored), newest first, between since and until: by default
+        the last 7 days. The sender's name is not searched; for that use from. Of a range of more than 30 days only the
+        last 30 are searched, and note says so. With chat, topic_group, from or type, query can be left out. While
+        has_more, call again with the same arguments, since as this call returned it, and cursor as until for the next
+        page. A search that takes too long is stopped, and incomplete then says how far it got. Name the chat if you
+        know it: searches over several chats, and those for a sender or type without a query, wait for each other."""
         running = Running()
         search = functools.partial(
             reader.search_messages, query, chat, from_, since, until, limit, topic_group, type, running
@@ -396,14 +405,14 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
 
     @tool
     def get_updates(
-        since: Annotated[str, Field(description="The cursor of the last call, or a time")],
+        since: Annotated[str, Field(description="The cursor of the last call, or a time; at most 30 days ago")],
         chats: list[TopicOrChat] | None = None,
         topic_group: TopicGroup = None,
         short: Short = False,
     ) -> dict:
-        """Messages that arrived after since, including parts added later to a merged message, in arrival order,
-        and the cursor for the next call. At most about 100 messages per call: while has_more, call again with the
-        cursor. A message shows up here a minute after it arrives."""
+        """To follow chats, all or those given: the messages that arrived after since, including parts added later to a
+        merged message, in arrival order, and the cursor to give as since next time. At most about 100 messages per
+        call: while has_more, call again with the cursor. A message shows up here a minute after it arrives."""
         answer = reader.get_updates(since, chats, topic_group)
         return as_table(answer) if short else answer
 
@@ -420,26 +429,24 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         ] = False,
     ) -> list | dict:
         """The picture of a photo, sticker, animation (its first frame) or picture file, shrunk to fit max_side; for
-        other kinds only a description. The description of any file has its size and a url of the file, to GET as it
-        is, for example with curl, or to give to the user to open. With a key in it, the url needs no header and works
-        for an hour; it is private, because it opens the file for anyone who has it. If it stops working, call again.
-        A file sent in QQ also has its filename. A large file takes time, one of 200 MB a minute or more: set no short
-        time limit, and use curl -f -C - -o <file>, which goes on where it stopped if you run it again after a cut, if
-        need be with a new url.
-        A QQ picture comes from a backup server if it is stored there, also one that never reached Telegram (the text
-        says its download failed). If there is no copy of that one, error says so and whether calling again later can
-        help; sent_later_as is the message in which the picture came later. copy says what the url of a picture gives:
-        the original file, a re-encoded copy, or telegram: Telegram's copy, which it has usually compressed or
-        converted. A note instead of a file says that there is only text. In a merged message, or one for an
+        other kinds only a description. The description of a file has its size and a url, to GET as it is, for example
+        with curl, or to give to the user to open. With a key in it, the url needs no header and works for an hour; it
+        is private, because it opens the file for anyone who has it. If it stops working, call again. A file sent in QQ
+        also has its filename. A large file takes time, one of 200 MB a minute or more: set no short time limit, and use
+        curl -f -C - -o <file>, which goes on where it stopped if run again, if need be with a new url.
+        A QQ picture comes from a backup server if it is there, also one that never reached Telegram. If there is no
+        copy of that one, error says so and whether to ask again later; sent_later_as is the message in which it came
+        later. copy says what the url of a picture gives: the original, a re-encoded copy, or telegram: Telegram's copy,
+        usually compressed or converted. A note instead of a file means only text. In a merged message, or one for an
         album upload, each picture has its own id with #n; the id without it gives the first that Telegram has and all
-        that never reached it. The id of a message that was sent again gives every file of the new message, each with the
-        id you gave as moved_from. A QQ Zone post, in a chat "qzone.mirror <QQ number>", is listed as text, but its
-        id gives all its pictures and videos (of more than 9 pictures QQ hands out only the first 9); copy is then
-        mirror: the file as it was saved from QQ Zone.
-        To download many files, set urls_only or give a list of ids: files then has only the descriptions, for a picture
-        with width, height and md5 (that of the original in QQ) where they are known. The files are not read whole, so
-        copy is backup for one from the backup server: it is the original if its own MD5 is md5. A call gives at most 50
-        files; call again with the ids in left for the others."""
+        that never reached it. The id of a message that was sent again gives every file of the new one, with the id you
+        gave as moved_from. A QQ Zone post, in a chat "qzone.mirror <QQ number>", is listed as text, but its id gives
+        all its pictures and videos (QQ hands out only the first 9 pictures); copy is then mirror: the file as saved
+        from QQ Zone.
+        For many files, set urls_only or give a list of ids: files then has only descriptions, for a picture with width,
+        height and md5 (that of the original in QQ) where known. The files are not read whole, so copy is backup for one
+        from the backup server: it is the original if its MD5 is md5. A call gives at most 50 files; call again with the
+        ids in left."""
         request = context.request_context.request
         key = request and request.scope.get("media_key")
         if urls_only or isinstance(message, list):
