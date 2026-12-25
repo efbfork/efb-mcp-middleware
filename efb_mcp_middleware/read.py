@@ -39,7 +39,9 @@ SEARCH_SLICE = datetime.timedelta(days=1)
 SEARCH_TIME = 10  # seconds a search may take, waiting included: forwarding needs the same database and processors
 NEAR = datetime.timedelta(minutes=10)  # locate by time without a chat looks this far either side
 # ETM keeps appending children to an aggregate while they arrive within its idle window, so an aggregate grows long
-# after its row's time (the longest seen spanned 1.8 h); get_updates re-reads rows this far behind its cursor.
+# after its row's time (the longest seen spanned 1.8 h); get_updates re-reads rows this far behind its cursor. A photo
+# that text was added to keeps the time it was saved, a little after its first children arrived. So where a time is
+# given to get_messages or search_messages, they read the rows this far beyond it too.
 AGGREGATE_SPAN = datetime.timedelta(hours=2)
 # A row is saved once Telegram confirms it, stamped with the time its first source arrived, so it can show up a little
 # after newer rows; get_updates returns only what arrived at least this long ago.
@@ -49,6 +51,7 @@ UPDATES_PAGE = 100  # messages one get_updates call returns, more only for messa
 LOOKBACK_MAX = 5000  # rows re-read behind the cursor per get_updates call
 TITLES_WAIT = 5  # seconds list_chats waits for the titles of topic groups, all together
 MESSAGE_ID = re.compile(r"(-?\d+\.\d+)(?:#(\d+))?")
+CURSOR = re.compile(r"([^@]+)@(?:(before|after):(.+))?")  # as _resume makes them
 TME_LINK = re.compile(r"(?:https?://)?t\.me/c/(\d+)/(?:\d+/)?(\d+)")
 TOPIC_LINK = re.compile(r"(?:https?://)?t\.me/c/(\d+)/(\d+)(?:/\d+)?/?")  # a topic, or a message in it
 # What is typed in Telegram ETM saves as it is, or, if it is formatted, as MarkdownV2: a backslash before every special
@@ -85,6 +88,17 @@ def _now() -> datetime.datetime:
 def _cursor(time: datetime.datetime) -> str:
     """A time to pass back, to the microsecond so that no row falls between two calls."""
     return time.replace(tzinfo=datetime.timezone.utc).isoformat()
+
+
+def _resume(place: str | datetime.datetime, border: datetime.datetime | None, later: bool) -> str:
+    """The cursor to go on from ``place``, a message id or a row's time. If the call was given a time, ``border``, its
+    next pages need it too: ``<place>@before:<border>``, or ``after`` if ``later``. Without one a message id stays as it
+    is, and a row's time gets an @, because a time alone is a border."""
+    if not isinstance(place, str):
+        place = _cursor(place)
+        if border is None:
+            return f"{place}@"
+    return f"{place}@{'after' if later else 'before'}:{_cursor(border)}" if border else place
 
 
 def member_uid(member: str | None) -> str | None:
@@ -327,7 +341,8 @@ class Reader:
             raise ValueError("Give a chat or a topic group")
         with connection_scope(database):
             chats = self._chats([chat] if chat else [], topic_group)
-            low, high = self._position(chats, after), self._position(chats, before)
+            low, high = self._position(chats, after, later=True), self._position(chats, before, later=False)
+            since, until = low and low[3], high and high[3]
             descending = after is None
             start, end = (high, low) if descending else (low, high)
             origin = start[0] if start else _now()
@@ -341,8 +356,13 @@ class Reader:
             found: list[dict] = []
 
             def take(row, *edges):
-                """Add the row's messages in scan order, only children past each (anchor row, n) edge."""
-                items = self._expand(row, names)
+                """Add the row's messages between the times given, in scan order, only children past each (anchor row, n)
+                edge."""
+                items = [
+                    item
+                    for item in self._expand(row, names)
+                    if (since is None or item[0] > since) and (until is None or item[0] < until)
+                ]
                 for edge, past_start in edges:
                     if edge and edge[1] == row.master_msg_id and edge[2]:
                         later = past_start != descending  # keep the children numbered above the anchor's
@@ -374,17 +394,17 @@ class Reader:
             end_beyond = end_children and end[0] > boundary
             if exhausted and len(found) <= limit and end_children and not end_beyond:
                 take(self.row(end[1]), (end, False))
-            cursor = None
+            cursor, border = None, until if descending else since
             if len(found) > limit:
-                cursor = found[limit - 1]["id"]
+                cursor = _resume(found[limit - 1]["id"], border, not descending)
             elif not exhausted:
-                cursor = last.master_msg_id
+                cursor = _resume(last.master_msg_id, border, not descending)
             else:
                 # The 30 days ran out short of a page: point past them if the chat has older (newer) rows.
                 past = MsgLog.time < boundary if descending else MsgLog.time > boundary
                 rest = MsgLog.select(MsgLog.master_msg_id).where(*clauses, past).limit(1)
                 if (descending or boundary < _now()) and ((end_beyond and end[2] > 1) or rest.exists()):
-                    cursor = _cursor(boundary)
+                    cursor = _resume(boundary, border, not descending)
         page = found[:limit]
         self._name(page, names)
         return {"messages": page[::-1] if descending else page, "has_more": cursor is not None, "cursor": cursor}
@@ -405,29 +425,34 @@ class Reader:
         found: list[dict] = []
 
         def take(row, below=None):
-            """Add the row's hits newest first, only the children numbered below ``below`` if given."""
+            """Add the row's hits between the times given, newest first, only the children numbered below ``below`` if
+            given."""
             # An aggregate's text keeps removed children: a hit counts only in an active child's own text.
-            for _, n, message in reversed(self._expand(row, names)):
-                if (below is None or n < below) and needle in message["text"].lower() and _matches(message, from_):
+            for received, n, message in reversed(self._expand(row, names)):
+                if received < start or border and received >= border or below is not None and n >= below:
+                    continue
+                if needle in message["text"].lower() and _matches(message, from_):
                     found.append(message)
 
         with connection_scope(database):
             chats = self._chats([chat] if chat else [], topic_group)
-            end, anchor, below = self._position(chats, until) or (_now(), None, None)
+            top, anchor, below, border = self._position(chats, until, later=False) or (_now(), None, None, None)
+            end = min(top, border) if border else top
             start = self._utc(since) if since else end - RECENT
             if end - start > WINDOW:
                 raise ValueError("Search at most 30 days at a time")
             clauses = [MsgLog.text.contains(query), _not_echo(), self._within(chats)]
-            if below and end >= start:
+            floor = start - AGGREGATE_SPAN  # rows from here on can have parts after start
+            if below:
                 take(self.row(anchor), below)
             # Within one chat the index gives the order, and a query stops at its LIMIT. Over several chats a query reads
             # every row of its time range, so go back in ranges that do not overlap, each read by one query.
             several = chats is None or len(chats) > 1
             reach = SLICE if several else WINDOW
-            edge = (end, anchor)  # everything from here on has been read
+            edge = (top, anchor)  # everything from here on has been read
             scanned, exhausted = 0, False
             while len(found) <= limit and scanned < MAX_SCAN and not exhausted:
-                low = max(start, edge[0] - reach)
+                low = max(floor, edge[0] - reach)
                 size = MAX_SCAN - scanned if several else BATCH
                 select = MsgLog.select().where(MsgLog.time >= low, _beyond(*edge, later=False), *clauses)
                 batch = running.rows(select.order_by(MsgLog.time.desc(), MsgLog.master_msg_id.desc()).limit(size))
@@ -438,20 +463,21 @@ class Reader:
                     take(row)
                 if len(batch) == size:
                     edge = (row.time, row.master_msg_id)
-                elif low > start:
+                elif low > floor:
                     edge, reach = (low, None), min(2 * reach, SEARCH_SLICE)
                 else:
                     exhausted = True
         self._name(found, names)
         cursor, incomplete = None, {}
         if len(found) > limit:
-            cursor = found[limit - 1]["id"]
+            cursor = _resume(found[limit - 1]["id"], border, later=False)
         elif not exhausted:
-            cursor = edge[1] or _cursor(edge[0])
-            if edge == (end, anchor):
+            cursor = _resume(edge[1] or edge[0], border, later=False)
+            if edge == (top, anchor):
                 why = "The database is busy, so no more messages were searched. In a few minutes, call again"
             else:
-                why = f"Only messages back to {self._out(edge[0])} were searched; older ones may match too. Call again"
+                back = self._out(min(edge[0], end))
+                why = f"Only messages back to {back} were searched; older ones may match too. Call again"
             less = "search less: name a chat or a topic_group, or give a later since."
             incomplete = {"incomplete": f"{why} with cursor as until, or {less}"}
         return {
@@ -620,19 +646,31 @@ class Reader:
     def row(self, row_id: str) -> MsgLog | None:
         return find_row(row_id, self._scope())
 
-    def _position(self, chats: list[str] | None, ref):
-        """A before/after value as (time, master_msg_id or None, n or None), or None. A message id must be of one of
-        ``chats`` if given, else of a readable chat."""
+    def _position(self, chats: list[str] | None, ref, later: bool):
+        """A before value (or after, if ``later``) as (time, master_msg_id or None, n or None, border or None), or None:
+        a place in the order of the rows, and the time each message itself must be before (after). A message id is only
+        a place; it must be of one of ``chats`` if given, else of a readable chat. For a time the place is
+        AGGREGATE_SPAN beyond it. A cursor can have both, but in the other direction than its call's it is only a
+        place."""
         if ref is None:
             return None
-        if MESSAGE_ID.fullmatch(ref.strip()):
+        ref, border = ref.strip(), None
+        cursor = CURSOR.fullmatch(ref)
+        if cursor:
+            ref = cursor[1]
+            if cursor[2] == ("after" if later else "before"):
+                border = self._utc(cursor[3])
+        if MESSAGE_ID.fullmatch(ref):
             row_id, n = parse_message_id(ref)
             row = self.row(row_id)
             if row is None or chats and row.slave_origin_uid not in chats:
                 place = f" in {chats[0]}" if chats and len(chats) == 1 else " in this topic group" if chats else ""
                 raise ValueError(f"No message {ref}{place}")
-            return row.time, row.master_msg_id, n
-        return self._utc(ref), None, None
+            return row.time, row.master_msg_id, n, border
+        time = self._utc(ref)
+        if cursor:
+            return time, None, None, border
+        return time - AGGREGATE_SPAN if later else time + AGGREGATE_SPAN, None, None, time
 
     def _by_slave_id(self, slave_id: str, chat) -> list[tuple[MsgLog, int | None]]:
         """Rows holding a slave message id: as a single row, or as an aggregate child (in msglogmember). The two are

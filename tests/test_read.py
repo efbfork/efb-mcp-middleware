@@ -2,6 +2,7 @@
 
 import contextlib
 import datetime
+import functools
 import itertools
 import pickle
 import tempfile
@@ -305,7 +306,8 @@ def test_search_over_several_chats_reads_no_row_twice(reader, monkeypatch, argum
     result = reader.search_messages(**arguments, since=start.isoformat() + "Z")
     assert result["messages"] == [] and not result["has_more"] and "incomplete" not in result
     assert all(low < high <= low + datetime.timedelta(days=1) for low, high in ranges)
-    assert [high for _, high in ranges[1:]] == [low for low, _ in ranges[:-1]] and ranges[-1][0] == start
+    assert [high for _, high in ranges[1:]] == [low for low, _ in ranges[:-1]]
+    assert ranges[-1][0] == start - datetime.timedelta(hours=2)  # a merged message begun there can have later parts
 
 
 class Short(Running):
@@ -608,6 +610,75 @@ def test_paging_a_topic_group_gives_each_message_once(reader, group, monkeypatch
             if not page["has_more"]:
                 break
         assert [m for page in (pages[::-1] if step == "before" else pages) for m in page] == sent
+
+
+@pytest.mark.parametrize("limit", [1, 2, 3, 50])
+def test_paging_from_a_time_gives_each_part_on_its_side_once(reader, group, monkeypatch, limit):
+    """Merged messages go on over the time given and over both ends of the 30 days that one call reads."""
+    monkeypatch.setattr(read, "BATCH", 2)
+    border = yesterday(12, 0)
+    month_ago = border + datetime.timedelta(hours=2, days=-30)
+    minute = datetime.timedelta(minutes=1)
+    received = {}
+
+    def merged(chat, at, *minutes, row_time=None):
+        parts = [child(chat, "10001", "张三", "hit", at + m * minute, f"{at}{m}") for m in minutes]
+        message = aggregate(chat, parts, row_time and add(chat, row_time))
+        received.update({f"{message}#{n}": part["received_time"] for n, part in enumerate(parts, 1)})
+        return message
+
+    def single(chat, at):
+        received[add(chat, at, "hit")] = at
+
+    merged(QQ, month_ago, -10, -5, 5, 10)
+    single(QQ, border - 180 * minute)
+    long = merged(QQ, border, -100, -90, -1, 1, 15)
+    merged(UNLISTED, border, -30, 2)
+    single(UNLISTED, border - 20 * minute)
+    single(QQ, border - minute)
+    # A photo that text was added to keeps the time it was saved, here after the first two parts had arrived.
+    merged(QQ, border, -0.5, -0.2, 3, row_time=border + minute / 2)
+    single(UNLISTED, border + 4 * minute)
+    merged(QQ, border, 5, 6)
+
+    def pages(tool, step, start, **kwargs):
+        ids, cursor = [], start
+        while True:
+            page = tool(topic_group=group, limit=limit, **{step: cursor}, **kwargs)
+            new = [m["id"] for m in page["messages"]]
+            ids = new + ids if step == "before" else ids + new
+            cursor = page["cursor"]
+            if not page["has_more"]:
+                return ids
+
+    def text(time):
+        return time.isoformat() + "Z"
+
+    def between(low, high):
+        return [message for message in received if low < received[message] < high]
+
+    first, last = min(received.values()) - minute, now()
+    assert pages(reader.get_messages, "before", None) == list(received)
+    assert pages(reader.get_messages, "before", text(border)) == between(first, border)
+    assert pages(reader.get_messages, "after", text(border)) == between(border, last)
+    assert pages(reader.get_messages, "after", text(month_ago)) == between(month_ago, last)
+    assert pages(reader.get_messages, "after", text(month_ago), before=text(border)) == between(month_ago, border)
+    assert pages(reader.get_messages, "after", text(border), before=f"{long}#5") == [f"{long}#4"]
+
+    # Turned round, the cursor of such a call leaves out nothing between its message and the time, as an id does not.
+    page = reader.get_messages(topic_group=group, before=text(border), limit=4)
+    rest = list(received)[list(received).index(page["messages"][0]["id"]) + 1 :]
+    assert pages(reader.get_messages, "after", page["cursor"]) == rest
+
+    search = functools.partial(reader.search_messages, "hit")
+    early = border - 95 * minute
+    assert pages(search, "until", None, since=text(border)) == between(border, last)[::-1]
+    assert pages(search, "until", text(border), since=text(early)) == between(early, border)[::-1]
+
+    def cut_short(**kwargs):
+        return search(running=Short(1), **kwargs)
+
+    assert pages(cut_short, "until", text(border), since=text(early)) == between(early, border)[::-1]
 
 
 def test_list_chats_with_topics_and_chats_without_a_name(reader, group, monkeypatch):
