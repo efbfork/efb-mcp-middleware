@@ -91,9 +91,6 @@ send_rate_per_minute: 5    # per chat
 echo_channels: []          # slave channels whose sent messages this plugin also posts to Telegram
 echo_prefix: "🤖 "         # put before the text of such a copy
 public_host: null          # a public name the bridge also accepts in Host, see "Public HTTPS"
-access_team: null          # Cloudflare Access team domain and app AUD tag: both set turns that login on
-access_aud: null
-access_emails: []          # if not empty, only these Access users are let in
 ```
 
 The agent can read everything in `chats`, private chats included; narrow it to the chats you mean. A slave that
@@ -283,8 +280,6 @@ curl --fail-with-body -o file 'https://<public host>/media/<message id>?key=<key
     curl -K - --fail-with-body -o file 'https://<public host>/media/<message id>'
   ```
 
-- A client let in by [Access as the OAuth server](#access-as-the-oauth-server) gets the `url` without a key, because the
-  bridge could not end such a link.
 - The `url` starts with `https://<public_host>` if that is set, else with the address in `listen`. For a unix socket it is
   `http://127.0.0.1:8766`: use `curl --unix-socket /path/to/efb-mcp.sock` on the EFB host, or the forward shown above.
 - The answer is 401 if the link has ended or was changed, 404 for a wrong id, a chat outside `chats` or a message without
@@ -441,24 +436,7 @@ second lock: the approval is safe without it, because it needs the code from the
    answer.
 
 To put a path back behind the login, remove its override. To undo everything, delete the tunnel route, the DNS record
-and the Access application, and remove `public_host` and any `access_` settings.
-
-### Access as the OAuth server
-
-Cloudflare can do the sign-in instead of the bridge. Follow steps 1 to 3 above, but turn on Managed OAuth for the
-application, leave `/mcp` behind the login, and also set `access_team` (for example `yourteam.cloudflareaccess.com`)
-and `access_aud` (the application's AUD tag), optionally `access_emails`. Keep the redirect allow-list in Managed OAuth
-to `https://claude.ai/api/mcp/auth_callback` and, for Claude Code, localhost. Do not enable it on an application that
-covers other hosts: one token would then be valid for all of them. Each path is one or the other: on a public path
-Access no longer signs requests, so this does not work there.
-
-The bridge then checks the signed `Cf-Access-Jwt-Assertion` header that Access adds to each request it lets through:
-RS256 signature against the team's keys (`https://<team>/cdn-cgi/access/certs`, cached for five minutes, fetched off
-the event loop), `iss`, `aud` and `exp`. A request without a valid one still needs a token or sign-in of the bridge, so
-the ssh relay keeps working unchanged. The bridge logs one INFO line per request it admits this way (the token's
-`email` and the HTTP method; never the token), so you can see who is calling. EFB's default logging drops INFO, so the
-bridge writes this one line to stderr itself (the journal under systemd); where INFO is already enabled (`--verbose`,
-or a logging config) EFB's own log carries it instead.
+and the Access application, and remove `public_host`.
 
 ## Disable and undo
 

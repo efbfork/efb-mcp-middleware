@@ -1,6 +1,5 @@
 """The MCP server: eight tools over Streamable HTTP, and the files of messages to download, on a local port or unix
-socket, behind the bearer tokens managed with /mcp, the tokens of clients signed in by OAuth or, if configured, a
-Cloudflare Access token."""
+socket, behind the bearer tokens managed with /mcp and the tokens of clients signed in by OAuth."""
 
 from __future__ import annotations
 
@@ -21,7 +20,6 @@ from urllib.parse import quote
 
 import anyio
 import anyio.to_thread
-import jwt
 import uvicorn
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -42,7 +40,6 @@ from .send import Sender, SendError
 from .tokens import Tokens
 
 log = logging.getLogger(__name__)
-access_log = logging.getLogger(f"{__package__}.access")
 
 # Requests must name this machine in Host (and Origin, if any), so that a web page cannot reach the port through a
 # DNS name it controls. An SSH tunnel's local end is one of these too.
@@ -521,36 +518,12 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
     return server
 
 
-def access_verifier(team: str, aud: str, emails: list[str]):
-    """A function telling whether a ``Cf-Access-Jwt-Assertion`` is a current Cloudflare Access token for the app ``aud``
-    of the team domain ``team`` (and, if ``emails`` is not empty, for one of those users). The signing keys come from
-    the team's JWKS, which PyJWT caches for five minutes; it fetches with blocking I/O, so call it in a thread. It
-    returns the token's claims if it is, else None."""
-    issuer = f"https://{team}"
-    keys = jwt.PyJWKClient(f"{issuer}/cdn-cgi/access/certs")
-    allowed = {email.lower() for email in emails}
-
-    def verify(assertion: str) -> dict | None:
-        try:
-            key = keys.get_signing_key_from_jwt(assertion)
-            claims = jwt.decode(
-                assertion, key, algorithms=["RS256"], audience=aud, issuer=issuer, options={"require": ["exp"]}
-            )
-        except jwt.PyJWTError:
-            return None
-        return claims if not allowed or str(claims.get("email", "")).lower() in allowed else None
-
-    return verify
-
-
-def http_app(
-    server: MCPServer, tokens: Tokens, public_host: str | None = None, verify_access=None, oauth: OAuth | None = None
-):
+def http_app(server: MCPServer, tokens: Tokens, public_host: str | None = None, oauth: OAuth | None = None):
     """The server's ASGI app, with /mcp and /media/<message id>; every HTTP request must carry
-    ``Authorization: Bearer <token>`` with a token that is one of ``tokens`` at that moment, or, if ``verify_access`` is
-    given, a ``Cf-Access-Jwt-Assertion`` it accepts, or, for one file, the key from get_media. ``public_host`` is a
-    further Host (and, over https, Origin) to allow, the name a reverse proxy or tunnel forwards. With ``oauth``, the
-    token of a client signed in there is accepted too, and its own paths, spelled exactly so, are open to everybody."""
+    ``Authorization: Bearer <token>`` with a token that is one of ``tokens`` at that moment, or, for one file, the key
+    from get_media. ``public_host`` is a further Host (and, over https, Origin) to allow, the name a reverse proxy or
+    tunnel forwards. With ``oauth``, the token of a client signed in there is accepted too, and its own paths, spelled
+    exactly so, are open to everybody."""
     hosts = [*LOCAL, public_host] if public_host else LOCAL
     origins = [f"http://{host}" for host in LOCAL] + ([f"https://{public_host}"] if public_host else [])
     security = TransportSecuritySettings(allowed_hosts=hosts, allowed_origins=origins)
@@ -562,12 +535,6 @@ def http_app(
     challenge = {"WWW-Authenticate": oauth.challenge if oauth else "Bearer"}
     hosts_check = TransportSecurityMiddleware(security)  # the SDK applies it to /mcp only
     links = Links(tokens, oauth)
-    if verify_access and not access_log.isEnabledFor(logging.INFO):
-        # EFB's default logging drops INFO: write the "Access user" line to stderr ourselves, only then, so that
-        # under --verbose or a logging config that enables it the line is not written twice.
-        access_log.setLevel(logging.INFO)
-        access_log.propagate = False
-        access_log.addHandler(logging.StreamHandler())
 
     async def guarded(scope, receive, send):
         if scope["type"] == "http" and scope["raw_path"] in open_paths:
@@ -575,22 +542,14 @@ def http_app(
             return await answer(scope, receive, send)
         if scope["type"] == "http":
             headers = dict(scope["headers"])
-            assertion = headers.get(b"cf-access-jwt-assertion", b"").decode("latin-1")
             scheme, _, token = headers.get(b"authorization", b"").partition(b" ")
             bearer = scheme.lower() == b"bearer"
             holder = (tokens.holder(token) or (oauth and oauth.holder(token))) if bearer else None
             if holder:
                 scope["media_key"] = functools.partial(links.key, holder)  # for get_media
-            allowed = holder or links.opens(scope)
-            claims = None
-            if not allowed and verify_access and assertion:
-                claims = await anyio.to_thread.run_sync(verify_access, assertion)
-                allowed = bool(claims)
-            if not allowed:
+            if not (holder or links.opens(scope)):
                 deny = PlainTextResponse("Unauthorized", 401, headers=challenge)
                 return await deny(scope, receive, send)
-            if claims:
-                access_log.info("Access user %s: %s", claims.get("email"), scope["method"])
             if refusal := await hosts_check.validate_request(Request(scope)):
                 return await refusal(scope, receive, send)
         await app(scope, receive, send)

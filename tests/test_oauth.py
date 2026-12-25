@@ -579,11 +579,15 @@ def test_a_wrong_setting_stops_only_the_sign_in(tmp_path, monkeypatch, caplog, w
     efb.servers[0].should_exit = True
 
 
-def test_the_setting_that_once_listed_the_addresses_does_no_harm(efb):
+def test_settings_that_are_no_longer_read_do_no_harm(efb):
     config = efb.folder / "config.yaml"
-    config.write_text(config.read_text() + "oauth_redirect_uris: 5\n")
+    old = "oauth_redirect_uris: 5\naccess_team: team.example.com\naccess_aud: tag\naccess_emails: [me@example.com]\n"
+    config.write_text(config.read_text() + old)
     restart(efb)
-    assert Client(efb).sign_in().status() == 200
+    client = Client(efb)
+    made_up = {"Cf-Access-Jwt-Assertion": "e30.e30.e30"}
+    assert client.http.post("/mcp", json={}, headers=made_up).status_code == 401
+    assert client.sign_in().status() == 200
 
 
 def test_an_unreadable_file_means_no_sign_ins(efb, caplog):

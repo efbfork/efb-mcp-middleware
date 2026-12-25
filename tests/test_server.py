@@ -28,9 +28,7 @@ from urllib.parse import unquote
 import anyio
 import httpx
 import httpx2
-import jwt
 import pytest
-from cryptography.hazmat.primitives.asymmetric import rsa
 from efb_telegram_master import queued_log
 from efb_telegram_master.aggregate import member_message
 from efb_telegram_master.db import MsgLog, MsgLogMember, SlaveChatInfo, TopicAssoc, database
@@ -51,7 +49,7 @@ from efb_mcp_middleware import media, qzone, read
 from efb_mcp_middleware.media import Media
 from efb_mcp_middleware.read import Reader
 from efb_mcp_middleware.send import Sender
-from efb_mcp_middleware.server import CONCURRENT_CALLS, access_verifier, build, http_app, serve
+from efb_mcp_middleware.server import CONCURRENT_CALLS, build, http_app, serve
 from efb_mcp_middleware.tokens import Tokens
 
 QQ = "milkice.qq group_1"
@@ -1266,13 +1264,14 @@ def test_http_needs_the_token_and_a_local_host(bot):
     try:
         wait_started(running)
         hello = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
-        assert httpx.post(url, json=hello).status_code == 401
-        assert httpx.post(url, json=hello, headers={"Authorization": "Bearer wrong"}).status_code == 401
+        access = {"Cf-Access-Jwt-Assertion": "e30.e30.e30"}  # made up
+        for headers in ({}, {"Authorization": "Bearer wrong"}, access, {"Authorization": "Bearer wrong", **access}):
+            assert httpx.post(url, json=hello, headers=headers).status_code == 401, headers
         headers = {"Authorization": f"Bearer {TOKEN}", "Host": "evil.example"}
         assert httpx.post(url, json=hello, headers=headers).status_code == 421
 
         async def over_http():
-            http = httpx2.AsyncClient(headers={"Authorization": f"Bearer {TOKEN}"})
+            http = httpx2.AsyncClient(headers={"Authorization": f"bearer {TOKEN}", **access})
             async with http, Client(streamable_http_client(url, http_client=http)) as client:
                 return {tool.name for tool in (await client.list_tools()).tools}
 
@@ -1466,163 +1465,6 @@ def test_a_large_file_is_sent_in_pieces_without_a_database_connection(bot, bridg
         tracemalloc.stop()
     assert received == size
     assert peak < 16 * 1024 * 1024
-
-
-TEAM, AUD, PUBLIC = "team.example.com", "aud-tag", "efb.example.org"
-
-
-@pytest.fixture
-def access(monkeypatch):
-    """Makes tokens as Cloudflare Access does; the team's JWKS is a stub that counts its fetches."""
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    fetched = []
-
-    def jwks(self):
-        fetched.append(self.uri)
-        return {"keys": [{**json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key())), "kid": "k1"}]}
-
-    monkeypatch.setattr(jwt.PyJWKClient, "fetch_data", jwks)
-
-    def make(signing=key, **claims):
-        claims = {"aud": [AUD], "iss": f"https://{TEAM}", "exp": time.time() + 60, **claims}
-        return jwt.encode({k: v for k, v in claims.items() if v is not None}, signing, "RS256", {"kid": "k1"})
-
-    make.fetched = fetched
-    return make
-
-
-def test_http_accepts_a_valid_access_token_besides_a_bearer_token(bot, access):
-    port = free_port()
-    app = http_app(server_for(bot), one_token(), PUBLIC, access_verifier(TEAM, AUD, []))
-    running = serve(app, f"127.0.0.1:{port}")
-    url = f"http://127.0.0.1:{port}/mcp"
-    try:
-        wait_started(running)
-
-        hello = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-03-26",
-                "capabilities": {},
-                "clientInfo": {"name": "t", "version": "1"},
-            },
-        }
-
-        def status(**headers):
-            headers["Accept"] = "application/json, text/event-stream"
-            return httpx.post(url, json=hello, headers=headers).status_code
-
-        def sent(token):
-            return {"Host": PUBLIC, "Cf-Access-Jwt-Assertion": token}
-
-        assert status(**sent(access())) == 200
-        assert status(**sent(access(aud=["other"]))) == 401
-        assert status(**sent(access(iss="https://other.example.com"))) == 401
-        assert status(**sent(access(exp=time.time() - 10))) == 401
-        assert status(**sent(access(exp=None))) == 401
-        forged = access(signing=rsa.generate_private_key(public_exponent=65537, key_size=2048))
-        assert status(**sent(forged)) == 401
-        assert status(**sent("not a token")) == 401
-        assert status(Host=PUBLIC) == 401
-        assert status(Authorization=f"Bearer {TOKEN}", Host=PUBLIC) != 401
-        assert status(Authorization=f"Bearer {TOKEN}", **sent("not a token")) == 200
-        assert status(Authorization=f"bearer {TOKEN}") == 200
-        assert status(Authorization=f"Bearer {TOKEN}", Host="evil.example") == 421
-        assert len(access.fetched) == 1  # the key set is cached, not fetched per request
-    finally:
-        running.should_exit = True
-
-
-def test_a_client_let_in_by_an_access_token_gets_the_url_without_a_key(bot, access):
-    port = free_port()
-    running = serve(http_app(server_for(bot), one_token(), PUBLIC, access_verifier(TEAM, AUD, [])), f"127.0.0.1:{port}")
-
-    async def get_media():
-        http = httpx2.AsyncClient(headers={"Cf-Access-Jwt-Assertion": access()})
-        async with http, Client(streamable_http_client(f"http://127.0.0.1:{port}/mcp", http_client=http)) as client:
-            return await client.call_tool("get_media", {"message": "-1001.3"})
-
-    try:
-        wait_started(running)
-        assert answer(anyio.run(get_media))["url"] == "http://127.0.0.1:8766/media/-1001.3"
-    finally:
-        running.should_exit = True
-
-
-@pytest.fixture(autouse=True)
-def access_log():
-    log = logging.getLogger("efb_mcp_middleware.access")
-    state = log.level, log.propagate, list(log.handlers)
-    yield log
-    log.setLevel(state[0])
-    log.propagate = state[1]
-    log.handlers[:] = state[2]
-
-
-def post_one_access_and_one_bearer_request(bot, access):
-    """Send one request with an Access token and one with the bearer; return the Access token."""
-    port = free_port()
-    running = serve(http_app(server_for(bot), one_token(), PUBLIC, access_verifier(TEAM, AUD, [])), f"127.0.0.1:{port}")
-    try:
-        wait_started(running)
-        url = f"http://127.0.0.1:{port}/mcp"
-        token = access(email="me@example.com")
-        hello = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-03-26",
-                "capabilities": {},
-                "clientInfo": {"name": "t", "version": "1"},
-            },
-        }
-        headers = {"Host": PUBLIC, "Accept": "application/json, text/event-stream"}
-        httpx.post(url, json=hello, headers={**headers, "Cf-Access-Jwt-Assertion": token})
-        httpx.post(url, json=hello, headers={**headers, "Authorization": f"Bearer {TOKEN}"})
-        return token
-    finally:
-        running.should_exit = True
-
-
-def test_a_request_admitted_by_an_access_token_is_logged_once_where_info_is_enabled(bot, access, access_log, caplog):
-    with caplog.at_level(logging.INFO):
-        token = post_one_access_and_one_bearer_request(bot, access)
-    assert [r.getMessage() for r in caplog.records if r.name == "efb_mcp_middleware.access"] == [
-        "Access user me@example.com: POST"
-    ]
-    assert token not in caplog.text
-    assert not access_log.handlers
-
-
-def test_that_line_reaches_stderr_under_efbs_default_logging(bot, access, access_log, capsys):
-    # Root logging is at WARNING, as EFB leaves it without --verbose, so INFO would otherwise be dropped.
-    token = post_one_access_and_one_bearer_request(bot, access)
-    err = capsys.readouterr().err
-    assert err.splitlines() == ["Access user me@example.com: POST"]
-    assert token not in err
-
-
-def test_access_tokens_are_ignored_unless_configured(bot, access):
-    port = free_port()
-    running = serve(http_app(server_for(bot), one_token()), f"127.0.0.1:{port}")
-    try:
-        wait_started(running)
-        url = f"http://127.0.0.1:{port}/mcp"
-        headers = {"Cf-Access-Jwt-Assertion": access()}
-        assert httpx.post(url, json={"jsonrpc": "2.0", "id": 1, "method": "ping"}, headers=headers).status_code == 401
-        assert not access.fetched
-    finally:
-        running.should_exit = True
-
-
-def test_access_tokens_can_be_limited_to_listed_users(access):
-    verify = access_verifier(TEAM, AUD, ["Me@Example.com"])
-    assert verify(access(email="me@example.com"))
-    assert not verify(access(email="other@example.com"))
-    assert not verify(access())
 
 
 def test_unix_socket_is_private_and_needs_the_token(bot, tmp_path):

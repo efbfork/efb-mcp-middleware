@@ -22,7 +22,7 @@ from .oauth import OAuth
 from .qzone import Saved
 from .read import Reader, parse_message_id
 from .send import Sender
-from .server import LOCAL, access_verifier, build, http_app, serve
+from .server import LOCAL, build, http_app, serve
 from .tokens import Command, Tokens, add_command
 
 __version__ = "0.1.0"
@@ -39,9 +39,6 @@ DEFAULTS = {
     "echo_channels": [],
     "echo_prefix": "🤖 ",
     "public_host": None,
-    "access_team": None,
-    "access_aud": None,
-    "access_emails": [],
 }
 
 
@@ -108,10 +105,6 @@ class McpBridgeMiddleware(Middleware):
             config["send_allowed_chats"], config["send_rate_per_minute"], config["echo_channels"], config["echo_prefix"]
         )
         listen = str(config["listen"])
-        team, aud = config["access_team"], config["access_aud"]
-        if bool(team) != bool(aud):
-            log.error("MCP bridge: access_team and access_aud must both be set; Cloudflare Access tokens are not used")
-        verify = access_verifier(team, aud, config["access_emails"]) if team and aud else None
         tokens = Tokens(utils.get_data_path(self.middleware_id) / "tokens.json")
         # The address the bridge is called by. A unix socket has none of its own: this is the one it gets through curl or
         # an ssh forward. Listening on every interface, the bridge still answers only to a loopback name.
@@ -135,6 +128,6 @@ class McpBridgeMiddleware(Middleware):
         sightings = tokens.path.parent.with_name("qqimg.fallback") / "queue.sqlite"
         media = Media(reader, url=url, backup=backup_server(), sightings=sightings, saved=saved_posts())
         server = build(reader, sender, media)
-        app = http_app(server, tokens, config["public_host"], verify, oauth)
+        app = http_app(server, tokens, config["public_host"], oauth)
         if serve(app, listen):
             log.info("MCP bridge: starting on %s", listen if listen.startswith("unix:") else f"http://{listen}/mcp")
