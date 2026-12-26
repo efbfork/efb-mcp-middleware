@@ -51,8 +51,6 @@ locally; the optional [Cloudflare section](#public-https-cloudflare-access) puts
 - Sending is off until you list chats in `send_allowed_chats`, and is limited per chat and minute.
 - Every message passes through the middleware unchanged.
 
-The reasons behind each rule are in [docs/DESIGN.md](docs/DESIGN.md).
-
 ## Requirements
 
 - Python 3.10 or newer, ehforwarderbot 2.1.1 or newer.
@@ -99,7 +97,8 @@ A message from the agent shows up in Telegram only if you list the chat's channe
 reports back the messages that EFB sent. WeChat does not, so list `blueset.wechat`. The QQ plugin does so only in older
 versions with `handle_own_messages` on. To find out, let the agent send to a QQ chat while `milkice.qq` is not listed.
 If nothing shows up in Telegram, list it. If the message shows up, leave it out, or messages can appear twice. Check
-again after you update the QQ plugin.
+again after you update the QQ plugin. If nothing shows up although the channel is listed, look at ETM's flag
+`your_message_on_slave`: with `mute`, ETM drops these messages.
 
 ## Enable
 
