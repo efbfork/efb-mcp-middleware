@@ -125,8 +125,7 @@ class McpBridgeMiddleware(Middleware):
             add_command(coordinator.master.bot_manager, Command(tokens, oauth, reader.tz, config["public_host"]))
         except Exception as error:  # noqa: BLE001 - ETM's internals; without them the bridge still serves the tokens it has
             log.error("MCP bridge: no /mcp command in Telegram: %s: %s", type(error).__name__, error)
-        sightings = tokens.path.parent.with_name("qqimg.fallback") / "queue.sqlite"
-        media = Media(reader, url=url, backup=backup_server(), sightings=sightings, saved=saved_posts())
+        media = Media(reader, url=url, backup=backup_server(), saved=saved_posts())
         server = build(reader, sender, media)
         app = http_app(server, tokens, config["public_host"], oauth)
         if serve(app, listen):

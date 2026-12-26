@@ -189,7 +189,7 @@ def test_a_link_to_a_picture_on_the_backup_server_opens_only_its_part(efb, tmp_p
         ):
             assert ask(efb, refused).status_code == 401, refused
         # The original of a photo in Telegram, by the MD5 that the same middleware noted.
-        sighted(config.with_name("queue.sqlite"), (PHOTO, images[QQ, "p1"]["md5"]))
+        sighted((PHOTO, images[QQ, "p1"]["md5"]))
         assert ask(efb, link(efb, token, PHOTO)).content == pictures[1]
 
 

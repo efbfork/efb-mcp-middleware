@@ -12,7 +12,6 @@ import os
 import pickle
 import shutil
 import socket
-import sqlite3
 import stat
 import subprocess
 import sys
@@ -238,32 +237,24 @@ def nas(tmp_path):
         yield types.SimpleNamespace(url=url, asked=asked, keep=functools.partial(keep, tmp_path / "nas", url))
 
 
-# The tables as the qqimg.fallback middleware makes them in its queue.sqlite.
-SIGHTINGS = """CREATE TABLE image_sighting (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, md5 TEXT NOT NULL, appid TEXT NOT NULL DEFAULT '',
-    fileid TEXT NOT NULL DEFAULT '', fileid_time INTEGER, chat_module_id TEXT NOT NULL DEFAULT '',
-    chat_uid TEXT NOT NULL DEFAULT '', msg_uid TEXT NOT NULL DEFAULT '', seen_at REAL NOT NULL,
-    UNIQUE(md5, fileid, chat_module_id, chat_uid, msg_uid));
-CREATE INDEX idx_sighting_msg ON image_sighting(chat_module_id, chat_uid, msg_uid);
-CREATE TABLE pending (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, hash TEXT NOT NULL, msg_uid TEXT NOT NULL, chat_module_id TEXT NOT NULL,
-    chat_uid TEXT NOT NULL, next_try_at REAL NOT NULL, UNIQUE(chat_module_id, chat_uid, msg_uid));"""
+# The tables as the qqimg.fallback middleware makes them in ETM's database.
+SIGHTINGS = (
+    """CREATE TABLE IF NOT EXISTS image_sighting (md5 TEXT NOT NULL, appid TEXT NOT NULL, fileid TEXT NOT NULL,
+    fileid_time BIGINT, chat_module_id TEXT NOT NULL, chat_uid TEXT NOT NULL, msg_uid TEXT NOT NULL, seen_at REAL NOT NULL,
+    PRIMARY KEY (chat_module_id, chat_uid, msg_uid, md5, fileid))""",
+    """CREATE TABLE IF NOT EXISTS image_pending (id INTEGER PRIMARY KEY, hash TEXT NOT NULL, msg_uid TEXT NOT NULL,
+    chat_module_id TEXT NOT NULL, chat_uid TEXT NOT NULL, next_try_at REAL NOT NULL,
+    UNIQUE(chat_module_id, chat_uid, msg_uid))""",
+)
 
 
-def sighted(path, *rows):
-    """Note pictures in the queue file at ``path``, made if it is not there: (message, MD5) or with a file id too."""
-    new = not path.exists()
-    with contextlib.closing(sqlite3.connect(path)) as queue, queue:
-        if new:
-            queue.executescript(SIGHTINGS)
-        for message, md5, *fileid in rows:
-            row = (md5, *(fileid or [""]), *QQ.split(" "), f"s{message}")
-            queue.execute(
-                "INSERT INTO image_sighting (md5, fileid, chat_module_id, chat_uid, msg_uid, seen_at)"
-                " VALUES (?, ?, ?, ?, ?, 0)",
-                row,
-            )
-    return path
+def sighted(*rows):
+    """Note pictures in the tables, made if they are not there: (message, MD5) or with a file id too."""
+    for table in SIGHTINGS:
+        database.execute_sql(table)
+    for message, md5, *fileid in rows:
+        row = (md5, *(fileid or [""]), *QQ.split(" "), f"s{message}")
+        database.execute_sql("INSERT INTO image_sighting VALUES (?, '', ?, NULL, ?, ?, ?, 0)", row)
 
 
 def call(server, name, arguments):
@@ -581,6 +572,7 @@ def test_get_media_gives_each_stored_picture_of_a_merged_message(bot, nas):
     children = [member(f"p{n}", status="removed" if n == 5 else "active") for n in range(1, 7)]
     images = {(QQ, "p2"): red, (QQ, "p3"): gone, (QQ, "p4"): {"md5": "never-kept"}, (QQ, "p5"): red, (QQ, "p6"): blue}
     add("-1001.7", "", 2, "Photo", "photo-id", "image/jpeg", {"aggregate": {"children": children}, "images": images})
+    sighted()  # nothing
     server = server_for(bot, nas.url)
 
     def get(message):
@@ -631,13 +623,10 @@ def test_a_picture_whose_download_failed_is_marked_and_get_media_says_what_becam
     MsgLog.update(slave_message_id="scame later.fill").where(MsgLog.master_msg_id == "-1001.8").execute()
     absent = {id: hashlib.md5(id.encode()).hexdigest() for id in ("tried", "given up", "several", "came later")}
     notes = [("found", nas.keep(copy)["md5"]), ("several", "ab" * 16), *absent.items()]
-    bridge.media.sightings = queue = sighted(tmp_path / "queue.sqlite", *notes)
+    sighted(*notes)
     next_try = datetime.datetime(2026, 12, 25, 13, 20, tzinfo=datetime.timezone.utc).timestamp()
-    with contextlib.closing(sqlite3.connect(queue)) as notes, notes:
-        row = ("hash", "stried", *QQ.split(" "), next_try)
-        notes.execute(
-            "INSERT INTO pending (hash, msg_uid, chat_module_id, chat_uid, next_try_at) VALUES (?,?,?,?,?)", row
-        )
+    row = ("hash", "stried", *QQ.split(" "), next_try)
+    database.execute_sql("INSERT INTO image_pending VALUES (NULL, ?, ?, ?, ?, ?)", row)
 
     listed = answer(call(bridge.server, "get_messages", {"chat": QQ}))["messages"]
     parts = {m["id"]: m for m in listed if m["id"].startswith("-1001.7#")}
@@ -678,9 +667,8 @@ def test_a_picture_whose_download_failed_is_marked_and_get_media_says_what_becam
         assert given(about["id"]) == [about]
     assert bridge.get("/media/-1001.7?part=5").status_code == bridge.get("/media/-1001.7?part=6").status_code == 404
     assert given("-1001.7")[4:] == without  # after the two with a copy
-    with contextlib.closing(sqlite3.connect(queue, isolation_level=None)) as writer:
-        writer.execute("BEGIN EXCLUSIVE")
-        assert "try again later" in given("-1001.7#2")[0]["error"]
+    database.execute_sql("DROP TABLE image_sighting")
+    assert "try again later" in given("-1001.7#2")[0]["error"]
 
 
 def test_get_media_tells_a_text_from_a_part_that_does_not_exist(bot):
@@ -819,7 +807,7 @@ def test_each_picture_of_a_merged_message_is_listed_and_given_by_its_own_id(bot,
     add("-1001.7", text, 2, "Photo", "red-id", "image/jpeg", {"aggregate": merged})
     original = png("blue", (300, 200))
     bridge.media.backup = nas.url
-    bridge.media.sightings = sighted(tmp_path / "queue.sqlite", ("-1001.7#6", nas.keep(original)["md5"]))
+    sighted(("-1001.7#6", nas.keep(original)["md5"]))
 
     def listed(message, tool="get_messages", **arguments):
         found = answer(call(bridge.server, tool, {"chat": QQ, **arguments}))["messages"]
@@ -988,8 +976,7 @@ def test_the_backup_servers_copy_of_a_qq_picture_goes_before_telegrams(bot, nas,
     add("-1001.10", "", 2, "Photo", "photo-id", "image/jpeg")
     MsgLog.update(slave_origin_uid="blueset.wechat group_1").where(MsgLog.master_msg_id == "-1001.10").execute()
     bridge.media.backup = nas.url
-    bridge.media.sightings = sighted(
-        tmp_path / "queue #1.sqlite",
+    sighted(
         ("-1001.2", kept[original]),
         ("-1001.2", kept[original], "file-id"),  # the same picture noted twice
         ("-1001.3", kept[original]),
@@ -1025,7 +1012,7 @@ def test_telegrams_copy_is_given_when_the_original_cannot_be_had(bot, nas, bridg
     monkeypatch.setattr(media, "BACKUP_WAIT", 0.5)
     telegrams = bot.files["photo-id"].read_bytes()
     kept = nas.keep(png("red"))["md5"]
-    bridge.media.sightings = queue = sighted(tmp_path / "queue.sqlite", ("-1001.2", kept))
+    sighted(("-1001.2", kept))
 
     def given(copy="telegram"):
         started = time.monotonic()
@@ -1042,21 +1029,12 @@ def test_telegrams_copy_is_given_when_the_original_cannot_be_had(bot, nas, bridg
     bridge.media.backup = nas.url
     assert answer(call(bridge.server, "get_media", {"message": "-1001.2"}))["copy"] == "original"
     asked = len(nas.asked)
-    with contextlib.closing(sqlite3.connect(queue, isolation_level=None)) as writer:
-        writer.execute("BEGIN EXCLUSIVE")
-        given()
-        writer.execute("ROLLBACK")
-        writer.execute("DROP INDEX idx_sighting_msg")  # reading the whole table would hold up its writer
-        given()
-        writer.execute("DROP TABLE image_sighting")
-        given()
-    bridge.media.sightings = tmp_path / "absent.sqlite"
+    database.execute_sql("DROP TABLE image_sighting")
     given()
-    assert not bridge.media.sightings.exists()
-    bridge.media.sightings = sighted(tmp_path / "other.sqlite", ("-1001.1", kept))
+    sighted(("-1001.1", kept))
     given()
     assert len(nas.asked) == asked
-    sighted(bridge.media.sightings, ("-1001.2", hashlib.md5(telegrams).hexdigest()))  # not on the server
+    sighted(("-1001.2", hashlib.md5(telegrams).hexdigest()))  # not on the server
     given("original")
     assert len(nas.asked) == asked + 2
 
@@ -1400,8 +1378,8 @@ def test_a_download_that_was_cut_goes_on_where_it_stopped(bot, bridge, nas, tele
 
 def test_a_picture_that_has_two_copies_is_never_put_together_from_both(bot, nas, bridge, tmp_path):
     original, telegrams = png("red", (300, 200)), bot.files["photo-id"].read_bytes()
-    bridge.media.backup, bridge.media.sightings = nas.url, tmp_path / "queue.sqlite"
-    sighted(bridge.media.sightings, ("-1001.2", nas.keep(original)["md5"]))
+    bridge.media.backup = nas.url
+    sighted(("-1001.2", nas.keep(original)["md5"]))
 
     def rest():
         got = bridge.get("/media/-1001.2", Range="bytes=5-")
@@ -1409,9 +1387,9 @@ def test_a_picture_that_has_two_copies_is_never_put_together_from_both(bot, nas,
         return got.status_code, got.content
 
     assert rest() == (200, original)
-    bridge.media.sightings.write_bytes(b"cannot be read")
+    database.execute_sql("DROP TABLE image_sighting")
     assert rest() == (200, telegrams)
-    bridge.media.sightings = None  # nothing is known of another copy
+    sighted()  # nothing is known of another copy
     assert bridge.get("/media/-1001.2", Range="bytes=5-").content == telegrams[5:]
 
 

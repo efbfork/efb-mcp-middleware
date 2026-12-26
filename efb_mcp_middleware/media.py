@@ -13,7 +13,6 @@ import mimetypes
 import os
 import pickle
 import re
-import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -23,7 +22,6 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from itertools import zip_longest
-from pathlib import Path
 from time import monotonic
 from typing import BinaryIO, NamedTuple
 from urllib.parse import urlsplit
@@ -35,6 +33,7 @@ from efb_telegram_master.db_runtime import connection_scope
 from efb_telegram_master.outbound import RequiredSenderUnavailableError
 from ehforwarderbot import coordinator
 from mcp.server.mcpserver.utilities.types import Image as ImageResult
+from peewee import Column, Table
 from PIL import Image, ImageOps, UnidentifiedImageError
 from telegram.error import BadRequest, InvalidToken
 
@@ -57,15 +56,12 @@ NOT_SAVED = "not saved: there is no copy of this file of the QQ Zone post; its m
 # slashes only the end is taken: somebody may save the file under it.
 SENT_FILE = re.compile(r"Sent a file\n(?:.*[/\\])?([^/\\\n]+)")
 
-# The MD5 of a QQ message's picture, in the table where the qqimg.fallback middleware notes each one it sees. That
-# middleware writes there while a message waits, and a read holds up its write, so without the index there is no read.
-SIGHTED = """SELECT DISTINCT md5 FROM image_sighting INDEXED BY idx_sighting_msg
-    WHERE chat_module_id = ? AND chat_uid = ? AND msg_uid = ? LIMIT 2"""
-# When that middleware next tries to get the picture of a QQ message whose download failed. It deletes the row once it
-# has sent the picture or given up. The three columns are the table's unique key.
-WAITING = "SELECT next_try_at FROM pending WHERE chat_module_id = ? AND chat_uid = ? AND msg_uid = ?"
-# Seconds to wait for these tables, and for the backup server, before Telegram's copy is given.
-TABLE_WAIT, BACKUP_WAIT = 0.5, 10
+# The tables of the qqimg.fallback middleware in ETM's database: the MD5 of each QQ message's picture that it sees, and
+# when it next tries to get one whose download failed. It deletes that row once it has sent the picture or given up. It
+# is another plugin that may not be there, so it is not imported.
+SIGHTED = Table("image_sighting", ("chat_module_id", "chat_uid", "msg_uid", "md5"))
+WAITING = Table("image_pending", ("chat_module_id", "chat_uid", "msg_uid", "next_try_at"))
+BACKUP_WAIT = 10  # seconds to wait for the backup server before Telegram's copy is given
 # A call that describes many files gives at most so many, which is as many as one message in Telegram can hold, and asks
 # Telegram and the backup server for so many at once. After so many seconds it starts no more.
 MAX_FILES, AT_ONCE, DESCRIBE_TIME = 50, 4, 30
@@ -114,8 +110,7 @@ class Download(NamedTuple):
 
 class Media:
     """``url`` is where agents reach the bridge, ``backup`` the base address of the backup server's pictures; without
-    it none is fetched. ``sightings`` is the SQLite file of the qqimg.fallback middleware, ``saved`` the folder with the
-    files of QQ Zone posts."""
+    it none is fetched. ``saved`` is the folder with the files of QQ Zone posts."""
 
     def __init__(
         self,
@@ -123,14 +118,12 @@ class Media:
         bot_manager=None,
         url: str = "http://127.0.0.1:8766",
         backup: str | None = None,
-        sightings: Path | None = None,
         saved: qzone.Saved | None = None,
     ):
         self.reader = reader
         self._bot_manager = bot_manager
         self.url = url
         self.backup = backup
-        self.sightings = sightings
         self.saved = saved
         self._one_query = threading.Lock()
 
@@ -375,34 +368,37 @@ class Media:
     def _sighted(self, chat: str, slave_id: str) -> dict:
         """The MD5 and the backup server's address of a QQ message's picture from the sightings, or {} if they have none.
         With several, nothing tells which of them this one is."""
-        found = self._noted(SIGHTED, chat, slave_id) if self.backup else []
+        found = self._noted(SIGHTED.md5, chat, slave_id) if self.backup else []
         if len(found) != 1:
             return {}
-        md5 = found[0][0]
+        md5 = found[0]
         return {"md5": md5, "url": f"{self.backup}/{md5[:2]}/{md5[2:4]}/{md5}"}
 
     def _outlook(self, chat: str, slave_id: str) -> str:
         """Whether a later call can give a QQ message's picture that is nowhere now."""
         try:
-            waiting = self._noted(WAITING, chat, slave_id)
+            waiting = self._noted(WAITING.next_try_at, chat, slave_id)
         except Unavailable:
             return "whether it is tried again cannot be looked up now"
         if not waiting:
             return "no further try is planned, so calling again is unlikely to help"
-        next_try = datetime.fromtimestamp(waiting[0][0], self.reader.tz).isoformat(timespec="seconds")
+        next_try = datetime.fromtimestamp(waiting[0], self.reader.tz).isoformat(timespec="seconds")
         return f"it is tried again, next at {next_try}: call again after that"
 
-    def _noted(self, query: str, chat: str, slave_id: str) -> list[tuple]:
-        """What the qqimg.fallback middleware has noted about a message; nothing for one that is not from QQ."""
+    def _noted(self, column: Column, chat: str, slave_id: str) -> list:
+        """What the qqimg.fallback middleware has noted about a message in a column of its tables, two different values
+        at most; nothing for one that is not from QQ."""
         channel, _, uid = chat.partition(" ")
-        if channel != "milkice.qq" or not self.sightings:
+        if channel != "milkice.qq":
             return []
+        table = column.source
+        of_message = (table.chat_module_id == channel, table.chat_uid == uid, table.msg_uid == slave_id)
         try:
-            file = f"{self.sightings.absolute().as_uri()}?mode=ro"
-            with contextlib.closing(sqlite3.connect(file, uri=True, timeout=TABLE_WAIT)) as table:
-                return table.execute(query, (channel, uid, slave_id)).fetchall()
-        except sqlite3.Error as error:
-            log.warning("MCP bridge: the notes about a picture cannot be read (%s)", error)
+            with self._one_query, connection_scope(database):
+                values = table.select(column).distinct().where(*of_message).limit(2).tuples().execute(database)
+                return [value for (value,) in values]
+        except Exception as error:  # noqa: BLE001 - also one from the pool, if no connection is free
+            log.warning("MCP bridge: the notes about a picture cannot be read (%s)", type(error).__name__)
             raise Unavailable("the notes about the picture cannot be read now; try again later", 503) from None
 
     def _from_backup(self, address: str, wait: float = 60) -> BinaryIO:
