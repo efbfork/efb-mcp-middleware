@@ -139,6 +139,8 @@ command to ETM's bot, in any chat. Only ETM's `admins` can use it, and it is not
 - `mcp.bridge/tokens.json` (mode 600) holds only the SHA-256 and date of each token. If it cannot be read, EFB starts
   as usual, the bridge logs an error and accepts no token, and the next `/mcp new` replaces the file.
 - `mcp.bridge/oauth.json` (mode 600) does the same for the signed-in clients, with the SHA-256 of their tokens.
+- `mcp.bridge/links.key` (mode 600) holds the key that signs the [download links](#download-files). Without the file,
+  the bridge makes a new key when EFB starts, and the links from before no longer work.
 
 ## Connect an agent
 
@@ -167,6 +169,9 @@ EOF
 ```
 
 Claude Code runs that command on every connection, so after a rotation you only replace the file and reconnect.
+
+A client that was connected before EFB restarted can go on without connecting again. If it then cancels a search, the
+search still runs until its time is up, about 10 seconds.
 
 Requests without a valid token or sign-in get 401 (a [download link](#download-files) needs neither); requests whose
 `Host` is not `127.0.0.1`, `localhost` or `[::1]` with a port (or `public_host`) get 421.
@@ -275,8 +280,9 @@ curl --fail-with-body -o file 'https://<public host>/media/<message id>?key=<key
   the rest could come from the other copy. curl then stops with error 33: delete the file and download it again.
 - A link opens that one file and nothing else, for an hour and as often as you like. After that, call `get_media` again.
 - Anyone who has the link can download the file during that hour, so do not post it or share a chat that contains it.
-- A link ends early when its token is rotated or revoked, when its sign-in ends, or when EFB restarts. A download that is
-  already running finishes. A client's renewal of its access token does not end its links.
+- A link ends early when its token is rotated or revoked, or when its sign-in ends. A download that is already running
+  finishes. A client's renewal of its access token does not end its links.
+- A restart of EFB cuts a running download but does not end the link, so the command above can go on with the same one.
 - `/media/<message id>` without a key works with the same header as `/mcp`, for as long as the token is valid:
 
   ```bash
