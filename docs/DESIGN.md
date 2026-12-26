@@ -49,7 +49,8 @@ EFB 进程
 - **“我”**：`slave_member_uid`（合并消息里是子消息的 `author_uid`）按空格拆开，第二段是 `__self__` 就是“我”。
   `slave_member_uid` 的格式是 `<channel> <uid> <chat_uid>`。这条规则同时覆盖从 Telegram 发的和在手机上自己发的，
   已在生产库上核对过（近 30 天：Telegram 发出的行都带 `__self__`；对面一侧的行里 WeChat 1,118 条、QQ 243 条是手机上自己发的）。
-- **QQ 回显去重**：QQ 一侧（go-cqhttp 的 `handle_own_messages`）会把 Telegram 发出的每条消息再报告一遍：同一个
+- **QQ 回显去重**：旧版 QQ 插件开了 `handle_own_messages` 时，会把 Telegram 发出的每条消息再报告一遍
+  （文件和视频除外，它们的报告 ID 不同）；新版不再报告 EFB 自己发出的这些消息。报告过的消息，同一个
   `slave_origin_uid` 和 `slave_message_id` 下，除了 `sent_to` 是 slave 的那行，还有一行 `sent_to` 是 ETM、成员是 `__self__` 的。
   后一行在所有列表、搜索和 `get_updates` 里丢掉，否则 `from=me` 会返回两遍。WeChat 没有这种情况。
 - **合并消息**：一条 Telegram 消息可能合并了 1 到 35 条源消息，明细在 `pickle['aggregate']`。只展开 `status=active`
@@ -359,8 +360,9 @@ ID 约定：
    ETM 会把它发到对应的 Topic 并写入 `msglog`，于是 Telegram 里能看到 Agent 替你发了什么，`locate` 和 `get_messages`
    也能查到。文字前加可配置的前缀（默认 `🤖 `）。
    - ETM 的 `your_message_on_slave` 如果设成 `mute`，回显会被丢掉。
-   - 有的 slave 会自己回显你发出的消息（例如 QQ），再由本插件回显就会出现两条。所以不用一个全局开关，而是用
-     `echo_channels`：只有列在里面的 slave channel，本插件才自己回显；默认为空。生产环境只需要写 `blueset.wechat`，QQ 自己会回显。
+   - 有的 slave 会自己回显 EFB 发出的消息，再由本插件回显就可能出现两条。所以不用一个全局开关，而是用
+     `echo_channels`：只有列在里面的 slave channel，本插件才自己回显；默认为空。微信不会自己回显，要写 `blueset.wechat`。
+     QQ 插件只有旧版开了 `handle_own_messages` 时会，那时不写 `milkice.qq`；其他情况（包括新版）都要写，否则 Telegram 里看不到发出的消息。
 
 限制：
 - `send_allowed_chats` 默认为空，也就是哪里都不能发；`["*"]` 表示全部允许。
