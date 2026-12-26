@@ -2,7 +2,7 @@
 
 It passes every message and status through unchanged. It starts an MCP server inside the EFB process, which reads
 ETM's message log and sends through EFB's coordinator, and answers the admins' /mcp command on ETM's bot, which manages
-who gets in: tokens, and clients signed in by OAuth. See docs/DESIGN.md.
+who gets in: tokens, and clients signed in by OAuth.
 """
 
 from __future__ import annotations
