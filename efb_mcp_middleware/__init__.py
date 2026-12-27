@@ -7,10 +7,8 @@ who gets in: tokens, and clients signed in by OAuth.
 
 from __future__ import annotations
 
-import json
 import logging
 import os
-from pathlib import Path
 
 from ehforwarderbot import coordinator, utils
 from ehforwarderbot.middleware import Middleware
@@ -20,7 +18,7 @@ from ruamel.yaml import YAML
 from .media import Media
 from .oauth import OAuth
 from .qzone import Saved
-from .read import Reader, parse_message_id
+from .read import Reader
 from .send import Sender
 from .server import LOCAL, build, http_app, serve
 from .tokens import Command, Tokens, add_command
@@ -80,17 +78,6 @@ def saved_posts() -> Saved | None:
         return None
 
 
-def moved_messages(path: Path) -> dict[str, str]:
-    """The ids of messages that were sent again, each with that of the new message, from the JSON object in ``path``; {}
-    without the file."""
-    try:
-        moved = json.loads(path.read_text()) if path.exists() else {}
-        return {parse_message_id(old)[0]: parse_message_id(new)[0] for old, new in moved.items()}
-    except Exception as error:  # noqa: BLE001 - EFB has to start; everything else works without it
-        log.error("MCP bridge: cannot read %s, so old ids in it are not found: %s", path, type(error).__name__)
-        return {}
-
-
 class McpBridgeMiddleware(Middleware):
     middleware_id = ModuleID("mcp.bridge")
     middleware_name = "MCP bridge"
@@ -99,8 +86,7 @@ class McpBridgeMiddleware(Middleware):
     def __init__(self, instance_id: InstanceID | None = None):
         super().__init__(instance_id)
         config, _ = load_config()
-        moved = moved_messages(utils.get_data_path(self.middleware_id) / "moved.json")
-        reader = Reader(config["timezone"], config["chats"], moved)
+        reader = Reader(config["timezone"], config["chats"])
         sender = Sender(
             config["send_allowed_chats"], config["send_rate_per_minute"], config["echo_channels"], config["echo_prefix"]
         )
@@ -125,8 +111,7 @@ class McpBridgeMiddleware(Middleware):
             add_command(coordinator.master.bot_manager, Command(tokens, oauth, reader.tz, config["public_host"]))
         except Exception as error:  # noqa: BLE001 - ETM's internals; without them the bridge still serves the tokens it has
             log.error("MCP bridge: no /mcp command in Telegram: %s: %s", type(error).__name__, error)
-        sightings = tokens.path.parent.with_name("qqimg.fallback") / "queue.sqlite"
-        media = Media(reader, url=url, backup=backup_server(), sightings=sightings, saved=saved_posts())
+        media = Media(reader, url=url, backup=backup_server(), saved=saved_posts())
         server = build(reader, sender, media)
         app = http_app(server, tokens, config["public_host"], oauth)
         if serve(app, listen):

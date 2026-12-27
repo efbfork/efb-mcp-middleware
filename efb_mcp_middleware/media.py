@@ -13,7 +13,6 @@ import mimetypes
 import os
 import pickle
 import re
-import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -21,9 +20,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
 from itertools import zip_longest
-from pathlib import Path
 from time import monotonic
 from typing import BinaryIO, NamedTuple
 from urllib.parse import urlsplit
@@ -35,11 +32,12 @@ from efb_telegram_master.db_runtime import connection_scope
 from efb_telegram_master.outbound import RequiredSenderUnavailableError
 from ehforwarderbot import coordinator
 from mcp.server.mcpserver.utilities.types import Image as ImageResult
+from peewee import Table
 from PIL import Image, ImageOps, UnidentifiedImageError
 from telegram.error import BadRequest, InvalidToken
 
 from . import qzone
-from .read import FAILED_PICTURE, Reader, moved_parts, other_pictures, parse_message_id, part_files
+from .read import FAILED_PICTURE, Reader, other_pictures, parse_message_id, part_files
 
 log = logging.getLogger(__name__)
 
@@ -57,15 +55,10 @@ NOT_SAVED = "not saved: there is no copy of this file of the QQ Zone post; its m
 # slashes only the end is taken: somebody may save the file under it.
 SENT_FILE = re.compile(r"Sent a file\n(?:.*[/\\])?([^/\\\n]+)")
 
-# The MD5 of a QQ message's picture, in the table where the qqimg.fallback middleware notes each one it sees. That
-# middleware writes there while a message waits, and a read holds up its write, so without the index there is no read.
-SIGHTED = """SELECT DISTINCT md5 FROM image_sighting INDEXED BY idx_sighting_msg
-    WHERE chat_module_id = ? AND chat_uid = ? AND msg_uid = ? LIMIT 2"""
-# When that middleware next tries to get the picture of a QQ message whose download failed. It deletes the row once it
-# has sent the picture or given up. The three columns are the table's unique key.
-WAITING = "SELECT next_try_at FROM pending WHERE chat_module_id = ? AND chat_uid = ? AND msg_uid = ?"
-# Seconds to wait for these tables, and for the backup server, before Telegram's copy is given.
-TABLE_WAIT, BACKUP_WAIT = 0.5, 10
+# The table of the qqimg.fallback middleware in ETM's database with the MD5 of each QQ message's picture that it sees. It
+# is another plugin that may not be there, so it is not imported.
+SIGHTED = Table("image_sighting", ("chat_module_id", "chat_uid", "msg_uid", "md5"))
+BACKUP_WAIT = 10  # seconds to wait for the backup server before Telegram's copy is given
 # A call that describes many files gives at most so many, which is as many as one message in Telegram can hold, and asks
 # Telegram and the backup server for so many at once. After so many seconds it starts no more.
 MAX_FILES, AT_ONCE, DESCRIBE_TIME = 50, 4, 30
@@ -99,7 +92,6 @@ class Parts(NamedTuple):
     pictures: dict[int, dict]
     ids: dict[int, tuple[str, str]]  # chat and slave message id of every part
     gone: set[int]  # recalled, or moved to a message of their own
-    moved: dict[int, str]  # the ids of the messages that the moved ones are in
     names: dict[int, str]  # the file names that are known
 
 
@@ -114,8 +106,7 @@ class Download(NamedTuple):
 
 class Media:
     """``url`` is where agents reach the bridge, ``backup`` the base address of the backup server's pictures; without
-    it none is fetched. ``sightings`` is the SQLite file of the qqimg.fallback middleware, ``saved`` the folder with the
-    files of QQ Zone posts."""
+    it none is fetched. ``saved`` is the folder with the files of QQ Zone posts."""
 
     def __init__(
         self,
@@ -123,15 +114,14 @@ class Media:
         bot_manager=None,
         url: str = "http://127.0.0.1:8766",
         backup: str | None = None,
-        sightings: Path | None = None,
         saved: qzone.Saved | None = None,
     ):
         self.reader = reader
         self._bot_manager = bot_manager
         self.url = url
         self.backup = backup
-        self.sightings = sightings
         self.saved = saved
+        # The parts of describe() together take one database connection, not one each.
         self._one_query = threading.Lock()
 
     @property
@@ -141,15 +131,12 @@ class Media:
     def get(self, message: str, max_side: int = 1024, key: Callable[[str], str] | None = None) -> list:
         """The message's picture shrunk to fit ``max_side`` and a description, or only the description, which has the
         size and download URL of a file; the same again for each picture that never reached Telegram, or why it cannot be
-        given. A merged message without #n gives the first of its files in Telegram; the id of a message that was sent
-        again gives all of the new one. The backup server's copy of a picture goes before Telegram's. ``key`` makes the
-        key with which the URL needs no header."""
-        row, parts, n, moved = self._asked(message, self._look_up)
-        files = sorted(parts.files)
+        given. A merged message without #n gives the first of its files in Telegram. The backup server's copy of a
+        picture goes before Telegram's. ``key`` makes the key with which the URL needs no header."""
+        row, parts, n = self._asked(message, self._look_up)
         missing = [i for i in parts.pictures if i not in parts.files]
-        numbers = [n] if n else [*(files if moved else files[:1]), *missing] or [0]  # 0: there is only text
-        message = row.master_msg_id if moved else message
-        return [item for i in numbers for item in self._given(moved, message, row, parts, i, max_side, key)]
+        numbers = [n] if n else [*sorted(parts.files)[:1], *missing] or [0]  # 0: there is only text
+        return [item for i in numbers for item in self._part(message, row, parts, i, max_side, key)]
 
     def describe(self, messages: list[str], key: Callable[[str], str] | None = None) -> dict:
         """The descriptions that get() gives, without the pictures and from no more than the start of each file: in
@@ -162,16 +149,15 @@ class Media:
                 work.append((message, None))
                 continue
             try:
-                row, parts, n, moved = self._asked(message, look_up)
+                row, parts, n = self._asked(message, look_up)
             except ValueError as error:
                 work.append((message, lambda about={"id": message, "error": str(error)}: [about]))
                 continue
-            message = row.master_msg_id if moved else message
             numbers = [n] if n else sorted({*parts.files, *parts.pictures}) or [0]
             for i in numbers:
                 one_of_several = n is None and i and (parts.merged or len(numbers) > 1)
                 part = f"{row.master_msg_id}#{i}" if one_of_several else message
-                work.append((part, functools.partial(self._given, moved, part, row, parts, i, None, key)))
+                work.append((part, functools.partial(self._part, part, row, parts, i, None, key)))
         end = monotonic() + DESCRIBE_TIME
         with ThreadPoolExecutor(AT_ONCE) as pool:
             jobs = [job for _, job in work[:MAX_FILES]]
@@ -185,30 +171,15 @@ class Media:
             saved = qzone.files(row) if row else []
         return None if row is None else (row, _parts(row, saved))
 
-    def _asked(self, message: str, look_up: Callable) -> tuple[MsgLog, Parts, int | None, dict]:
-        """The row of the message id ``message``, its parts, the number of the one asked for, if the id has one, and {}.
-        For what was sent again it is the row of the new message, with no number, and {"moved_from": ``message``}; an id
-        without #n is that only if nothing else in the message has a file or picture."""
+    def _asked(self, message: str, look_up: Callable) -> tuple[MsgLog, Parts, int | None]:
+        """The row of the message id ``message``, its parts, and the number of the one asked for, if the id has one."""
         row_id, n = parse_message_id(message)
         found = look_up(row_id)
-        new = self.reader.moved.get(row_id)
-        if found and not new:
-            parts = found[1]
-            if n:
-                new = parts.moved.get(n)
-            elif not {*parts.files, *parts.pictures} - parts.gone:
-                new = next(iter(parts.moved.values()), None)
-        if new and (again := look_up(new)):
-            return *again, None, {"moved_from": message}
         if found is None:
             raise ValueError(f"No message {message}")
         if n is not None and n not in found[1].ids:
             raise ValueError(f"No part #{n} in message {row_id}")
-        return *found, n, {}
-
-    def _given(self, moved: dict, *part) -> list:
-        """What _part() gives for ``part``, with ``moved`` in the description."""
-        return [{**item, **moved} if isinstance(item, dict) else item for item in self._part(*part)]
+        return *found, n
 
     def _part(self, message: str, row: MsgLog, parts: Parts, i: int, max_side: int | None, key) -> list:
         """Part ``i`` of the message asked for as ``message``: its picture, if it has one, and its description; without
@@ -217,7 +188,8 @@ class Media:
         if file is None and i in parts.pictures:
             return self._stored(message, row, parts, i, max_side, key)
         if file is None:
-            note = "this part is no longer in the message" if i in parts.gone else "only text, no picture or file"
+            gone = i in parts.gone or parts.gone == parts.ids.keys()  # without a number: when every part is gone
+            note = "this part is no longer in the message" if gone else "only text, no picture or file"
             return [{"id": message, "type": "Text", "mime": None, "note": note}]
         about = {"id": message, "type": file.media_type, "mime": file.mime}
         if name := parts.names.get(i):
@@ -271,10 +243,6 @@ class Media:
         if "saved" in image:
             return self._of_post(part, image["saved"], url, max_side)
         about = {"id": part, "type": "Photo", "mime": None}
-        with self._one_query:  # the parts of describe() together take one database connection, not one each
-            later = self.reader.sent_later(*parts.ids[i])
-        if later:
-            about["sent_later_as"] = later
         try:
             # The log has an address only for a picture that the server had; one from the sightings is a guess.
             wait = 60 if image and max_side else BACKUP_WAIT
@@ -287,13 +255,9 @@ class Media:
         except Exception as error:  # noqa: BLE001 - a failed download; the others still count
             if isinstance(error, Unavailable):
                 about["error"] = str(error)
-                if error.status == 404 and not later:
-                    about["error"] += f"; {self._outlook(*parts.ids[i])}"
             else:
                 log.warning("MCP bridge: stored picture of %s not available (%s)", part, type(error).__name__)
                 about["error"] = "the picture cannot be fetched from the backup server"
-            if later:
-                about["error"] = "not here: the picture came later, in the message sent_later_as"
             return [about]
         if magic.from_buffer(data, mime=True).startswith("video/"):  # an album can hold videos too
             about["type"] = "Video"
@@ -375,35 +339,21 @@ class Media:
     def _sighted(self, chat: str, slave_id: str) -> dict:
         """The MD5 and the backup server's address of a QQ message's picture from the sightings, or {} if they have none.
         With several, nothing tells which of them this one is."""
-        found = self._noted(SIGHTED, chat, slave_id) if self.backup else []
+        channel, _, uid = chat.partition(" ")
+        if channel != "milkice.qq" or not self.backup:
+            return {}
+        of_message = (SIGHTED.chat_module_id == channel, SIGHTED.chat_uid == uid, SIGHTED.msg_uid == slave_id)
+        query = SIGHTED.select(SIGHTED.md5).distinct().where(*of_message).limit(2)
+        try:
+            with self._one_query, connection_scope(database):
+                found = [md5 for (md5,) in query.tuples().execute(database)]
+        except Exception as error:  # noqa: BLE001 - also one from the pool, if no connection is free
+            log.warning("MCP bridge: the notes about a picture cannot be read (%s)", type(error).__name__)
+            raise Unavailable("the notes about the picture cannot be read now; try again later", 503) from None
         if len(found) != 1:
             return {}
-        md5 = found[0][0]
+        md5 = found[0]
         return {"md5": md5, "url": f"{self.backup}/{md5[:2]}/{md5[2:4]}/{md5}"}
-
-    def _outlook(self, chat: str, slave_id: str) -> str:
-        """Whether a later call can give a QQ message's picture that is nowhere now."""
-        try:
-            waiting = self._noted(WAITING, chat, slave_id)
-        except Unavailable:
-            return "whether it is tried again cannot be looked up now"
-        if not waiting:
-            return "no further try is planned, so calling again is unlikely to help"
-        next_try = datetime.fromtimestamp(waiting[0][0], self.reader.tz).isoformat(timespec="seconds")
-        return f"it is tried again, next at {next_try}: call again after that"
-
-    def _noted(self, query: str, chat: str, slave_id: str) -> list[tuple]:
-        """What the qqimg.fallback middleware has noted about a message; nothing for one that is not from QQ."""
-        channel, _, uid = chat.partition(" ")
-        if channel != "milkice.qq" or not self.sightings:
-            return []
-        try:
-            file = f"{self.sightings.absolute().as_uri()}?mode=ro"
-            with contextlib.closing(sqlite3.connect(file, uri=True, timeout=TABLE_WAIT)) as table:
-                return table.execute(query, (channel, uid, slave_id)).fetchall()
-        except sqlite3.Error as error:
-            log.warning("MCP bridge: the notes about a picture cannot be read (%s)", error)
-            raise Unavailable("the notes about the picture cannot be read now; try again later", 503) from None
 
     def _from_backup(self, address: str, wait: float = 60) -> BinaryIO:
         """The picture at the address the message log has for it, fetched only if it is one of the backup server's."""
@@ -502,7 +452,7 @@ def _parts(row, saved: list[list[str]]) -> Parts:
     pictures |= {i: images[key] for i, key in more.items()}
     pictures |= {i: {"saved": file} for i, file in enumerate(saved, 1)}
     ids |= dict.fromkeys(range(1, len(saved) + 1), ids[1])
-    return Parts(bool(aggregate), files, pictures, ids | more, gone, moved_parts(aggregate), names)
+    return Parts(bool(aggregate), files, pictures, ids | more, gone, names)
 
 
 def _kept(data: bytes, about: dict, url: str, max_side: int | None) -> list:

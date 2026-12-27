@@ -346,17 +346,16 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         """Messages of a chat, or of all chats in a topic group, in time order: the newest, or those before/after a time
         or message id (one from another chat counts as its time). To follow chats, use get_updates; for a sender or a
         type in all chats, use search_messages. While has_more, pass cursor as before (or as after, if this call had
-        after) for the next page; without it, there are no more. With from, a call looks as far back (or on) as the chat
-        goes, unless that takes too long. If a page is not full but there may be more, incomplete says how far the call
-        got. Here and in the other lists, a text with media_status stands for a QQ picture whose download failed: with
-        backup, get_media has a copy; with failed, it looks for one and else says whether to ask again later.
-        original_time, where set, is when a message that came late was sent, or when a QQ Zone post, in a chat
-        "qzone.mirror <QQ number>", was published; time, by which all are listed and searched, is when a message reached
-        Telegram. A card that shares a QQ Zone post has shared_post, the id of the message with that post, if it is in
-        such a chat. reply_to is the id of the message that a reply answers; it is null if that one is not in the log,
-        and for older replies in QQ, which only quote it at the start of their text. A card about a QQ group album has
-        event (upload or comment) and batch_id, the number of the upload in its album; one about an upload also has
-        album, declared_count if QQ states it, and pictures, the ids to give get_media."""
+        after) for the next page; without it, there are no more. A call covers at most 30 days, also with from. If a page
+        is not full but there may be more, incomplete says how far the call got. Here and in the other lists, a text
+        with media_status stands for a QQ picture whose download failed: with backup, get_media has a copy; with failed,
+        it looks for one. original_time, where set, is when a message that came late was sent, or when a QQ Zone post,
+        in a chat "qzone.mirror <QQ number>", was published; time, by which all are listed and searched, is when a
+        message reached Telegram. A card that shares a QQ Zone post has shared_post, the id of the message with that
+        post, if it is in such a chat. reply_to is the id of the message that a reply answers; it is null if that one is
+        not in the log, and for older replies in QQ, which only quote it at the start of their text. A card about a QQ
+        group album has event (upload or comment) and batch_id, the number of the upload in its album; one about an
+        upload also has album, declared_count if QQ states it, and pictures, the ids to give get_media."""
         running = Running()
         read = functools.partial(reader.get_messages, chat, before, after, from_, limit, topic_group, running)
         # Nearly every message fits others, so that reads no more than a call without from.
@@ -410,8 +409,7 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         short: Short = False,
     ) -> dict:
         """Find one message and return it with context messages either side. Several matches come back as
-        candidates to choose from. For the id of a message that was sent again as a new one, message is the new one
-        and moved_from the id you gave."""
+        candidates to choose from; if candidates is empty, nothing was found."""
         answer = reader.locate(ref, chat, context)
         return as_table(answer) if short else answer
 
@@ -447,14 +445,12 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         also has its filename. A large file takes time, one of 200 MB a minute or more: set no short time limit, and use
         curl -f -C - -o <file>, which goes on where it stopped if run again, if need be with a new url.
         A QQ picture comes from a backup server if it is there, also one that never reached Telegram. If there is no
-        copy of that one, error says so and whether to ask again later; sent_later_as is the message in which it came
-        later. copy says what the url of a picture gives: the original, a re-encoded copy, or telegram: Telegram's copy,
-        usually compressed or converted. A note instead of a file says why. In a merged message, or one for an
-        album upload, each picture has its own id with #n; the id without it gives the first that Telegram has and all
-        that never reached it. The id of a message that was sent again gives every file of the new one, with the id you
-        gave as moved_from. A QQ Zone post, in a chat "qzone.mirror <QQ number>", is listed as text, but its id gives
-        all its pictures and videos (QQ hands out only the first 9 pictures); copy is then mirror: the file as saved
-        from QQ Zone.
+        copy of that one, error says so. copy says what the url of a picture gives: the original, a re-encoded copy, or
+        telegram: Telegram's copy, usually compressed or converted. A note instead of a file says why. In a merged
+        message, or one for an album upload, each picture has its own id with #n; the id without it gives the first that
+        Telegram has and all that never reached it. A QQ Zone post, in a chat "qzone.mirror <QQ number>", is listed as
+        text, but its id gives all its pictures and videos (QQ hands out only the first 9 pictures); copy is then
+        mirror: the file as saved from QQ Zone.
         For many files, set urls_only or give a list of ids: files then has only descriptions, for a picture with width,
         height and md5 (that of the original in QQ) where known. The files are not read whole, so copy is backup for one
         from the backup server: it is the original if its MD5 is md5. A call gives at most 50 files; call again with the
