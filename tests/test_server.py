@@ -721,11 +721,14 @@ def test_an_upload_names_its_pictures_by_the_ids_that_get_media_takes(bot, nas, 
 def test_an_old_id_of_a_message_that_was_sent_again_gets_a_clear_answer(bot, bridge):
     old = member("old", status="redirected", text=UPLOAD) | {"replacement_master_msg_id": "-1001.8"}
     add("-1001.6", "", 4, misc={"aggregate": merged(old, member("a", text="words"))})
+    add("-1001.7", "", 3, misc={"aggregate": merged(old)})
     add("-1001.8", UPLOAD, 2, "Photo", "photo-id", "image/jpeg")
-    for id in ("-1001.6#1", "-1001.70"):  # a part that moved, and a message that is no longer in the log
+    # A part that moved, a message of which every part moved, and one that is no longer in the log.
+    for id in ("-1001.6#1", "-1001.7", "-1001.70"):
         assert answer(call(bridge.server, "locate", {"ref": id})) == {"candidates": []}
-    about = answer(call(bridge.server, "get_media", {"message": "-1001.6#1"}))
-    assert about["note"] == "this part is no longer in the message"
+    for id in ("-1001.6#1", "-1001.7"):
+        about = answer(call(bridge.server, "get_media", {"message": id}))
+        assert about["note"] == "this part is no longer in the message"
     result = call(bridge.server, "get_media", {"message": "-1001.70"})
     assert result.is_error and "No message -1001.70" in result.content[0].text
 

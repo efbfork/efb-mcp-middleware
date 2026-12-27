@@ -188,7 +188,8 @@ class Media:
         if file is None and i in parts.pictures:
             return self._stored(message, row, parts, i, max_side, key)
         if file is None:
-            note = "this part is no longer in the message" if i in parts.gone else "only text, no picture or file"
+            gone = i in parts.gone or parts.gone == parts.ids.keys()  # without a number: when every part is gone
+            note = "this part is no longer in the message" if gone else "only text, no picture or file"
             return [{"id": message, "type": "Text", "mime": None, "note": note}]
         about = {"id": message, "type": file.media_type, "mime": file.mime}
         if name := parts.names.get(i):
