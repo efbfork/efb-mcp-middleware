@@ -1329,7 +1329,7 @@ def assert_says_how_far(reader, page, words):
 
 @pytest.mark.parametrize("step", ["before", "after"])
 @pytest.mark.parametrize("where", [{"chat": QQ}, {"topic_group": "-1007"}])
-def test_a_sender_who_seldom_writes_is_found_in_one_call(reader, group, step, where):
+def test_a_sender_who_seldom_writes_is_found_by_going_on_from_the_cursor(reader, group, step, where):
     day = datetime.timedelta(days=1)
     start = now() - 300 * day
     for n in range(60):
@@ -1337,24 +1337,30 @@ def test_a_sender_who_seldom_writes_is_found_in_one_call(reader, group, step, wh
     single = add(QQ, start + 100 * day, who="10009")
     parts = [child(QQ, uid, uid, "part", start + 180 * day, uid) for uid in ("10001", "10009")]
     theirs = [single, f"{aggregate(QQ, parts)}#2"]
-    edge = {} if step == "before" else {"after": (start - day).isoformat() + "Z"}
+    edge, words = (None, "back to") if step == "before" else ((start - day).isoformat() + "Z", "up to")
+
+    def follow(sender, cursor):
+        """The ids on all pages from the cursor on, and how many pages there were."""
+        ids, pages, page = [], 0, {"has_more": True, "cursor": cursor}
+        while page["has_more"]:
+            page = reader.get_messages(**where, **{step: page["cursor"]}, from_=sender)
+            new = [m["id"] for m in page["messages"]]
+            ids, pages = new + ids if step == "before" else ids + new, pages + 1
+            if page["has_more"]:
+                assert_says_how_far(reader, page, words)
+        assert page["cursor"] is None and "incomplete" not in page
+        return ids, pages
 
     for sender, sent in (("10009", theirs), ("10008", [])):
-        page = reader.get_messages(**where, **edge, from_=sender)
-        assert [m["id"] for m in page["messages"]] == sent
-        assert not page["has_more"] and page["cursor"] is None and "incomplete" not in page
+        ids, pages = follow(sender, edge)
+        assert ids == sent and pages >= 10  # 300 days, of which a call reads at most 30
 
-    # When its time is up first, a page says how far it got, also if it is empty, and the next goes on from there.
-    ids, empty, page = [], 0, {"has_more": True, "cursor": edge.get("after")}
-    while page["has_more"]:
-        page = reader.get_messages(**where, **{step: page["cursor"]}, from_="10009", running=Short(12))
-        new = [m["id"] for m in page["messages"]]
-        ids = new + ids if step == "before" else ids + new
-        empty += not new
-        if page["has_more"]:
-            assert_says_how_far(reader, page, "back to" if step == "before" else "up to")
-    assert ids == theirs and empty > 1 and "incomplete" not in page
-    page = reader.get_messages(**where, **edge, from_="10009", running=Short(0))
+    # When its time is up before the 30 days are read, a page says how far it got, and the next goes on from there.
+    page = reader.get_messages(**where, **{step: edge}, from_="10009", running=Short(8))
+    assert page["messages"] == [] and page["has_more"]
+    assert_says_how_far(reader, page, words)
+    assert follow("10009", page["cursor"])[0] == theirs
+    page = reader.get_messages(**where, **{step: edge}, from_="10009", running=Short(0))
     assert page["messages"] == [] and page["has_more"] and "busy" in page["incomplete"]
 
 
@@ -1371,7 +1377,11 @@ def test_a_page_ended_by_the_30_days_or_the_rows_says_how_far_it_got(reader, mon
     page = reader.get_messages(QQ, from_="others")
     assert page["messages"] == [] and page["cursor"] == mine[2]
     assert_says_how_far(reader, page, "back to")
-    assert [m["id"] for m in reader.get_messages(QQ, before=mine[2], from_="others")["messages"]] == [old]
+    page = reader.get_messages(QQ, before=mine[2], from_="others")
+    assert page["messages"] == [] and page["has_more"]
+    assert_says_how_far(reader, page, "back to")
+    page = reader.get_messages(QQ, before=page["cursor"], from_="others")
+    assert [m["id"] for m in page["messages"]] == [old] and not page["has_more"]
 
 
 def test_list_chats_with_topics_and_chats_without_a_name(reader, group, monkeypatch):

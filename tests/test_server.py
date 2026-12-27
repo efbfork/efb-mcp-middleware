@@ -237,21 +237,15 @@ def nas(tmp_path):
         yield types.SimpleNamespace(url=url, asked=asked, keep=functools.partial(keep, tmp_path / "nas", url))
 
 
-# The tables as the qqimg.fallback middleware makes them in ETM's database.
-SIGHTINGS = (
-    """CREATE TABLE IF NOT EXISTS image_sighting (md5 TEXT NOT NULL, appid TEXT NOT NULL, fileid TEXT NOT NULL,
+# The table as the qqimg.fallback middleware makes it in ETM's database.
+SIGHTINGS = """CREATE TABLE IF NOT EXISTS image_sighting (md5 TEXT NOT NULL, appid TEXT NOT NULL, fileid TEXT NOT NULL,
     fileid_time BIGINT, chat_module_id TEXT NOT NULL, chat_uid TEXT NOT NULL, msg_uid TEXT NOT NULL, seen_at REAL NOT NULL,
-    PRIMARY KEY (chat_module_id, chat_uid, msg_uid, md5, fileid))""",
-    """CREATE TABLE IF NOT EXISTS image_pending (id INTEGER PRIMARY KEY, hash TEXT NOT NULL, msg_uid TEXT NOT NULL,
-    chat_module_id TEXT NOT NULL, chat_uid TEXT NOT NULL, next_try_at REAL NOT NULL,
-    UNIQUE(chat_module_id, chat_uid, msg_uid))""",
-)
+    PRIMARY KEY (chat_module_id, chat_uid, msg_uid, md5, fileid))"""
 
 
 def sighted(*rows):
-    """Note pictures in the tables, made if they are not there: (message, MD5) or with a file id too."""
-    for table in SIGHTINGS:
-        database.execute_sql(table)
+    """Note pictures in the table, made if it is not there: (message, MD5) or with a file id too."""
+    database.execute_sql(SIGHTINGS)
     for message, md5, *fileid in rows:
         row = (md5, *(fileid or [""]), *QQ.split(" "), f"s{message}")
         database.execute_sql("INSERT INTO image_sighting VALUES (?, '', ?, NULL, ?, ?, ?, 0)", row)
@@ -589,8 +583,7 @@ def test_get_media_gives_each_stored_picture_of_a_merged_message(bot, nas):
 
     size = bot.files["photo-id"].stat().st_size
     photo = {"type": "Photo", "mime": "image/jpeg", "size": size, "url": url, "copy": "telegram"}
-    not_stored = "not stored: the picture never reached Telegram and the backup server has no copy; "
-    not_stored += "no further try is planned, so calling again is unlikely to help"
+    not_stored = "not stored: the picture never reached Telegram and the backup server has no copy"
     failed, absent = about(3, gone["md5"], error=not_stored), about(4, "never-kept", error=not_stored)
     second, sixth = kept(2, red, "red", "original"), kept(6, blue, "blue", "re-encoded")
     every = ["green", {"id": "-1001.7", **photo}, "red", second, failed, absent, "blue", sixth]
@@ -608,8 +601,8 @@ def test_a_picture_whose_download_failed_is_marked_and_get_media_says_what_becam
     linked = (
         "[Image download failed locally, but receiving platform may still be able to load it]\nhttps://qq.example/1"
     )
-    texts = {"words": f"「Bob：{failed}」 what was it?", "found": failed, "recorded": failed, "tried": linked}
-    texts |= {"given up": failed, "unknown": failed, "several": failed, "came later": failed}
+    texts = {"words": f"「Bob：{failed}」 what was it?", "found": failed, "recorded": failed, "linked": linked}
+    texts |= {"unknown": failed, "several": failed}
     text, ranges = "", []
     for id, body in texts.items():
         start, text = len(text), f"{text}Bob: 06:31\n{body}"
@@ -620,17 +613,12 @@ def test_a_picture_whose_download_failed_is_marked_and_get_media_says_what_becam
     copy, record = png("red"), nas.keep(png("blue"))
     add("-1001.7", text, 3, misc={"aggregate": aggregate, "images": {(QQ, "srecorded"): record}})
     add("-1001.8", "", 1, "Photo", "photo-id", "image/jpeg")
-    MsgLog.update(slave_message_id="scame later.fill").where(MsgLog.master_msg_id == "-1001.8").execute()
-    absent = {id: hashlib.md5(id.encode()).hexdigest() for id in ("tried", "given up", "several", "came later")}
-    notes = [("found", nas.keep(copy)["md5"]), ("several", "ab" * 16), *absent.items()]
-    sighted(*notes)
-    next_try = datetime.datetime(2026, 12, 25, 13, 20, tzinfo=datetime.timezone.utc).timestamp()
-    row = ("hash", "stried", *QQ.split(" "), next_try)
-    database.execute_sql("INSERT INTO image_pending VALUES (NULL, ?, ?, ?, ?, ?)", row)
+    absent = "cd" * 16
+    sighted(("found", nas.keep(copy)["md5"]), ("linked", absent), ("several", "ab" * 16), ("several", absent))
 
     listed = answer(call(bridge.server, "get_messages", {"chat": QQ}))["messages"]
     parts = {m["id"]: m for m in listed if m["id"].startswith("-1001.7#")}
-    marks = [None, "failed", "backup", "failed", "failed", "failed", "failed", "failed"]
+    marks = [None, "failed", "backup", "failed", "failed", "failed"]
     assert [part.get("media_status") for part in parts.values()] == marks
     assert {(part["type"], part["media"]) for part in parts.values()} == {("text", False)}
     assert not any("media_status" in m for m in listed if m["id"] not in parts)
@@ -642,30 +630,17 @@ def test_a_picture_whose_download_failed_is_marked_and_get_media_says_what_becam
     assert (shown, about["copy"]) == ("red", "original") and "error" not in about
     assert bridge.get(about["url"].removeprefix(bridge.url)).content == copy
     assert given("-1001.7#3")[0] == "blue"
-    none = "not stored: the picture never reached Telegram and the backup server has no copy; "
-    unknown = "not found: the download of the picture failed and no copy of it is known; "
-    over = "no further try is planned, so calling again is unlikely to help"
-
-    def missing(n, error, **more):
-        return {"id": f"-1001.7#{n}", "type": "Photo", "mime": None, "error": error, **more}
-
+    none = "not stored: the picture never reached Telegram and the backup server has no copy"
+    unknown = "not found: the download of the picture failed and no copy of it is known"
+    part = {"type": "Photo", "mime": None}
     without = [
-        missing(
-            4, f"{none}it is tried again, next at 2026-12-25T21:20:00+08:00: call again after that", md5=absent["tried"]
-        ),
-        missing(5, none + over, md5=absent["given up"]),
-        missing(6, unknown + over),
-        missing(7, unknown + over),
-        missing(
-            8,
-            "not here: the picture came later, in the message sent_later_as",
-            md5=absent["came later"],
-            sent_later_as="-1001.8",
-        ),
+        {"id": "-1001.7#4", **part, "md5": absent, "error": none},
+        {"id": "-1001.7#5", **part, "error": unknown},
+        {"id": "-1001.7#6", **part, "error": unknown},
     ]
     for about in without:
         assert given(about["id"]) == [about]
-    assert bridge.get("/media/-1001.7?part=5").status_code == bridge.get("/media/-1001.7?part=6").status_code == 404
+    assert bridge.get("/media/-1001.7?part=4").status_code == bridge.get("/media/-1001.7?part=5").status_code == 404
     assert given("-1001.7")[4:] == without  # after the two with a copy
     database.execute_sql("DROP TABLE image_sighting")
     assert "try again later" in given("-1001.7#2")[0]["error"]
@@ -743,49 +718,16 @@ def test_an_upload_names_its_pictures_by_the_ids_that_get_media_takes(bot, nas, 
         assert [about["id"] for about in files if "url" in about] == ids
 
 
-@pytest.fixture
-def sent_again(bot, nas, bridge):
-    """Message -1001.8: an upload with two pictures in Telegram and one on the backup server, and what get_media gives of
-    it for an old id."""
-    bridge.media.backup = nas.url
-    photo = ("Image", "Photo", "photo-id", "image/jpeg")
-    parts = [member("new", text=UPLOAD), member("new_1", *photo), member("new_2", *photo)]
-    misc = {"aggregate": merged(*parts), "images": {(QQ, "new_3"): nas.keep(png("blue"))}}
-    add("-1001.8", "", 2, "Photo", "photo-id", "image/jpeg", misc)
-    return lambda old: [(f"-1001.8#{n}", old) for n in (2, 3, 4)]
-
-
-def followed(server, old):
-    """The ids and moved_from that locate, get_media and get_media with urls_only give for ``old``."""
-    located = answer(call(server, "locate", {"ref": old}))
-    shown = call(server, "get_media", {"message": old}).content
-    files = answer(call(server, "get_media", {"message": old, "urls_only": True}))["files"]
-    abouts = [json.loads(item.text) for item in shown if item.type == "text"]
-    given = [[(about["id"], about.get("moved_from")) for about in some] for some in (abouts, files)]
-    return (located["message"]["id"], located.get("moved_from")), *given
-
-
-def test_the_id_of_a_part_that_was_sent_again_leads_to_the_new_message(bot, bridge, sent_again):
+def test_an_old_id_of_a_message_that_was_sent_again_gets_a_clear_answer(bot, bridge):
     old = member("old", status="redirected", text=UPLOAD) | {"replacement_master_msg_id": "-1001.8"}
-    photo = member("photo", "Image", "Photo", "photo-id", "image/jpeg")
-    add("-1001.6", "", 4, "Photo", "photo-id", "image/jpeg", {"aggregate": merged(old, member("a", text="words"))})
-    for id in ("-1001.6", "-1001.6#1"):
-        assert followed(bridge.server, id) == (("-1001.8#1", id), sent_again(id), sent_again(id))
-    assert followed(bridge.server, "-1001.6#2") == (("-1001.6#2", None), *[[("-1001.6#2", None)]] * 2)
-    # What else is in the message keeps its place: its id without a number gives the picture that it still has.
-    add("-1001.7", "", 3, "Photo", "photo-id", "image/jpeg", {"aggregate": merged(photo, old)})
-    assert followed(bridge.server, "-1001.7") == (("-1001.7#1", None), *[[("-1001.7#1", None)]] * 2)
-    assert followed(bridge.server, "-1001.7#2") == (("-1001.8#1", "-1001.7#2"), *[sent_again("-1001.7#2")] * 2)
-
-
-def test_an_old_id_in_the_list_of_messages_sent_again_leads_to_the_new_message(bot, bridge, sent_again):
-    # The first is no longer in the log, the second still is, and the new message of the third is not.
-    bridge.reader.moved = {"-1001.70": "-1001.8", "-1001.2": "-1001.8", "-1001.4": "-1001.99"}
-    for id in ("-1001.70", "-1001.70#2", "-1001.2", "-1001.2#1"):
-        assert followed(bridge.server, id) == (("-1001.8#1", id), sent_again(id), sent_again(id))
-    assert followed(bridge.server, "-1001.4") == (("-1001.4", None), *[[("-1001.4", None)]] * 2)
-    located = answer(call(bridge.server, "locate", {"ref": "-1001.70", "short": True}))
-    assert located["moved_from"] == "-1001.70" and located["message"][-1]["pictures"][0] == "-1001.8#2"
+    add("-1001.6", "", 4, misc={"aggregate": merged(old, member("a", text="words"))})
+    add("-1001.8", UPLOAD, 2, "Photo", "photo-id", "image/jpeg")
+    for id in ("-1001.6#1", "-1001.70"):  # a part that moved, and a message that is no longer in the log
+        assert answer(call(bridge.server, "locate", {"ref": id})) == {"candidates": []}
+    about = answer(call(bridge.server, "get_media", {"message": "-1001.6#1"}))
+    assert about["note"] == "this part is no longer in the message"
+    result = call(bridge.server, "get_media", {"message": "-1001.70"})
+    assert result.is_error and "No message -1001.70" in result.content[0].text
 
 
 def test_each_picture_of_a_merged_message_is_listed_and_given_by_its_own_id(bot, nas, bridge, tmp_path):

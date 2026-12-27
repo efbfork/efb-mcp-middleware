@@ -35,7 +35,7 @@ MASTER = "blueset.telegram"
 SELF = "__self__"
 BATCH = 200  # rows per query
 MAX_SCAN = 2000  # rows one call reads at most
-WINDOW = datetime.timedelta(days=30)  # the longest time range one call reads, but get_messages with a sender goes on
+WINDOW = datetime.timedelta(days=30)  # the longest time range one call reads
 RECENT = datetime.timedelta(days=7)  # default range of search, list_chats activity and get_chat members
 SLICE = datetime.timedelta(hours=1)  # the first time range read when the rows of several chats are put in order
 # The longest time range one query over several chats reads. For one of weeks PostgreSQL may read the whole table instead
@@ -220,12 +220,6 @@ def answered_by(child: dict) -> tuple[str, str] | None:
     return (child["origin_uid"], answered) if answered else None
 
 
-def moved_parts(aggregate: dict | None) -> dict[int, str]:
-    """The parts of a merged message that were sent again in a message of their own, by number, each with its id."""
-    children = aggregate["children"] if aggregate else []
-    return {n: c["replacement_master_msg_id"] for n, c in enumerate(children, 1) if c["status"] == "redirected"}
-
-
 def other_pictures(images: dict, ids: dict[int, tuple[str, str]], gone: set[int]) -> dict[int, tuple[str, str]]:
     """The pictures in a row's ``images`` that have no part of their own, those of album uploads, as <id of the card>_<n>:
     their keys, numbered after the parts. ``ids`` has the keys of the parts; the pictures of one in ``gone`` are left
@@ -404,18 +398,9 @@ def _scan(clauses, edge, stop, later: bool, take, full, reach, longest=SEARCH_SL
 
 
 class Reader:
-    """``moved`` has the ids of messages that were sent again, each with that of the new one, for those of which the
-    message log does not tell it."""
-
-    def __init__(
-        self,
-        timezone: str = "Asia/Shanghai",
-        chats: list[str] | tuple[str, ...] = ("*",),
-        moved: dict[str, str] | None = None,
-    ):
+    def __init__(self, timezone: str = "Asia/Shanghai", chats: list[str] | tuple[str, ...] = ("*",)):
         self.tz = ZoneInfo(timezone)
         self.chats = list(chats)
-        self.moved = moved or {}
         self.titles: dict[str, str | None] = {}  # topic groups' titles; None: Telegram does not tell this bot
 
     # ---- tools
@@ -503,10 +488,9 @@ class Reader:
         """Messages of ``chat``, or of all chats with a topic in ``topic_group``, in time order: the newest ``limit``,
         or those before/after a time or message id. ``from_`` is "me", "others", a member's uid or name. While
         ``has_more``, pass ``cursor`` again as ``before`` (if this call had no ``after``) or as ``after`` to get the
-        next page. One call reads at most 30 days, or with ``from_`` on to the first (or latest) message there is, but
-        only as long as a search may take or until ``running`` is stopped. ``incomplete`` is there only if the page is
-        not full and there may be more, and says how far it got. ``note`` is there only if an argument was not taken as
-        it is."""
+        next page. One call reads at most 30 days, and with ``from_`` only as long as a search may take or until
+        ``running`` is stopped. ``incomplete`` is there only if the page is not full and there may be more, and says how
+        far it got. ``note`` is there only if an argument was not taken as it is."""
         names: dict = {}
         page = self._page(names, chat, before, after, from_, limit, topic_group, running)
         self._name(page["messages"], names, running)
@@ -531,12 +515,7 @@ class Reader:
             descending = after is None
             start, end = (high, low) if descending else (low, high)
             origin = start[0] if start else _now()
-            if not sender:
-                boundary = origin + (-WINDOW if descending else WINDOW)
-            elif descending:  # who may seldom write, so as far as there are rows
-                boundary = self._first(chats) or origin
-            else:
-                boundary = end[0] if end else _now()
+            boundary = origin + (-WINDOW if descending else WINDOW)
             clauses = [self._within(chats), _not_echo()]
             if end:
                 clauses.append(_beyond(end[0], end[1], later=descending))
@@ -589,7 +568,7 @@ class Reader:
                 cursor = _resume(found[limit - 1]["id"], border, not descending)
             elif not exhausted:
                 cursor = _resume(edge[1] or edge[0], border, not descending)
-            elif not sender:
+            else:
                 # The 30 days ran out short of a page: point past them if the chat has older (newer) rows.
                 past = MsgLog.time < boundary if descending else MsgLog.time > boundary
                 rest = MsgLog.select(MsgLog.master_msg_id).where(*clauses, past).limit(1)
@@ -721,23 +700,17 @@ class Reader:
     def locate(self, ref: str, chat=None, context=10) -> dict:
         """Find a message by Telegram link, master_msg_id (or its alt, optionally with #n), time, or slave message
         id (without ``chat``: of the last 30 days), and return it with ``context`` messages either side. Several matches in different chats come back as
-        ``candidates`` for the agent to choose from; nothing found is an empty ``candidates``. For the id of a message
-        that was sent again it is the new message, and ``moved_from`` has that id."""
+        ``candidates`` for the agent to choose from; nothing found is an empty ``candidates``."""
         if chat:
             chat = self._readable(chat)
         ref = ref.strip()
         link = TME_LINK.search(ref)
         if link:
             ref = f"-100{link[1]}.{link[2]}"
-        moved = {}
         with connection_scope(database):
             if MESSAGE_ID.fullmatch(ref):
                 row_id, n = parse_message_id(ref)
                 row = self.row(row_id)
-                aggregate = pickle.loads(bytes(row.pickle)).get("aggregate") if row and row.pickle else None
-                new = self.moved.get(row_id) or moved_parts(aggregate).get(n or 1)
-                if new and (again := self.row(new)):
-                    row, n, moved = again, None, {"moved_from": ref}
                 hits = [(row, n)] if row else []
             else:
                 try:
@@ -765,7 +738,7 @@ class Reader:
         after = self._page(names, message["chat"], after=message["id"], limit=context)["messages"]
         self._name([message, *before, *after], names)
         self._link([message, *before, *after])
-        return {**moved, "message": message, "before": before, "after": after}
+        return {"message": message, "before": before, "after": after}
 
     def get_updates(self, since: str, chats=None, topic_group=None) -> dict:
         """Messages that arrived after ``since`` (a cursor from an earlier call, or a time), including children
@@ -1028,13 +1001,6 @@ class Reader:
     def row(self, row_id: str) -> MsgLog | None:
         return find_row(row_id, self._scope())
 
-    def sent_later(self, chat: str, slave_id: str) -> str | None:
-        """The id of the message in which a picture came later whose download had failed in the message ``slave_id``: the
-        qqimg.fallback middleware sends it as <slave_id>.fill."""
-        with connection_scope(database):
-            hits = self._by_slave_id(f"{slave_id}.fill", chat)
-        return next((f"{row.master_msg_id}#{n}" if n else row.master_msg_id for row, n in hits), None)
-
     def _position(self, chats: list[str] | None, ref, later: bool, notes: list[str]):
         """A before value (or after, if ``later``) as (time, master_msg_id or None, n or None, border or None), or None:
         a place in the order of the rows, and the time each message itself must be before (after). A message id is only
@@ -1064,14 +1030,6 @@ class Reader:
             if cursor:
                 return time, None, None, border
         return time - AGGREGATE_SPAN if later else time + AGGREGATE_SPAN, None, None, time
-
-    @staticmethod
-    def _first(chats: list[str]) -> datetime.datetime | None:
-        """The time of the first row of ``chats``. This looks it up in the index for each chat; MIN over several would
-        read all their entries."""
-        each = ValuesList([(chat,) for chat in chats], alias="each")
-        first = MsgLog.select(fn.MIN(MsgLog.time)).where(MsgLog.slave_origin_uid == each.c.column1)
-        return MsgLog.time.python_value(Select([each], [fn.MIN(first)]).bind(database).scalar())
 
     def _how_far(self, edge: tuple, begin: tuple, border: datetime.datetime | None, later: bool) -> str:
         """The start of ``incomplete``, for a call that read from the place ``begin`` to ``edge`` for messages before
