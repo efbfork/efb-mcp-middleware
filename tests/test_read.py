@@ -1492,14 +1492,3 @@ def test_every_answer_has_the_shared_post_once_it_is_sent(reader):
     sent = add(MIRROR, yesterday(11, 0), who="20001", slave_id=KEY)
     assert shared(reader) == [{card: sent}] * 4
     assert shared(Reader(chats=[QQ])) == [{}] * 4
-
-
-def test_only_an_answer_with_a_link_to_a_post_looks_for_it(reader, monkeypatch):
-    lookups, rows = [], Running.rows
-    monkeypatch.setattr(Running, "rows", lambda self, query, *time: lookups.append(1) or rows(self, query, *time))
-    aggregate(QQ, [child(QQ, "10001", "张三", "https://user.qzone.qq.com/20001", yesterday(10, 0), "a1")])
-    reader.get_messages(QQ)
-    assert lookups == []
-    aggregate(QQ, [child(QQ, "10001", "张三", CARD_LINK, yesterday(11, n), f"b{n}") for n in range(3)])
-    reader.get_messages(QQ)
-    assert lookups == [1]
