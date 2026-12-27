@@ -1,8 +1,11 @@
 """The link from get_media that opens one file without a header, over HTTP to the bridge as EFB starts it."""
 
+import datetime
 import json
 import logging
 import re
+import stat
+import time
 import types
 
 import anyio
@@ -17,10 +20,10 @@ from test_oauth import HOST, URL, browser, restart
 from test_oauth import Client as OAuthClient
 from test_oauth import efb as efb  # noqa: PLC0414 - a fixture, as are the next two
 from test_oauth import later as later  # noqa: PLC0414
-from test_server import MIRROR_LOGIN, QQ, add, file_server, keep, member, png, sighted, zone_picture, zone_post
+from test_server import MIRROR_LOGIN, QQ, TOOLS, add, file_server, keep, member, png, sighted, zone_picture, zone_post
 from test_server import bot as bot  # noqa: PLC0414
 
-from efb_mcp_middleware import qzone, server
+from efb_mcp_middleware import qzone, read, server
 
 DOCUMENT, PHOTO = "-1001.3", "-1001.2"
 
@@ -55,7 +58,7 @@ def link(efb, token, message=DOCUMENT):
 
 
 def shared_session(efb, token):
-    """A function that calls get_media for the document in one session opened with ``token``, and gives the link."""
+    """A function that calls a tool in one session opened with ``token``, and gives the result."""
     http, session = browser(efb), {"Accept": "application/json, text/event-stream"}
 
     def post(token, method, **message):
@@ -66,12 +69,17 @@ def shared_session(efb, token):
     session["Mcp-Session-Id"] = post(token, "initialize", id=1, params=client).headers["mcp-session-id"]
     post(token, "notifications/initialized")
 
-    def link(token):
-        got = post(token, "tools/call", id=2, params={"name": "get_media", "arguments": {"message": DOCUMENT}})
-        answer = json.loads(re.search(r"^data: (\{.*)$", got.text, re.MULTILINE)[1])
-        return json.loads(answer["result"]["content"][0]["text"])["url"].removeprefix(URL)
+    def use(token, tool, **arguments):
+        got = post(token, "tools/call", id=2, params={"name": tool, "arguments": arguments})
+        return json.loads(re.search(r"^data: (\{.*)$", got.text, re.MULTILINE)[1])["result"]
 
-    return link
+    return use
+
+
+def link_in(session, token):
+    """The path and query of the URL that get_media gives for the document in a shared_session."""
+    answer = session(token, "get_media", message=DOCUMENT)
+    return json.loads(answer["content"][0]["text"])["url"].removeprefix(URL)
 
 
 def ask(efb, target, method="GET", **headers):
@@ -201,6 +209,55 @@ def test_a_link_lasts_an_hour(efb, later):
     assert not works(efb, target)
 
 
+@pytest.mark.parametrize("signed_in", [False, True])
+def test_a_link_and_a_download_go_on_after_a_restart(efb, files, later, signed_in):
+    token = OAuthClient(efb).sign_in().tokens["access_token"] if signed_in else efb.token("/mcp new")
+    target, content = link(efb, token), files["doc-id"].read_bytes()
+    begun = ask(efb, target, Range="bytes=0-99").content
+    restart(efb)
+    rest = ask(efb, target, Range="bytes=100-")
+    assert (rest.status_code, begun + rest.content) == (206, content)
+    whole = ask(efb, target)
+    assert (whole.status_code, whole.content) == (200, content)
+    changed = target[:-1] + ("0" if target[-1] != "0" else "1")
+    assert not works(efb, changed) and not works(efb, target.replace(DOCUMENT, PHOTO))
+    later(server.LINK_LIFE + 1)
+    assert not works(efb, target)
+
+
+@pytest.mark.parametrize("content", [None, b"", b"cut off"])
+def test_what_signs_the_links_is_made_anew_if_it_is_not_whole_and_only_its_owner_reads_it(efb, content):
+    kept = efb.folder / "links.key"
+    target, before = link(efb, efb.token("/mcp new")), kept.read_bytes()
+    kept.unlink() if content is None else kept.write_bytes(content)
+    restart(efb)
+    assert not works(efb, target)
+    assert len(kept.read_bytes()) == len(before) and kept.read_bytes() != before
+    assert stat.S_IMODE(kept.stat().st_mode) == 0o600
+
+
+def test_every_tool_answers_in_a_session_from_before_a_restart(efb, monkeypatch):
+    token, now, now_utc = efb.token("/mcp new"), time.time(), read._now()
+    monkeypatch.setattr(time, "time", lambda: now)  # some answers hold the time, and so do the links
+    monkeypatch.setattr(read, "_now", lambda: now_utc)
+    session = shared_session(efb, token)
+    calls = {
+        "list_chats": {},
+        "get_chat": {"chat": QQ},
+        "get_messages": {"chat": QQ},
+        "search_messages": {"query": "hello"},
+        "locate": {"ref": DOCUMENT},
+        "get_updates": {"since": f"{now_utc - datetime.timedelta(days=2):%Y-%m-%d}"},
+        "get_media": {"message": PHOTO},
+        "send_message": {"chat": QQ, "text": "x"},
+    }
+    assert set(calls) == TOOLS
+    before = {tool: session(token, tool, **arguments) for tool, arguments in calls.items()}
+    assert [tool for tool in calls if before[tool]["isError"]] == ["send_message"]  # not allowed in this configuration
+    restart(efb)
+    assert {tool: session(token, tool, **arguments) for tool, arguments in calls.items()} == before
+
+
 def test_a_link_ends_with_the_token_or_sign_in_it_came_from(efb):
     first, second = efb.token("/mcp new"), efb.token("/mcp new")
     client, leaving = OAuthClient(efb).sign_in(), OAuthClient(efb).sign_in()
@@ -220,16 +277,14 @@ def test_a_link_ends_with_the_token_or_sign_in_it_came_from(efb):
     assert working() == [False, False, True, False]
     efb.say("/mcp off 3")
     assert working() == [False, False, False, False]
-    links = [link(efb, renewed)]
-    assert working() == [True]
     restart(efb)
-    assert working() == [False] and works(efb, link(efb, renewed))
+    assert working() == [False, False, False, False] and works(efb, link(efb, renewed))
 
 
 def test_two_credentials_in_one_session_each_get_their_own_link(efb):
     tokens = [efb.token("/mcp new"), OAuthClient(efb).sign_in().tokens["access_token"]]
-    link_in_session = shared_session(efb, tokens[0])
-    links = [link_in_session(token) for token in tokens]
+    session = shared_session(efb, tokens[0])
+    links = [link_in(session, token) for token in tokens]
     assert [target.partition("?key=")[2].partition(".")[0] for target in links] == ["1", "2"]
     efb.say("/mcp off 1")
     assert [works(efb, target) for target in links] == [False, True]
@@ -239,7 +294,7 @@ def test_no_key_is_logged_even_if_an_agent_gives_the_link_to_a_tool(efb, caplog)
     caplog.set_level(logging.DEBUG)
     token = efb.token("/mcp new")
     # Here the answer is an event stream, whose library logs what it sends.
-    target = shared_session(efb, token)(token)
+    target = link_in(shared_session(efb, token), token)
     signature = target.rpartition(".")[2]
     assert works(efb, target) and not works(efb, target.replace("key=1", "key=2"))
     assert ask(efb, target, Host="evil.example").status_code == 421
@@ -249,4 +304,5 @@ def test_no_key_is_logged_even_if_an_agent_gives_the_link_to_a_tool(efb, caplog)
     call(efb, token, URL + target)  # a tool by that name does not exist, which the SDK logs
     own = ("httpcore", "httpx", "mcp.client")  # the test's side
     lines = [record.getMessage() for record in caplog.records if not record.name.startswith(own)]
-    assert not [line for line in lines if signature in line or token in line]
+    signed_with = (efb.folder / "links.key").read_text()
+    assert not [line for line in lines if signature in line or token in line or signed_with in line]
