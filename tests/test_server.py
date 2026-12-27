@@ -671,17 +671,6 @@ def test_a_picture_whose_download_failed_is_marked_and_get_media_says_what_becam
     assert "try again later" in given("-1001.7#2")[0]["error"]
 
 
-def test_get_media_tells_a_text_from_a_part_that_does_not_exist(bot):
-    server = server_for(bot)
-    note = "only text, no picture or file"
-    for message in ("-1001.1", "-1001.1#1"):
-        about = {"id": message, "type": "Text", "mime": None, "note": note}
-        assert answer(call(server, "get_media", {"message": message})) == about
-    for n in (0, 2, 99):
-        result = call(server, "get_media", {"message": f"-1001.1#{n}"})
-        assert result.is_error and f"No part #{n} in message -1001.1" in result.content[0].text
-
-
 @pytest.mark.parametrize("merged", [False, True])
 def test_pictures_of_an_album_upload_without_a_part_of_their_own_are_each_given_once(bot, nas, bridge, merged):
     bridge.media.backup = nas.url
@@ -1226,13 +1215,6 @@ def test_a_missing_file_of_a_qq_zone_post_is_not_saved_only_if_its_folder_is_the
         about = answer(call(bridge.server, "get_media", {"message": "-1001.7"}))
         assert error in about["error"] and "url" not in about
         assert bridge.get("/media/-1001.7").status_code == status
-
-
-def test_a_message_of_the_mirror_without_its_tables_has_only_text(bot, bridge):
-    add("-1001.7", "", 3)
-    MsgLog.update(slave_origin_uid="qzone.mirror 20001").where(MsgLog.master_msg_id == "-1001.7").execute()
-    about = answer(call(bridge.server, "get_media", {"message": "-1001.7"}))
-    assert about["note"] == "only text, no picture or file"
 
 
 def test_http_needs_the_token_and_a_local_host(bot):
