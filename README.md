@@ -31,10 +31,11 @@ locally; the optional [Cloudflare section](#public-https-cloudflare-access) puts
   longer range it searches the last 30, and `note` says so. A search that takes more than 10 seconds is stopped, and
   `incomplete` says how far it got. `source` works as in `list_chats`.
 - `from` takes the name of a member, or of the poster of a QQ Zone post, too. If it fits several people, the error lists
-  them with their uids. `get_messages` with `from` looks back to the first message of the chat if it has to, for up to
-  10 seconds. If a page is not full but there may be more messages, `incomplete` says how far the call got.
-- Messages about QQ group albums have the [album, the upload and its pictures](#qq-group-albums) as fields, and an old
-  id of a message that was sent again [leads to the new one](#messages-that-were-sent-again).
+  them with their uids.
+- A call of `get_messages` covers at most 30 days, and with `from` it takes at most 10 seconds. If a page is not full
+  but there may be more messages, `incomplete` says how far the call got; call again with the `cursor` to go on. Finding
+  somebody who seldom writes can take several calls.
+- Messages about QQ group albums have the [album, the upload and its pictures](#qq-group-albums) as fields.
 - `reply_to` is the id of the message that a reply answers. For replies in QQ this needs ETM and the QQ plugin of
   2026-12-25 or later; replies logged before that only quote the message in their text.
 - Where [efb-qzone-middleware](https://github.com/efbfork/efb-qzone-middleware) mirrors QQ Zone posts to Telegram, they
@@ -335,11 +336,9 @@ downloads it. For every picture, `copy` says what the `url` gives:
 
 - In the lists of messages, a picture whose download failed is a text with `media_status`: `backup` if the message log
   says that the backup server has a copy, else `failed`. Ask `get_media` for one with `failed` too: it looks for a copy.
-- If there is none, `error` says so, and whether the middleware that uploads QQ pictures still tries to get the picture,
-  with the time of its next try. If the picture came later in a message of its own, `sent_later_as` is the id of that
-  message.
-- The picture's MD5 comes from the message log or from the `image_sighting` table in ETM's database, where that
-  middleware notes each picture; its next try is in the `image_pending` table there. The bridge only reads these tables.
+  If there is none, `error` says so.
+- The picture's MD5 comes from the message log or from the `image_sighting` table in ETM's database, where the middleware
+  that uploads QQ pictures notes each one. The bridge only reads this table.
 - If the table cannot be read, or the backup server does not have the picture or does not answer within 10 seconds, you
   get Telegram's copy, if there is one. The `url` decides this again at each download, so a file
   can differ from what `get_media` said: compare its MD5 with `md5` if it has to be the original.
@@ -391,23 +390,6 @@ ones:
 - Any message, not only these, can have `original_time`: when it was sent, for one that was delivered late, or when it
   was published, for a QQ Zone post. `time` is when it arrived. ETM notes the original time only for the parts of a
   merged message, which most texts are, and not for a picture or file in a message of its own.
-
-### Messages that were sent again
-
-When ETM sends a part of a merged message again as a message of its own, the old id leads to the new message in `locate`
-and `get_media`. `locate` returns the new message, and `get_media` all its pictures and files, with the old id as
-`moved_from`.
-
-For a message that was deleted and sent again in another way, the message log has no such pointer. List it in
-`mcp.bridge/moved.json` in the profile, the old id first:
-
-```json
-{"-1001234567890.88101": "-1001234567890.88123"}
-```
-
-- The file is optional and read when EFB starts. If it cannot be read, the log says so and EFB starts without it.
-- An entry counts even if the old message is still in the log, and for every `#<n>` of it.
-- Only `locate` and `get_media` follow old ids; `/media/<message id>` and `before` and `after` do not.
 
 ## Public HTTPS (Cloudflare Access)
 
