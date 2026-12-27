@@ -147,7 +147,8 @@ def picture(path, size, color, fmt="PNG", **save):
 
 
 @pytest.fixture
-def bot(tmp_path):
+def bot(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)  # what signs the links is kept next to the token file, see one_token
     database.initialize(SqliteDatabase(str(tmp_path / "tgdata.db")))
     database.create_tables([MsgLog, MsgLogMember, SlaveChatInfo, TopicAssoc])
     SlaveChatInfo.create(

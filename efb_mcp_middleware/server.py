@@ -3,6 +3,7 @@ socket, behind the bearer tokens managed with /mcp and the tokens of clients sig
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import hmac
 import inspect
@@ -37,7 +38,7 @@ from .media import Media, Unavailable
 from .oauth import MAX_BODY, OAuth
 from .read import Reader, Running
 from .send import Sender, SendError
-from .tokens import Tokens
+from .tokens import Tokens, replace_file
 
 log = logging.getLogger(__name__)
 
@@ -126,11 +127,20 @@ for name in ("sse_starlette.sse", "peewee", "uvicorn.access", "mcp.server.mcpser
 
 class Links:
     """The keys with which the URL from get_media opens one file for an hour without a header. Each belongs to the token
-    or sign-in that asked for it and ends with it."""
+    or sign-in that asked for it and ends with it. What signs them is kept in a 600 file, so a restart ends none."""
 
     def __init__(self, tokens: Tokens, oauth: OAuth | None):
         self.tokens, self.oauth = tokens, oauth
-        self.secret = secrets.token_bytes(32)  # only in memory, so a restart ends every link
+        self.secret = secrets.token_hex(32).encode()
+        path = tokens.path.with_name("links.key")
+        try:
+            kept = path.read_bytes() if path.exists() else b""
+            if len(kept) == len(self.secret):  # an empty or cut off one could be guessed
+                self.secret = kept
+            else:
+                replace_file(path, self.secret.decode())
+        except OSError as error:  # EFB has to start
+            log.error("MCP bridge: cannot use %s, so a restart ends every link: %s", path, type(error).__name__)
 
     def sign(self, target: str, number: int | str, expires: int | str, identity: str) -> str:
         return hmac.new(self.secret, f"{target}\n{number}\n{expires}\n{identity}".encode(), "sha256").hexdigest()
@@ -528,6 +538,17 @@ def http_app(server: MCPServer, tokens: Tokens, public_host: str | None = None, 
     origins = [f"http://{host}" for host in LOCAL] + ([f"https://{public_host}"] if public_host else [])
     security = TransportSecuritySettings(allowed_hosts=hosts, allowed_origins=origins)
     app = server.streamable_http_app(transport_security=security)
+    sessions = server.session_manager
+    # For a session that is not known, as after a restart: each request is answered by itself. Only a cancel notice needs
+    # the session, so without it a search goes on until its time is up.
+    sessionless = server.streamable_http_app(transport_security=security, stateless_http=True)
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_):
+        async with sessions.run(), sessionless.router.lifespan_context(sessionless):
+            yield
+
+    app.router.lifespan_context = lifespan
     routes = oauth.routes() if oauth else []
     app.router.routes.extend(routes)
     open_paths = {route.path.encode() for route in routes}
@@ -552,6 +573,9 @@ def http_app(server: MCPServer, tokens: Tokens, public_host: str | None = None, 
                 return await deny(scope, receive, send)
             if refusal := await hosts_check.validate_request(Request(scope)):
                 return await refusal(scope, receive, send)
+            session = headers.get(b"mcp-session-id", b"").decode("latin-1")
+            if session and session not in sessions._server_instances:
+                return await sessionless(scope, receive, send)
         await app(scope, receive, send)
 
     return guarded
