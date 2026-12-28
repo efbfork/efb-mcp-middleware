@@ -825,6 +825,8 @@ class Reader:
             if not answered and misc.get("reply_to"):
                 answered = chat, misc["reply_to"]
             message = self._message(row.master_msg_id, row, row.time, sender, row.msg_type, text, answered)
+            if misc.get("source_time"):
+                message["original_time"] = self._out(misc["source_time"])
             self._mark_failed(message, images.get((chat, row.slave_message_id), {}))
             ids, files = {1: (chat, row.slave_message_id)}, {1: row} if row.file_id else {}
             message |= _album_card(message, 1, ids, files, set(), images)
