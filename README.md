@@ -304,6 +304,7 @@ downloads it. For every picture, `copy` says what the `url` gives:
   `/media/<message id>?part=<n>&key=<key>`. A link for one part opens neither another part nor the whole message. With
   the header, `/media/<message id>?part=<n>` does the same. The id without `#<n>` gives the first picture that Telegram
   has and every one that never reached it. A photo to which text was added is `#1` and has the `url` of the message.
+  If nothing tells which part a picture belongs to, it has only the id without `#<n>`, and no part is listed with it.
 - The bridge fetches a picture only from `server_base_url` in the profile's `qqimg.fallback/config.yaml`, the settings of
   the middleware that uploads QQ pictures there, and only as `<server_base_url>/<2 hex>/<2 hex>/<32 hex>`. It follows no
   redirect and never tells the address. It reads the setting when EFB starts; without it, no picture is fetched from a

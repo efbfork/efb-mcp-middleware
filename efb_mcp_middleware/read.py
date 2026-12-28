@@ -84,6 +84,8 @@ EXPANDABLE_END = re.compile(r"(?m)^(?:\*\*)?>.*\|\|$")  # an expandable quote en
 QUOTE = re.compile(r"(?s)(?:\[CQ:at,[^\]]*\])?「.*?」\n(?:- - - - - - - - - - - - - - -)?\n")
 # The whole text the QQ slave gives instead of a picture it could not download, with the picture's link if that may work.
 FAILED_PICTURE = re.compile(r"\[Image download failed[^\]\n]*\](?:\nhttps?://\S+)?")
+# The same, or what it gives instead of a shop sticker it could not download: only the sticker's name.
+MISSING_PICTURE = re.compile(rf"{FAILED_PICTURE.pattern}|\[[^\]\n]+\]")
 # The kinds of files a merged message can show. Its row has the type of the first only.
 MERGED_MEDIA = ("Image", "Animation", "Video", "Voice")
 # How the QQ slave starts the text of a card about a group album: an upload, with the album's name and the number of files
@@ -185,28 +187,35 @@ def find_row(row_id: str, scope=None) -> MsgLog | None:
     return (query if scope is None else query.where(scope)).limit(1).first()
 
 
-def part_files(row: MsgLog, aggregate: dict) -> dict[int, MsgLog]:
+def part_files(row: MsgLog, aggregate: dict, images: dict) -> dict[int, MsgLog]:
     """The Telegram files of a merged message's active parts by part number, each as the row it would have as a message
-    of its own. ETM keeps the file of a picture with its part; where it has kept none, the message's file is that of a
-    photo to which text was added, its first part."""
+    of its own. ETM keeps the file of a picture with its part. Where it has kept none, the message is a photo to which
+    text was added, its first part, or a text that was later given the picture of a part whose download had failed: the
+    only one that says so and has its picture in the row's ``images``, else the only one that says so or is just a name
+    in brackets, as for a shop sticker. If there is none, nothing tells which part the file is of: its number is 0."""
     if not row.file_id:
         return {}
-    files, kept = {}, False
-    for n, child in enumerate(aggregate["children"], 1):
-        part = member_message(child)
-        kept = kept or bool(part.file_id)
+    files, parts = {}, [member_message(child) for child in aggregate["children"]]
+    for n, (child, part) in enumerate(zip(aggregate["children"], parts), 1):
         if part.file_id and child["status"] == "active":
             files[n] = MsgLog(
                 master_msg_id=row.master_msg_id,
-                slave_origin_uid=child["origin_uid"],
-                slave_message_id=child["source_id"],
                 msg_type=part.type.name,
                 media_type=part.type_telegram.value,
                 mime=part.mime,
                 file_id=part.file_id,
                 sender_bot_id=part.file_bot_id,
             )
-    return files if kept else {1: row}
+    if any(part.file_id for part in parts):
+        return files
+    if parts[0].type.name != "Text":
+        return {1: row}
+    keys = [(child["origin_uid"], child["source_id"]) for child in aggregate["children"]]
+    texts = [(n, part.text or "") for n, part in enumerate(parts, 1)]
+    found = [n for n, text in texts if keys[n - 1] in images and FAILED_PICTURE.fullmatch(text)]
+    if len(found) != 1:
+        found = [n for n, text in texts if MISSING_PICTURE.fullmatch(text)]
+    return {found[0] if len(found) == 1 else 0: row}
 
 
 def answered_by(child: dict) -> tuple[str, str] | None:
@@ -833,7 +842,7 @@ class Reader:
             return [(row.time, 0, message)]
         encoded = aggregate["confirmed_text"].encode("utf-16-le")
         spans = {(r["origin_uid"], r["source_id"]): r for r in aggregate["confirmed_ranges"]}
-        files = part_files(row, aggregate)
+        files = part_files(row, aggregate, images)
         ids = {n: (c["origin_uid"], c["source_id"]) for n, c in enumerate(aggregate["children"], 1)}
         gone = {n for n, c in enumerate(aggregate["children"], 1) if c["status"] != "active"}
         items = []

@@ -86,7 +86,7 @@ class Parts(NamedTuple):
     """What a message is made of, by part number: 1 for a plain message."""
 
     merged: bool
-    files: dict[int, MsgLog]  # the rows of its files in Telegram
+    files: dict[int, MsgLog]  # the rows of its files in Telegram; 0 if nothing tells which part the file is of
     # What the message log has of its other pictures, {} for one it only says has failed. For a picture or video of a QQ
     # Zone post: {"saved": the names its file can have}.
     pictures: dict[int, dict]
@@ -203,7 +203,7 @@ class Media:
             about["id"] = f"{row.master_msg_id}#{i}"
             target += f"?part={i}"
         url = self._link(target, key)
-        original = self._original(file, parts.pictures.get(i, {}))
+        original = self._original(file, parts.pictures.get(i, {}), parts.ids.get(i))
         if original:
             try:
                 data, known = self._fetched(original["url"], BACKUP_WAIT, max_side)
@@ -298,7 +298,7 @@ class Media:
         source = original = None
         if number in parts.files:
             file = parts.files[number]
-            original = self._original(file, parts.pictures.get(number, {}))
+            original = self._original(file, parts.pictures.get(number, {}), parts.ids.get(number))
             if original:
                 with contextlib.suppress(Unavailable):
                     source = self._from_backup(original["url"], BACKUP_WAIT)
@@ -323,16 +323,17 @@ class Media:
         # Where there may be two copies, the next download can give the other one.
         return Download(source, size, parts.names.get(number), resumable=original is None)
 
-    def _original(self, row, logged: dict) -> dict | None:
+    def _original(self, row, logged: dict, source: tuple[str, str] | None) -> dict | None:
         """The MD5 and the backup server's address of the picture that Telegram has a copy of, if they are known: from
         the message log, which has ``logged`` for it, or for a QQ picture from the sightings, which do not tell whether
-        the server has it; {} if these cannot be read now."""
-        if not (self.backup and _is_picture(row)):
+        the server has it; {} if these cannot be read now. ``source`` is the chat and slave message id of its part, or
+        None if that is not known."""
+        if not (self.backup and source and _is_picture(row)):
             return None
         if "url" in logged:
             return logged
         try:
-            return self._sighted(row.slave_origin_uid, row.slave_message_id) or None
+            return self._sighted(*source) or None
         except Unavailable:
             return {}
 
@@ -429,23 +430,22 @@ def _is_picture(row: MsgLog) -> bool:
 
 
 def _parts(row, saved: list[list[str]]) -> Parts:
-    """The parts of a message. The row's pickle has pictures that never reached Telegram as ``images``: {(chat, slave
+    """The parts of a message. The row's pickle has pictures that had not reached Telegram as ``images``: {(chat, slave
     message id): {"md5", "url" if the backup server has a copy}}. The pictures of an album upload that have no part of
     their own are there as <id of the card>_<n> and are numbered after the parts; not those of a recalled card. A picture
     that failed since those were written has only its text. ``saved`` has the files of a QQ Zone post, of which the row
     knows nothing."""
     misc = pickle.loads(bytes(row.pickle)) if row.pickle else {}
-    aggregate = misc.get("aggregate")
+    aggregate, images = misc.get("aggregate"), misc.get("images", {})
     files = {1: row} if row.file_id else {}
     ids, gone, texts = {1: (row.slave_origin_uid, row.slave_message_id)}, set(), {1: row.text}
     if aggregate:
-        files = part_files(row, aggregate)
+        files = part_files(row, aggregate, images)
         children = dict(enumerate(aggregate["children"], 1))
         ids = {i: (c["origin_uid"], c["source_id"]) for i, c in children.items()}
         gone = {i for i, c in children.items() if c["status"] != "active"}
         texts = {i: member_message(c).text for i, c in children.items()}
     names = {i: sent[1] for i, text in texts.items() if (sent := SENT_FILE.fullmatch(text or ""))}
-    images = misc.get("images", {})
     failed = {i for i, text in texts.items() if i not in files and FAILED_PICTURE.fullmatch(text or "")}
     pictures = {i: images.get(key, {}) for i, key in ids.items() if (key in images or i in failed) and i not in gone}
     more = other_pictures(images, ids, gone)
