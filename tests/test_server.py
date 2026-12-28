@@ -562,7 +562,8 @@ def test_get_media_calls_a_stored_video_a_video(bot, nas):
 def test_get_media_gives_each_stored_picture_of_a_merged_message(bot, nas):
     red, blue = nas.keep(png("red")), nas.keep(png("blue"), md5="0f" * 16)  # blue: a re-encoded copy
     gone = {"md5": "ee" * 16, "url": f"{nas.url}/ee/ee/{'ee' * 16}"}
-    children = [member(f"p{n}", status="removed" if n == 5 else "active") for n in range(1, 7)]
+    children = [member("p1", "Image", "Photo")]  # a photo to which text was added
+    children += [member(f"p{n}", status="removed" if n == 5 else "active") for n in range(2, 7)]
     images = {(QQ, "p2"): red, (QQ, "p3"): gone, (QQ, "p4"): {"md5": "never-kept"}, (QQ, "p5"): red, (QQ, "p6"): blue}
     add("-1001.7", "", 2, "Photo", "photo-id", "image/jpeg", {"aggregate": {"children": children}, "images": images})
     sighted()  # nothing
@@ -757,7 +758,7 @@ def test_each_picture_of_a_merged_message_is_listed_and_given_by_its_own_id(bot,
     ]
     assert listed("-1001.7", "search_messages", query="WORDS after") == [words]
     # A photo to which text was added has its file only with the whole message: it is the first part's.
-    photo = {"aggregate": merged | {"children": [member("s-1001.7#1"), member("s-1001.7#4")]}}
+    photo = {"aggregate": merged | {"children": [member("s-1001.7#1", "Image", "Photo"), member("s-1001.7#4")]}}
     add("-1001.8", text, 1, "Photo", "red-id", "image/jpeg", photo)
     assert listed("-1001.8") == [("1", "image", "words before", True), ("2", "text", "words after", False)]
 
@@ -775,6 +776,48 @@ def test_each_picture_of_a_merged_message_is_listed_and_given_by_its_own_id(bot,
     for n in (1, 3):  # text, and a recalled picture
         assert answer(call(bridge.server, "get_media", {"message": f"-1001.7#{n}"}))["type"] == "Text"
         assert bridge.get(f"/media/-1001.7?part={n}").status_code == 404
+
+
+FAILED = "[Image download failed]"
+
+
+@pytest.mark.parametrize(
+    ("texts", "noted", "part", "shown"),
+    [
+        (("words", FAILED), "", "#2", ["blue"]),
+        ((FAILED, "words"), "", "#1", ["red"]),
+        (("words", "[sticker]"), "", "#2", ["blue"]),  # the name of a sticker that could not be downloaded
+        (("words", "more words"), "", "", ["green"]),  # nothing tells whose it is
+        # Telegram's, of which nothing tells whose it is, and those of the parts that say so
+        ((FAILED, FAILED), "", "", ["green", "red", "blue"]),
+        ((FAILED, "[sticker]"), "", "", ["green", "red"]),
+        # The message log has the picture of one that says so.
+        ((FAILED, FAILED), "p2", "#2", ["blue", "red"]),
+        ((FAILED, "[sticker]"), "-1001.7", "#1", ["red"]),
+    ],
+)
+def test_a_text_that_became_a_picture_shows_that_of_the_part_that_had_failed(
+    bot, nas, bridge, texts, noted, part, shown
+):
+    bridge.media.backup = nas.url
+    ids = "-1001.7", "p2"  # the row has the slave message id of its first part
+    kept = {id: nas.keep(png(color)) for id, color in zip(ids, ("red", "blue"))}
+    sighted(*((id, picture["md5"]) for id, picture in kept.items()))
+    parts = [member(f"s{id}", text=text) for id, text in zip(ids, texts)]
+    images = {(QQ, f"s{noted}"): kept[noted]} if noted else {}
+    add("-1001.7", "", 2, "Photo", "photo-id", "image/jpeg", {"aggregate": merged(*parts), "images": images})
+
+    given = colors(call(bridge.server, "get_media", {"message": "-1001.7"}).content)
+    assert given[::2] == shown
+    content = png(shown[0]) if part else bot.files["photo-id"].read_bytes()
+    assert bridge.get(given[1]["url"].removeprefix(bridge.url)).content == content
+    files = answer(call(bridge.server, "get_media", {"message": "-1001.7", "urls_only": True}))["files"]
+    assert len(files) == len(shown) and f"-1001.7{part}" in [about["id"] for about in files]
+    listed = answer(call(bridge.server, "get_messages", {"chat": QQ}))["messages"]
+    listed = {m["id"].removeprefix("-1001.7"): m for m in listed if m["id"].startswith("-1001.7")}
+    assert [n for n, m in listed.items() if m["type"] == "image"] == ([part] if part else [])
+    failed = [f"#{n}" for n, text in enumerate(texts, 1) if text == FAILED and f"#{n}" != part]
+    assert [n for n, m in listed.items() if "media_status" in m] == failed
 
 
 @pytest.fixture
@@ -901,7 +944,7 @@ def test_the_backup_servers_copy_of_a_qq_picture_goes_before_telegrams(bot, nas,
     original, second, smaller = png("red", (300, 200)), png("blue"), png("blue", (30, 20))
     kept = {content: nas.keep(content)["md5"] for content in (original, second)}
     reencoded = nas.keep(smaller, md5="0f" * 16)["md5"]
-    children = [member("s-1001.7"), member("p2")]
+    children = [member("s-1001.7", "Image", "Photo"), member("p2")]
     merged = {"aggregate": {"children": children}, "images": {(QQ, "p2"): nas.keep(second)}}
     add("-1001.7", "", 2, "Photo", "photo-id", "image/jpeg", merged)
     add("-1001.8", "", 2, "Document", "photo-id", None)

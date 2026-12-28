@@ -168,7 +168,7 @@ def test_a_link_to_a_picture_on_the_backup_server_opens_only_its_part(efb, tmp_p
         children = [member(f"p{n}") for n in pictures]
         add("-1001.7", "", 3, misc={"aggregate": {"children": children}, "images": images})
         # A photo in Telegram with a second picture that is not: the whole message has a url, the photo's.
-        children = [member("p9"), member("p2")]
+        children = [member("p9", "Image", "Photo"), member("p2")]
         misc = {"aggregate": {"children": children}, "images": images}
         add("-1001.8", "", 2, "Photo", "photo-id", "image/jpeg", misc)
         token = efb.token("/mcp new")
