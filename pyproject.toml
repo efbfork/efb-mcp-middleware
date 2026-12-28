@@ -14,16 +14,12 @@ dependencies = [
     "starlette",
     "uvicorn",
     "anyio",
-    "httpx2",
     "pydantic",
     "peewee",
 ]
 
 [project.optional-dependencies]
 tests = ["pytest", "httpx"]
-
-[project.scripts]
-efb-mcp-stdio = "efb_mcp_middleware.relay:main"
 
 [project.entry-points."ehforwarderbot.middleware"]
 "mcp.bridge" = "efb_mcp_middleware:McpBridgeMiddleware"

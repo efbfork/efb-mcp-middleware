@@ -14,7 +14,6 @@ import shutil
 import socket
 import stat
 import subprocess
-import sys
 import threading
 import time
 import tracemalloc
@@ -37,7 +36,6 @@ from efb_telegram_master.outbound import RequiredSenderUnavailableError
 from ehforwarderbot.chat import ChatMember, GroupChat
 from ehforwarderbot.constants import MsgType
 from mcp import Client
-from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from peewee import SqliteDatabase
 from PIL import ExifTags, Image
@@ -1413,99 +1411,6 @@ def test_unix_socket_does_not_replace_a_regular_file(bot, tmp_path, caplog):
     assert "cannot listen" in caplog.text
 
 
-def relay_params(tmp_path, listen, token):
-    """The relay as an agent's ssh session would start it: its settings come from the bridge's config file."""
-    config = tmp_path / "data" / "profiles" / "default" / "mcp.bridge" / "config.yaml"
-    config.parent.mkdir(parents=True)
-    config.write_text(f"token: {token}\nlisten: {listen}\n")
-    env = {**os.environ, "EFB_DATA_PATH": str(tmp_path / "data")}
-    return StdioServerParameters(
-        command=sys.executable,
-        args=["-c", "from efb_mcp_middleware.relay import main; main()"],
-        env=env,
-        cwd=Path(__file__).parent.parent,
-    )
-
-
-def test_stdio_relay_reaches_the_bridge_on_its_unix_socket(bot, tmp_path):
-    path = tmp_path / "mcp.sock"
-    running = serve(http_app(server_for(bot), one_token()), f"unix:{path}")
-
-    async def through_relay(params):
-        async with Client(stdio_client(params)) as client:
-            tools = {tool.name for tool in (await client.list_tools()).tools}
-            return tools, await client.call_tool("list_chats", {})
-
-    try:
-        wait_started(running)
-        tools, chats = anyio.run(through_relay, relay_params(tmp_path, f"unix:{path}", TOKEN))
-        assert tools == TOOLS
-        assert [chat["name"] for chat in json.loads(chats.content[-1].text)["chats"]] == ["爬山群"]
-    finally:
-        running.should_exit = True
-
-
-def test_stdio_relay_waits_for_a_call_longer_than_five_seconds(bot, tmp_path):
-    path = tmp_path / "mcp.sock"
-    server = server_for(bot)
-
-    def slow() -> str:
-        """Answers after six seconds."""
-        time.sleep(6)
-        return "done"
-
-    server.add_tool(slow, structured_output=False)
-    running = serve(http_app(server, one_token()), f"unix:{path}")
-
-    async def through_relay(params):
-        async with Client(stdio_client(params)) as client:
-            return await client.call_tool("slow", {})
-
-    try:
-        wait_started(running)
-        result = anyio.run(through_relay, relay_params(tmp_path, f"unix:{path}", TOKEN))
-        assert result.content[-1].text == "done"
-    finally:
-        running.should_exit = True
-
-
-def test_stdio_relay_exits_when_stdin_closes(bot, tmp_path):
-    path = tmp_path / "mcp.sock"
-    running = serve(http_app(server_for(bot), one_token()), f"unix:{path}")
-    try:
-        wait_started(running)
-        params = relay_params(tmp_path, f"unix:{path}", TOKEN)
-        relay = subprocess.Popen(
-            [params.command, *params.args],
-            env=params.env,
-            cwd=params.cwd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-        )
-        relay.stdin.close()
-        assert relay.wait(timeout=30) == 0
-    finally:
-        running.should_exit = True
-
-
-def start_relay(params):
-    """The relay with its stdin left open, as an agent that is still connected keeps it."""
-    env = {**params.env, "PYTHONWARNINGS": "ignore:pkg_resources is deprecated"}  # ehforwarderbot's, on import
-    pipes = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
-    return subprocess.Popen([params.command, *params.args], env=env, cwd=params.cwd, **pipes)
-
-
-def send(relay, id, method, params=None):
-    message = {
-        "jsonrpc": "2.0",
-        "method": method,
-        **({"id": id} if id else {}),
-        **({"params": params} if params else {}),
-    }
-    relay.stdin.write(json.dumps(message).encode() + b"\n")
-    relay.stdin.flush()
-
-
 HELLO = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}
 
 
@@ -1546,67 +1451,3 @@ def test_a_search_is_stopped_when_its_client_gives_up(bridge, way):
             with pytest.raises(httpx.ReadTimeout):
                 post("tools/call", search, id=2)
         assert started.is_set() and stopped.wait(2)
-
-
-def test_stdio_relay_says_why_and_exits_when_there_is_no_bridge(tmp_path):
-    path = tmp_path / "mcp.sock"
-    relay = start_relay(relay_params(tmp_path, f"unix:{path}", TOKEN))
-    try:
-        send(relay, 1, "initialize", HELLO)
-        assert relay.wait(timeout=10) != 0
-        error = relay.stderr.read().decode()
-        assert error == f"efb-mcp-stdio: cannot reach the bridge at unix:{path}: [Errno 2] No such file or directory\n"
-    finally:
-        relay.kill()
-
-
-def test_stdio_relay_exits_when_the_bridge_stops(bot, tmp_path):
-    path = tmp_path / "mcp.sock"
-    running = serve(http_app(server_for(bot), one_token()), f"unix:{path}")
-    try:
-        wait_started(running)
-        relay = start_relay(relay_params(tmp_path, f"unix:{path}", TOKEN))
-        send(relay, 1, "initialize", HELLO)
-        assert json.loads(relay.stdout.readline())["id"] == 1
-        send(relay, None, "notifications/initialized")
-        send(relay, 2, "tools/call", {"name": "list_chats", "arguments": {}})
-        assert json.loads(relay.stdout.readline())["id"] == 2
-        running.should_exit = True
-        for _ in range(100):
-            with socket.socket(socket.AF_UNIX) as probe:
-                if probe.connect_ex(str(path)) != 0:
-                    break
-            time.sleep(0.05)
-        send(relay, 3, "tools/call", {"name": "list_chats", "arguments": {}})
-        assert relay.wait(timeout=10) != 0
-        assert relay.stderr.read().decode().startswith(f"efb-mcp-stdio: cannot reach the bridge at unix:{path}: ")
-    finally:
-        running.should_exit = True
-        relay.kill()
-
-
-def test_stdio_relay_exits_when_the_bridge_stops_and_the_next_message_is_a_notification(bot, tmp_path):
-    path = tmp_path / "mcp.sock"
-    running = serve(http_app(server_for(bot), one_token()), f"unix:{path}")
-    try:
-        wait_started(running)
-        relay = start_relay(relay_params(tmp_path, f"unix:{path}", TOKEN))
-        send(relay, 1, "initialize", HELLO)
-        assert json.loads(relay.stdout.readline())["id"] == 1
-        send(relay, None, "notifications/initialized")
-        send(relay, 2, "tools/call", {"name": "list_chats", "arguments": {}})
-        assert json.loads(relay.stdout.readline())["id"] == 2
-        running.should_exit = True
-        for _ in range(100):
-            with socket.socket(socket.AF_UNIX) as probe:
-                if probe.connect_ex(str(path)) != 0:
-                    break
-            time.sleep(0.05)
-        send(relay, None, "notifications/cancelled", {"requestId": 1})
-        assert relay.wait(timeout=10) != 0
-        error = relay.stderr.read().decode()
-        assert error.startswith(f"efb-mcp-stdio: cannot reach the bridge at unix:{path}: ")
-        assert error.count("\n") == 1
-    finally:
-        running.should_exit = True
-        relay.kill()

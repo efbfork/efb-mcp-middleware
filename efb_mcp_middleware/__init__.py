@@ -8,7 +8,6 @@ who gets in: tokens, and clients signed in by OAuth.
 from __future__ import annotations
 
 import logging
-import os
 
 from ehforwarderbot import coordinator, utils
 from ehforwarderbot.middleware import Middleware
@@ -29,7 +28,6 @@ log = logging.getLogger(__name__)
 
 DEFAULTS = {
     "listen": "127.0.0.1:8766",
-    "token": None,
     "timezone": "Asia/Shanghai",
     "chats": ["*"],
     "send_allowed_chats": [],
@@ -40,12 +38,10 @@ DEFAULTS = {
 }
 
 
-def load_config() -> tuple[dict, str | None]:
-    """The bridge's settings over DEFAULTS, and the token ``efb-mcp-stdio`` presents (from the file or EFB_MCP_TOKEN,
-    else None). The bridge accepts it only while it is one of its Tokens."""
+def load_config() -> dict:
+    """The bridge's settings over DEFAULTS."""
     path = utils.get_config_path(McpBridgeMiddleware.middleware_id)
-    config = {**DEFAULTS, **((YAML(typ="safe").load(path) if path.exists() else None) or {})}
-    return config, config["token"] or os.environ.get("EFB_MCP_TOKEN")
+    return {**DEFAULTS, **((YAML(typ="safe").load(path) if path.exists() else None) or {})}
 
 
 def backup_server() -> str | None:
@@ -85,7 +81,7 @@ class McpBridgeMiddleware(Middleware):
 
     def __init__(self, instance_id: InstanceID | None = None):
         super().__init__(instance_id)
-        config, _ = load_config()
+        config = load_config()
         reader = Reader(config["timezone"], config["chats"])
         sender = Sender(
             config["send_allowed_chats"], config["send_rate_per_minute"], config["echo_channels"], config["echo_prefix"]
