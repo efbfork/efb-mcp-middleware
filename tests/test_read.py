@@ -524,6 +524,12 @@ def test_a_part_with_the_time_of_its_source_has_it_beside_that_of_its_arrival(re
     assert "original_time" not in in_time
 
 
+def test_a_picture_of_its_own_with_the_time_of_its_source_has_it_beside_that_of_its_arrival(reader):
+    add(QQ, yesterday(11, 0), file_id="AgAC", misc={"source_time": yesterday(9, 56)})
+    (late,) = reader.get_messages(QQ)["messages"]
+    assert (late["original_time"][11:], late["time"][11:]) == ("09:56:00+08:00", "11:00:00+08:00")
+
+
 def search_pages(reader, query, **kwargs):
     """Follow search's cursor to the end: the pages' message ids and the cursors given."""
     ids, cursors, until, since = [], [], None, None
