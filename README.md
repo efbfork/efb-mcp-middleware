@@ -82,7 +82,6 @@ the defaults:
 
 ```yaml
 listen: 127.0.0.1:8766     # loopback only; or unix:/path/to/efb-mcp.sock (an absolute path, file mode 600)
-token: null                # only what efb-mcp-stdio presents, see "Through ssh"; not what the bridge accepts
 timezone: Asia/Shanghai    # times are read and returned in this zone
 chats: ["*"]               # chats the agent may read, as chat ids ("<channel id> <chat uid>"); "*" is all
 send_allowed_chats: []     # chats the agent may send to; empty is none, ["*"] is all
@@ -145,8 +144,7 @@ command to ETM's bot, in any chat. Only ETM's `admins` can use it, and it is not
 ## Connect an agent
 
 Make a token for each agent or computer with `/mcp new`, so that you can revoke one without the others. An agent
-connects over HTTP with its token, over HTTP with [only the URL](#with-only-the-url-oauth), or through `ssh` without
-holding a token.
+connects over HTTP with its token, or with [only the URL](#with-only-the-url-oauth).
 
 ### Over HTTP
 
@@ -207,48 +205,6 @@ chats.
   same port if you forward it with `ssh -L`. The sign-in is only valid for that address.
 - If `public_host` or the port in `listen` is not valid, EFB logs an error and starts; clients
   cannot sign in this way until you correct it, and tokens still work.
-
-### Through ssh
-
-`efb-mcp-stdio` is installed with the plugin. It speaks MCP on stdin and stdout and relays it to the running bridge,
-taking the address and the token from the bridge's `config.yaml` on the EFB host. The agent starts it through plain
-`ssh`, so your computer holds no token and needs no open port or forwarding.
-
-Put a token made with `/mcp new` into that file as `token`. This asks for it without showing it; if the file already
-has a `token` line, remove that line first:
-
-```bash
-cd ~/.ehforwarderbot/profiles/default/mcp.bridge && umask 077
-python3 -c 'import getpass; print("\ntoken:", getpass.getpass("token: "))' >> config.yaml && chmod 600 config.yaml
-```
-
-The relay reads the file each time it starts, so EFB needs no restart. `EFB_MCP_TOKEN` in the relay's environment works
-too. After you rotate this token, change it here as well.
-
-For Claude Code, put this `.mcp.json` in the project you start it from (use the path of the `efb-mcp-stdio` in the
-environment that runs EFB):
-
-```json
-{
-  "mcpServers": {
-    "efb": {
-      "command": "ssh",
-      "args": ["efb-host", "/path/to/efb-venv/bin/efb-mcp-stdio"]
-    }
-  }
-}
-```
-
-- `ssh` has to log in without a prompt (a key), as the account that runs EFB: the config file holds the token and
-  the unix socket has file mode 600.
-- Nothing but the protocol may reach stdout, so a login script that prints for non-interactive sessions breaks it.
-- The relay reads the `default` profile (under `EFB_DATA_PATH` if that is set); `efb-mcp-stdio --profile <name>`
-  reads another. It connects to the unix socket or to the TCP port, whichever `listen` names, so both work. It
-  exits when stdin closes.
-- Where sshd refuses TCP forwarding (`AllowTcpForwarding no`, which also blocks forwards to a unix socket), this is the
-  route that works, with `listen: unix:/path/to/efb-mcp.sock`.
-
-Any other MCP client that can start a stdio server command connects the same way.
 
 ### Download files
 
@@ -432,8 +388,7 @@ and the Access application, and remove `public_host`.
 1. Remove `mcp.bridge` from `middlewares` and restart EFB. The server is gone; nothing else changed.
 2. To remove the plugin as well: `uv pip uninstall --python "$EFB_PYTHON" efb-mcp-middleware`, and delete the
    `mcp.bridge` folder in the profile. The packages it pulled in (`mcp` and its dependencies) stay; they are unused.
-3. On your computer, delete the `efb` entry from `.mcp.json`, or, if you connected over HTTP, run
-   `claude mcp remove -s user efb` (`codex mcp remove efb`) and delete `~/.config/efb-mcp`.
+3. On your computer, run `claude mcp remove -s user efb` (`codex mcp remove efb`) and delete `~/.config/efb-mcp`.
 
 ## Tests
 
