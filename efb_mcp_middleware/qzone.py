@@ -12,7 +12,7 @@ import json
 import re
 from base64 import b64decode, b64encode
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, cast
 from urllib.parse import parse_qs
 from urllib.request import Request
 
@@ -43,7 +43,7 @@ class QzonePost(BaseModel):
     time = BigIntegerField()  # of its publication, Unix seconds
     raw = TextField()  # its row of the friend feed, as JSON
 
-    class Meta:
+    class Meta:  # pyrefly: ignore[bad-override] - peewee gives each model its own options this way
         table_name = "qzone_post"
 
 
@@ -51,7 +51,7 @@ class QzoneAuthor(BaseModel):
     uin = BigIntegerField(primary_key=True)
     name = TextField()
 
-    class Meta:
+    class Meta:  # pyrefly: ignore[bad-override] - as above
         table_name = "qzone_author"
 
 
@@ -67,7 +67,8 @@ class Saved(NamedTuple):
         """A GET of a file in the folder, or of the folder itself if ``name`` is empty."""
         request = Request(f"{self.url}/{name}")
         if self.user:
-            password = Path(self.password_file).expanduser().read_text("utf-8").strip()
+            # The mirror's config names the file together with the user.
+            password = Path(cast(str, self.password_file)).expanduser().read_text("utf-8").strip()
             if line := re.search(r"^QQIMG_WEBDAV_PASSWORD=(.*)$", password, re.MULTILINE):
                 password = line[1].strip().strip("'\"")
             login = b64encode(f"{self.user}:{password}".encode()).decode()

@@ -16,7 +16,8 @@ import stat
 import sys
 import threading
 import time
-from typing import Annotated, BinaryIO, Literal
+from collections.abc import Awaitable, Callable
+from typing import Annotated, BinaryIO, Literal, TypeVar, cast
 from urllib.parse import quote
 
 import anyio
@@ -41,6 +42,7 @@ from .send import Sender, SendError
 from .tokens import Tokens, replace_file
 
 log = logging.getLogger(__name__)
+T = TypeVar("T")
 
 # Requests must name this machine in Host (and Origin, if any), so that a web page cannot reach the port through a
 # DNS name it controls. An SSH tunnel's local end is one of these too.
@@ -221,7 +223,7 @@ def compact(result):
     return to_json(result, fallback=str).decode() if isinstance(result, dict) else result
 
 
-async def unless_given_up(request: Request | None, stop, work):
+async def unless_given_up(request: Request | None, stop: Callable[[], object], work: Callable[[], Awaitable[T]]) -> T:
     """What ``work`` returns. When the client gives up, ``work`` is cancelled and ``stop`` called: cancelling alone waits
     for the thread that runs a query. The SDK cancels a call for a cancel notice, but for a lost connection only from
     protocol 2026-07-28 on, so that is looked for here too."""
@@ -246,7 +248,7 @@ async def unless_given_up(request: Request | None, stop, work):
         group.cancel_scope.cancel()
     if error:
         raise error
-    return result
+    return cast(T, result)  # None only once the client has given up, and then nobody reads the answer
 
 
 def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
@@ -261,10 +263,10 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
     calls = threading.BoundedSemaphore(CONCURRENT_CALLS)
     wide_search = anyio.Lock()  # held by a call that reads much: each can keep a processor busy
 
-    async def in_thread(call, wait=None):
+    async def in_thread(call: Callable[[], T], wait: float | None = None) -> T:
         """What ``call`` returns, run in a worker thread as one of the calls, after at most ``wait`` seconds."""
 
-        def run():
+        def run() -> T:
             if not calls.acquire(timeout=wait):
                 raise ValueError("Nothing was searched: other calls are still running. Try again in a few minutes")
             try:
@@ -274,7 +276,7 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
 
         return await anyio.to_thread.run_sync(run)
 
-    async def limited(context: Context, running: Running, work, wide: bool):
+    async def limited(context: Context, running: Running, work: Callable[[], T], wide: bool) -> T:
         """What ``work`` returns, which reads until the time of ``running`` is up, waiting included, or the client gives
         up. If it is ``wide``, no other such call runs meanwhile."""
 

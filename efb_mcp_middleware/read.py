@@ -15,6 +15,7 @@ import re
 import threading
 from concurrent.futures import ThreadPoolExecutor, wait
 from time import monotonic
+from typing import TYPE_CHECKING, cast, overload
 from urllib.parse import unquote
 from zoneinfo import ZoneInfo
 
@@ -28,6 +29,10 @@ from telegram.error import BadRequest, Forbidden
 from telegram.helpers import escape_markdown
 
 from . import qzone
+
+if TYPE_CHECKING:
+    from efb_telegram_master import TelegramChannel
+    from efb_telegram_master.aggregate import SourceMember
 
 log = logging.getLogger(__name__)
 
@@ -139,6 +144,10 @@ def _resume(place: str | datetime.datetime, border: datetime.datetime | None, la
     return f"{place}@{'after' if later else 'before'}:{_cursor(border)}" if border else place
 
 
+@overload
+def member_uid(member: str) -> str: ...
+@overload
+def member_uid(member: None) -> None: ...
 def member_uid(member: str | None) -> str | None:
     """The member's own id: the second of ``<channel> <uid> <chat_uid>``."""
     return member.split(" ")[1] if member and " " in member else member
@@ -218,7 +227,7 @@ def part_files(row: MsgLog, aggregate: dict, images: dict) -> dict[int, MsgLog]:
     return {found[0] if len(found) == 1 else 0: row}
 
 
-def answered_by(child: dict) -> tuple[str, str] | None:
+def answered_by(child: SourceMember) -> tuple[str, str] | None:
     """The chat and slave message id of the message that this part of a merged message answers."""
     if child["reply"]:
         return child["reply"]["origin_uid"], child["reply"]["source_id"]
@@ -374,7 +383,18 @@ class Running:
             return None
 
 
-def _scan(clauses, edge, stop, later: bool, take, full, reach, longest=SEARCH_SLICE, size=BATCH, running=None):
+def _scan(
+    clauses,
+    edge: tuple[datetime.datetime, str | None],
+    stop,
+    later: bool,
+    take,
+    full,
+    reach,
+    longest=SEARCH_SLICE,
+    size=BATCH,
+    running=None,
+):
     """Give ``take`` the rows matching ``clauses`` in (time, master_msg_id) order, or in reverse if not ``later``, from
     the place ``edge``, a time and a master_msg_id or None, to the time ``stop``, at most BATCH rows at once. This ends
     when ``full`` is true, ``take`` returns False, MAX_SCAN rows have been read or the time of ``running``, if given, is
@@ -459,7 +479,7 @@ class Reader:
         self._ask_titles({topics[c["chat"]].topic_chat_id for c in page if c["chat"] in topics})
         for chat in page:
             topic = topics.get(chat["chat"])
-            group = topic and topic.topic_chat_id
+            group = topic.topic_chat_id if topic else ""
             chat["topic_group"] = topic and {"id": group, "title": self.titles.get(group) or group}
             chat["topic_id"] = topic and topic.message_thread_id
         return {"chats": page, "since": self._out(since)}
@@ -516,6 +536,7 @@ class Reader:
         notes: list[str] = []
         with connection_scope(database):
             chats = self._chats([chat] if chat else [], topic_group)
+            assert chats is not None  # a chat or a topic group was given
             several = len(chats) > 1
             low = self._position(chats, after, later=True, notes=notes)
             high = self._position(chats, before, later=False, notes=notes)
@@ -672,7 +693,7 @@ class Reader:
                 clauses.append(~theirs if source.startswith("-") else theirs)
             floor = start - AGGREGATE_SPAN  # rows from here on can have parts after start
             if below:
-                take([self.row(anchor)], below)
+                take([self.row(cast(str, anchor))], below)  # only a place with a message id has a part number
             # Also in one chat reading the pickles of weeks for a sender or type can take longer than a search may.
             several = chats is None or len(chats) > 1
             edge, exhausted = _scan(
@@ -1085,8 +1106,8 @@ class Reader:
         for fits in (str.__eq__, str.__contains__):
             people: dict[str, str] = {}  # each with the latest name that fits, those seen last first
             for uid, name in seen:
-                if _known(name, uid) and fits(name.casefold(), who.casefold()):
-                    people.setdefault(uid, name)
+                if (known := _known(name, uid)) and fits(known.casefold(), who.casefold()):
+                    people.setdefault(uid, known)
             if len(people) == 1:
                 return next(iter(people))
             if people:
@@ -1215,7 +1236,8 @@ class Reader:
 
         def ask(group: str) -> None:
             try:
-                self.titles[group] = coordinator.master.bot_manager.get_chat_info(int(group)).title
+                master = cast("TelegramChannel", coordinator.master)
+                self.titles[group] = master.bot_manager.get_chat_info(int(group)).title
             except (BadRequest, Forbidden):  # the bot is not in that group: asking again is no use
                 self.titles[group] = None
             except Exception as error:  # noqa: BLE001 - Telegram does not answer: the next call asks again

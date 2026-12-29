@@ -12,13 +12,14 @@ import time
 import uuid
 from collections import defaultdict, deque
 from pathlib import Path
+from typing import BinaryIO, cast
 
 from efb_telegram_master.aggregate import MemberStatus, member_message
 from efb_telegram_master.db import database
 from efb_telegram_master.db_runtime import connection_scope
 from ehforwarderbot import Message, MsgType, coordinator
 from ehforwarderbot.chat import Chat, ChatMember
-from ehforwarderbot.types import MessageID
+from ehforwarderbot.types import ChatID, MessageID, ModuleID
 from PIL import Image, UnidentifiedImageError
 
 from .read import SELF, find_row, member_uid, parse_message_id
@@ -52,11 +53,11 @@ class Sender:
         if not text and not image:
             raise SendError("give text, an image, or both")
         channel_id, _, chat_uid = chat.partition(" ")
-        slave = coordinator.slaves.get(channel_id)
+        slave = coordinator.slaves.get(ModuleID(channel_id))
         if slave is None or not chat_uid:
             raise SendError(f"unknown chat {chat!r}")
         try:
-            slave_chat = slave.get_chat(chat_uid)
+            slave_chat = slave.get_chat(ChatID(chat_uid))
         except Exception as e:
             raise SendError(f"chat {chat!r} not found on its channel: {e}") from e
         if slave_chat.self is None:
@@ -99,7 +100,7 @@ class Sender:
     def _message(chat: Chat, deliver_to, text: str, data: bytes | None, mime: str | None, target) -> Message:
         message = Message(
             chat=chat,
-            author=chat.self,
+            author=cast(ChatMember, chat.self),  # send() refuses a chat without one
             deliver_to=deliver_to,
             type=MsgType.Text,
             text=text,
@@ -112,15 +113,16 @@ class Sender:
             file.write(data)
             file.seek(0)
             message.type = MsgType.Image
-            message.file, message.path, message.mime = file, Path(file.name), mime
+            # The wrapper NamedTemporaryFile returns is a binary file, which typeshed does not say.
+            message.file, message.path, message.mime = cast(BinaryIO, file), Path(file.name), mime
             message.filename = "image" + suffix
         return message
 
 
 def _read_image(image: str) -> tuple[bytes, str]:
     """Bytes and MIME type of ``image``, a local file path or base64; anything but a real picture is refused."""
+    path = Path(image)
     try:
-        path = Path(image)
         is_file = path.is_file()
     except (OSError, ValueError):  # a long base64 string is not a usable path
         is_file = False
@@ -169,7 +171,7 @@ def _target(chat: Chat, uid: str, text: str, msg_type: MsgType, author_uid: str 
     """A minimum message for the slave to quote."""
     member = member_uid(author_uid) if author_uid and " " in author_uid else ""
     if member == SELF:
-        author = chat.self
+        author = cast(ChatMember, chat.self)
     else:
-        author = ChatMember(chat, name=author_name or member, uid=member)
+        author = ChatMember(chat, name=author_name or member, uid=ChatID(member))
     return Message(chat=chat, author=author, text=text, type=msg_type, uid=MessageID(uid))

@@ -20,9 +20,10 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPMessage, HTTPResponse
 from itertools import zip_longest
 from time import monotonic
-from typing import BinaryIO, NamedTuple
+from typing import IO, TYPE_CHECKING, BinaryIO, NamedTuple, cast
 from urllib.parse import urlsplit
 
 import magic
@@ -38,6 +39,9 @@ from telegram.error import BadRequest, InvalidToken
 
 from . import qzone
 from .read import FAILED_PICTURE, Reader, other_pictures, parse_message_id, part_files
+
+if TYPE_CHECKING:
+    from efb_telegram_master import TelegramChannel
 
 log = logging.getLogger(__name__)
 
@@ -66,7 +70,9 @@ START = 64 * 1024  # bytes read at most of a file that is only described
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args):  # no answer may send the request on to another address
+    def redirect_request(
+        self, req: urllib.request.Request, fp: IO[bytes], code: int, msg: str, headers: HTTPMessage, newurl: str
+    ) -> None:  # no answer may send the request on to another address
         return None
 
 
@@ -126,7 +132,7 @@ class Media:
 
     @property
     def bot_manager(self):
-        return self._bot_manager or coordinator.master.bot_manager
+        return self._bot_manager or cast("TelegramChannel", coordinator.master).bot_manager
 
     def get(self, message: str, max_side: int = 1024, key: Callable[[str], str] | None = None) -> list:
         """The message's picture shrunk to fit ``max_side`` and a description, or only the description, which has the
@@ -216,7 +222,7 @@ class Media:
             about |= {"size": given.file_size, "url": url}
             if not _is_picture(file):
                 return [about]
-            with _open(given.file_path) as source:
+            with _open(cast(str, given.file_path)) as source:  # Telegram gives one with every file
                 if max_side is None:
                     md5 = {"md5": original["md5"]} if original else {}
                     return [{**about, **md5, **_start(source)[1], "copy": "telegram"}]
@@ -302,10 +308,10 @@ class Media:
             if original:
                 with contextlib.suppress(Unavailable):
                     source = self._from_backup(original["url"], BACKUP_WAIT)
-            source = source or _open(self._file(file).file_path)
+            source = source or _open(cast(str, self._file(file).file_path))  # as above
         else:
             # A merged message without a file in Telegram has no picture of its own, only its parts have.
-            image = parts.pictures.get(part if part is not None else None if parts.merged else 1)
+            image = parts.pictures.get(part if part is not None else 0 if parts.merged else 1)  # no picture is 0
             if image is None:
                 raise ValueError(f"Message {message} has no file in Telegram")
             image = image or self._sighted(*parts.ids[number])
@@ -356,7 +362,7 @@ class Media:
         md5 = found[0]
         return {"md5": md5, "url": f"{self.backup}/{md5[:2]}/{md5[2:4]}/{md5}"}
 
-    def _from_backup(self, address: str, wait: float = 60) -> BinaryIO:
+    def _from_backup(self, address: str, wait: float = 60) -> HTTPResponse:
         """The picture at the address the message log has for it, fetched only if it is one of the backup server's."""
         if not (self.backup and re.fullmatch(re.escape(self.backup) + BACKUP_FILE, address)):
             log.warning("MCP bridge: a picture's address is not on the backup server; not fetched")
@@ -369,7 +375,7 @@ class Media:
             log.warning("MCP bridge: the backup server did not give a picture (%s)", type(error).__name__)
             raise Unavailable("the backup server does not give the picture now; try again later", 503) from None
 
-    def _from_mirror(self, names: list[str], wait: float = 60) -> BinaryIO:
+    def _from_mirror(self, names: list[str], wait: float = 60) -> HTTPResponse:
         """The first of these files that is in the folder of the QQ Zone mirror. It is only read, by GET."""
         if not self.saved:
             raise Unavailable("no files of QQ Zone posts are saved here; the message in Telegram may show it", 404)
@@ -384,8 +390,8 @@ class Media:
         try:
             for name in names:
                 answer = get(name)
-                if answer.status == 200:
-                    return answer
+                if answer.status == 200:  # which a refusal never has
+                    return cast(HTTPResponse, answer)
                 if answer.status != 404:
                     raise answer
             # A WebDAV server may give 405 for a folder that it has. While its disk is not mounted, it gives 404.
@@ -473,7 +479,7 @@ def _shown(data: bytes, about: dict, max_side: int) -> list:
         return [{**about, "error": "the picture cannot be shown; download the file from its url"}]
 
 
-def _open(path: str) -> BinaryIO:
+def _open(path: str) -> io.BufferedReader | HTTPResponse:
     """The file at a URL, or at a path, which is what a local Bot API server gives."""
     try:
         if not urlsplit(path).scheme:
