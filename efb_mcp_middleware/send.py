@@ -44,10 +44,12 @@ class Sender:
         self.rate = send_rate_per_minute
         self.echo_channels = set(echo_channels or [])
         self.echo_prefix = echo_prefix
-        self._sent: dict[str, deque[float]] = defaultdict(deque)
+        self._sent: dict[str, deque[float]] = defaultdict(deque[float])
         self._lock = threading.Lock()
 
-    def send(self, chat: str, text: str | None = None, image: str | None = None, reply_to: str | None = None) -> dict:
+    def send(
+        self, chat: str, text: str | None = None, image: str | None = None, reply_to: str | None = None
+    ) -> dict[str, object]:
         """Send to the slave chat ``chat`` (``<channel> <chat uid>``); blocking, call it off the event loop."""
         if "*" not in self.allowed and chat not in self.allowed:
             raise SendError(f"sending to {chat!r} is not allowed")
@@ -74,7 +76,7 @@ class Sender:
             raise SendError(f"the channel failed to send: {e}") from e
         if sent is None:
             raise SendError("the channel did not accept the message")
-        result = {"id": sent.uid, "chat": chat, "echoed": False}
+        result: dict[str, object] = {"id": sent.uid, "chat": chat, "echoed": False}
         if channel_id in self.echo_channels:
             echo_text = (self.echo_prefix + text) if text else self.echo_prefix.rstrip()
             echo = self._message(slave_chat, coordinator.master, echo_text, data, mime, target)

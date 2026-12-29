@@ -12,7 +12,7 @@ import json
 import re
 from base64 import b64decode, b64encode
 from pathlib import Path
-from typing import NamedTuple, cast
+from typing import Any, NamedTuple, cast
 from urllib.parse import parse_qs
 from urllib.request import Request
 
@@ -118,18 +118,18 @@ def files(row: MsgLog) -> list[list[str]]:
     found = QzonePost.get_or_none(QzonePost.key == row.slave_message_id)
     if found is None:
         return []
-    post = json.loads(found.raw)
+    post: dict[str, Any] = json.loads(found.raw)
     card, original = post.get("cell_left_thumb") or {}, post.get("original") or {}
     digest = hashlib.sha256(found.key.encode()).hexdigest()
 
     def names(place: str, *endings: str) -> list[str]:
         return [f"{digest[:2]}/{digest}-{place}.{ending}" for ending in endings]
 
-    def video(place: str, data: dict | None, *still: str) -> list[list[str]]:
+    def video(place: str, data: dict[str, Any] | None, *still: str) -> list[list[str]]:
         return [names(place, "mp4", *still)] if (data or {}).get("videourl") else []
 
-    def pictures(place: str, data: list | dict | None) -> list[list[str]]:
-        given = []
+    def pictures(place: str, data: list[dict[str, Any]] | dict[str, Any] | None) -> list[list[str]]:
+        given: list[list[str]] = []
         for picture in [data] if isinstance(data, dict) else data or []:  # a shared link has only one
             sizes = picture.get("photourl") or {}
             if (sizes.get("1") or sizes.get("0") or {}).get("url"):  # the mirror does not count one without
@@ -149,7 +149,7 @@ def files(row: MsgLog) -> list[list[str]]:
 def text(raw: str) -> str:
     """The text of a post: the note about an album, its title, its words, a shared link as [title] address and summary,
     and a post it passes on as 「author：words」."""
-    post = json.loads(raw)
+    post: dict[str, Any] = json.loads(raw)
     card, original = post.get("cell_left_thumb") or {}, post.get("original") or {}
     author = ((original.get("cell_userinfo") or {}).get("user") or {}).get("nickname")
     passed_on = _words(

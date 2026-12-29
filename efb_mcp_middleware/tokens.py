@@ -13,12 +13,16 @@ import secrets
 from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from telegram.constants import ChatType, ParseMode
 from telegram.ext import ApplicationHandlerStop, CommandHandler, filters
 
 if TYPE_CHECKING:
+    from efb_telegram_master.bot_manager import TelegramBotManager
+    from telegram import Update, User
+    from telegram.ext import ContextTypes
+
     from .oauth import OAuth
 
 log = logging.getLogger(__name__)
@@ -153,14 +157,16 @@ class Command:
         )
         return answer, code, lambda: self.oauth.allow(code)
 
-    async def __call__(self, update, context) -> None:
+    async def __call__(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         message = update.message
+        assert message is not None  # add_command asks only for messages
         notice = None if message.chat.type == ChatType.PRIVATE else "The answer is in your private chat with me."
         try:
-            answer, secret, change = self.plan(context.args)
+            answer, secret, change = self.plan(cast("list[str]", context.args))  # a CommandHandler sets them
             # Sent before it counts: if Telegram refuses the message, everything stays as it is.
             with unlogged(secret):
-                await context.bot.send_message(update.effective_user.id, answer, parse_mode=ParseMode.HTML)
+                admin = cast("User", update.effective_user)  # the filter lets only an admin's message here
+                await context.bot.send_message(admin.id, answer, parse_mode=ParseMode.HTML)
             if change:
                 change()
         except Exception as error:  # noqa: BLE001 - only its type is logged, which cannot hold the token
@@ -178,7 +184,7 @@ class Command:
         raise ApplicationHandlerStop
 
 
-def add_command(bot_manager, command: Command) -> None:
+def add_command(bot_manager: TelegramBotManager, command: Command) -> None:
     """Have ETM's bot answer ``/mcp`` from ETM's admins. Everyone else's goes to ETM, which ignores them."""
     allowed = filters.User(user_id=bot_manager.admins) & filters.UpdateType.MESSAGE
     bot_manager.dispatcher.add_handler(CommandHandler("mcp", command, filters=allowed), group=HANDLER_GROUP)

@@ -8,7 +8,7 @@ who gets in: tokens, and clients signed in by OAuth.
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from ehforwarderbot import coordinator, utils
 from ehforwarderbot.middleware import Middleware
@@ -30,7 +30,7 @@ __version__ = "0.1.0"
 
 log = logging.getLogger(__name__)
 
-DEFAULTS = {
+DEFAULTS: dict[str, Any] = {  # and what config.yaml has over them
     "listen": "127.0.0.1:8766",
     "timezone": "Asia/Shanghai",
     "chats": ["*"],
@@ -42,7 +42,7 @@ DEFAULTS = {
 }
 
 
-def load_config() -> dict:
+def load_config() -> dict[str, Any]:
     """The bridge's settings over DEFAULTS."""
     path = utils.get_config_path(McpBridgeMiddleware.middleware_id)
     return {**DEFAULTS, **((YAML(typ="safe").load(path) if path.exists() else None) or {})}

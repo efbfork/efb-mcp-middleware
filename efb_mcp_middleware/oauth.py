@@ -180,7 +180,7 @@ class ClientRequest(Request):
     if they came in a Basic header or there is no secret; with the secret hashed, as it is stored; and without a scope."""
 
     # Starlette's form() can also be entered with async with; the SDK's handlers only await it.
-    async def form(self, **limits) -> FormData:  # pyrefly: ignore[bad-override]
+    async def form(self, **limits: int) -> FormData:  # pyrefly: ignore[bad-override]
         fields = {name: value for name, value in (await super().form(**limits)).items() if name != "scope"}
         scheme, _, basic = self.headers.get("Authorization", "").partition(" ")
         if scheme.lower() == "basic":

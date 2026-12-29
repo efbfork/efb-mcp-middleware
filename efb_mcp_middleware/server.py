@@ -16,7 +16,7 @@ import stat
 import sys
 import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from typing import Annotated, BinaryIO, Literal, TypeVar, cast
 from urllib.parse import quote
 
@@ -34,10 +34,11 @@ from pydantic import Field
 from pydantic_core import to_json
 from starlette.requests import Request
 from starlette.responses import PlainTextResponse, Response, StreamingResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .media import Download, Media, Unavailable
 from .oauth import MAX_BODY, OAuth
-from .read import Reader, Running
+from .read import Message, Reader, Running
 from .send import Sender, SendError
 from .tokens import Tokens, replace_file
 
@@ -153,7 +154,7 @@ class Links:
         expires = int(time.time()) + LINK_LIFE
         return f"{number}.{expires}.{self.sign(target, number, expires, identity)}"
 
-    def opens(self, scope) -> bool:
+    def opens(self, scope: Scope) -> bool:
         """Whether the request has a key for exactly its path and part. What is signed is the text as it was sent, so no
         other spelling of the path or the numbers passes."""
         sent = QUERY.fullmatch(scope["query_string"].decode("latin-1"))
@@ -194,16 +195,16 @@ def attachment(name: str) -> str:
     return f"attachment; filename=\"{plain}\"; filename*=UTF-8''{quote(name, safe='')}"
 
 
-def as_table(answer: dict) -> dict:
+def as_table(answer: Mapping[str, object]) -> dict[str, object]:
     """The short form of an answer: each message as a list of the values of ``columns``, and after them, if any are set,
     a dict of its other fields. The chat is a column only if the messages are from several."""
     keys = ("message", "messages", "before", "after", "candidates")
-    found = {key: value for key, value in answer.items() if key in keys}
+    found = {key: cast("Message | list[Message]", value) for key, value in answer.items() if key in keys}
     messages = [message for value in found.values() for message in (value if isinstance(value, list) else [value])]
     chats = {message["chat"] for message in messages}
     columns = ["time", "id", *(["chat"] if len(chats) > 1 else []), "name", "uid", "type", "text"]
 
-    def row(message: dict) -> list:
+    def row(message: Message) -> list[object]:
         fields = {**message, **message["from"]}
         more = {key: value for key, value in fields.items() if value and key not in ("chat", "from", *columns)}
         return [*(fields[column] for column in columns), *([more] if more else [])]
@@ -216,10 +217,10 @@ def as_table(answer: dict) -> dict:
     }
 
 
-def compact(result):
+def compact(result: object) -> object:
     """What a tool returns, with each dict as the JSON the SDK makes of it, but without its indentation."""
     if isinstance(result, list):
-        return [compact(item) for item in result]
+        return [compact(item) for item in cast("list[object]", result)]
     return to_json(result, fallback=str).decode() if isinstance(result, dict) else result
 
 
@@ -251,7 +252,7 @@ async def unless_given_up(request: Request | None, stop: Callable[[], object], w
     return cast(T, result)  # None only once the client has given up, and then nobody reads the answer
 
 
-def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
+def build(reader: Reader, sender: Sender, media: Media) -> MCPServer[object]:
     server = MCPServer(
         "efb",
         instructions="Chats bridged by EH Forwarder Bot (QQ, WeChat) into Telegram. Message ids are "
@@ -276,7 +277,7 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
 
         return await anyio.to_thread.run_sync(run)
 
-    async def limited(context: Context, running: Running, work: Callable[[], T], wide: bool) -> T:
+    async def limited(context: Context[object, Request], running: Running, work: Callable[[], T], wide: bool) -> T:
         """What ``work`` returns, which reads until the time of ``running`` is up, waiting included, or the client gives
         up. If it is ``wide``, no other such call runs meanwhile."""
 
@@ -294,17 +295,18 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
 
         return await unless_given_up(context.request_context.request, running.stop, in_turn)
 
-    def tool(fn) -> None:
+    def tool(fn: Callable[..., object]) -> None:
         """Register ``fn``, which runs in a worker thread unless it is async. A refusal becomes an error result for the
         agent."""
 
         @functools.wraps(fn)
-        async def run(**kwargs):
+        async def run(**kwargs: object) -> object:
             if "from" in kwargs:  # a Python keyword, so the function takes it as from_
                 kwargs["from_"] = kwargs.pop("from")
             call = functools.partial(fn, **kwargs)
             try:
-                return compact(await (call() if inspect.iscoroutinefunction(fn) else in_thread(call)))
+                pending = cast(Awaitable[object], call()) if inspect.iscoroutinefunction(fn) else in_thread(call)
+                return compact(await pending)
             except (ValueError, SendError) as error:
                 # The SDK logs this text, and an agent may have given a link where a message id belongs.
                 raise ToolError(KEY.sub("key=...", str(error))) from None
@@ -321,7 +323,7 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         ] = 50,
         topic_group: TopicGroup = None,
         source: Source = None,
-    ) -> dict:
+    ) -> Mapping[str, object]:
         """Chats, most recently active first, with the last message time and the number of messages since
         active_since (default: the last 7 days), and the Telegram topic each is bridged to. query matches name, alias
         or chat id; type is group or private. With active_since only chats active since then, with topic_group only
@@ -330,13 +332,13 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         return reader.list_chats(query, type, active_since, limit, topic_group, source)
 
     @tool
-    def get_chat(chat: TopicOrChat) -> dict:
+    def get_chat(chat: TopicOrChat) -> Mapping[str, object]:
         """A chat and the members seen in its messages of the last 7 days."""
         return reader.get_chat(chat)
 
     @tool
     async def get_messages(
-        context: Context,
+        context: Context[object, Request],
         chat: TopicOrChat | None = None,
         before: str | None = None,
         after: str | None = None,
@@ -344,7 +346,7 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         limit: Limit = 50,
         topic_group: TopicGroup = None,
         short: Short = False,
-    ) -> dict:
+    ) -> Mapping[str, object]:
         """Messages of a chat, or of all chats in a topic group, in time order: the newest, or those before/after a time
         or message id (one from another chat counts as its time). To follow chats, use get_updates; for a sender or a
         type in all chats, use search_messages. While has_more, pass cursor as before (or as after, if this call had
@@ -366,7 +368,7 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
 
     @tool
     async def search_messages(
-        context: Context,
+        context: Context[object, Request],
         query: Annotated[
             str,
             Field(
@@ -383,7 +385,7 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         type: Type = None,
         source: Source = None,
         short: Short = False,
-    ) -> dict:
+    ) -> Mapping[str, object]:
         """Messages whose text has all words of query (case ignored), newest first, between since and until: by default
         the last 7 days. The sender's name is not searched; for that use from. Of a card of type link, the title,
         address and description that text shows are not searched either: list such cards with type and no query. Of a
@@ -409,7 +411,7 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         chat: TopicOrChat | None = None,
         context: Annotated[int, Field(ge=0, le=50)] = 10,
         short: Short = False,
-    ) -> dict:
+    ) -> Mapping[str, object]:
         """Find one message and return it with context messages either side. Several matches come back as
         candidates to choose from; if candidates is empty, nothing was found."""
         answer = reader.locate(ref, chat, context)
@@ -421,7 +423,7 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         chats: list[TopicOrChat] | None = None,
         topic_group: TopicGroup = None,
         short: Short = False,
-    ) -> dict:
+    ) -> Mapping[str, object]:
         """To follow chats, all or those given: the messages that arrived after since, including parts added later to a
         merged message, in arrival order, and the cursor to give as since next time. At most about 100 messages per
         call: while has_more, call again with the cursor. A message shows up here a minute after it arrives."""
@@ -433,13 +435,13 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         message: Annotated[
             str | list[str], Field(description="A message id, or a list of ids, which is answered as with urls_only")
         ],
-        context: Context,
+        context: Context[object, Request],
         max_side: Annotated[int, Field(ge=64, le=2048)] = 1024,
         urls_only: Annotated[
             bool,
             Field(description="No pictures, only descriptions: of a message without #n, one for each of its files"),
         ] = False,
-    ) -> list | dict:
+    ) -> list[object] | dict[str, object]:
         """The picture of a photo, sticker, animation (its first frame) or picture file, shrunk to fit max_side; for
         other kinds only a description. The description of a file has its size and a url, to GET as it is, for example
         with curl, or to give to the user to open. With a key in it, the url needs no header and works for an hour; it
@@ -458,7 +460,7 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         from the backup server: it is the original if its MD5 is md5. A call gives at most 50 files; call again with the
         ids in left."""
         request = context.request_context.request
-        key = request and request.scope.get("media_key")
+        key = cast("Callable[[str], str] | None", request and request.scope.get("media_key"))
         if urls_only or isinstance(message, list):
             return media.describe(message if isinstance(message, list) else [message], key)
         return media.get(message, max_side, key)
@@ -519,14 +521,16 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         text: str | None = None,
         image: Annotated[str | None, Field(description="base64, or a file path on the EFB host")] = None,
         reply_to: Annotated[str | None, Field(description="A message id of the same chat")] = None,
-    ) -> dict:
+    ) -> Mapping[str, object]:
         """Send text, an image or both to a chat as yourself, only where the configuration allows it."""
         return sender.send(chat, text, image, reply_to)
 
     return server
 
 
-def http_app(server: MCPServer, tokens: Tokens, public_host: str | None = None, oauth: OAuth | None = None):
+def http_app(
+    server: MCPServer[object], tokens: Tokens, public_host: str | None = None, oauth: OAuth | None = None
+) -> ASGIApp:
     """The server's ASGI app, with /mcp and /media/<message id>; every HTTP request must carry
     ``Authorization: Bearer <token>`` with a token that is one of ``tokens`` at that moment, or, for one file, the key
     from get_media. ``public_host`` is a further Host (and, over https, Origin) to allow, the name a reverse proxy or
@@ -542,7 +546,7 @@ def http_app(server: MCPServer, tokens: Tokens, public_host: str | None = None, 
     sessionless = server.streamable_http_app(transport_security=security, stateless_http=True)
 
     @contextlib.asynccontextmanager
-    async def lifespan(_):
+    async def lifespan(_: object) -> AsyncGenerator[None, None]:
         async with sessions.run(), sessionless.router.lifespan_context(sessionless):
             yield
 
@@ -555,7 +559,7 @@ def http_app(server: MCPServer, tokens: Tokens, public_host: str | None = None, 
     hosts_check = TransportSecurityMiddleware(security)  # the SDK applies it to /mcp only
     links = Links(tokens, oauth)
 
-    async def guarded(scope, receive, send):
+    async def guarded(scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http" and scope["raw_path"] in open_paths:
             answer = await hosts_check.validate_request(Request(scope)) or open_app
             return await answer(scope, receive, send)
@@ -601,7 +605,7 @@ def bind_unix(path: str) -> socket.socket:
     return sock
 
 
-def serve(app, listen: str) -> uvicorn.Server | None:
+def serve(app: ASGIApp, listen: str) -> uvicorn.Server | None:
     """Run ``app`` in a daemon thread, off EFB's main thread (uvicorn then installs no signal handlers), on
     ``host:port`` or ``unix:<path>``. If the address is taken, the error is logged and the thread ends (or, for a
     socket that cannot be created, nothing starts); EFB keeps running."""
