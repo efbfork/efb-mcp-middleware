@@ -48,7 +48,7 @@ class Tokens:
     """The accepted tokens by number, each as its SHA-256 and creation date, kept in a 600 file. ``listed`` is replaced
     whole and never edited, so the HTTP server's thread can read it at any time."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path) -> None:
         self.path = path
         self.listed: dict[int, dict[str, str]] = {}
         try:
@@ -96,7 +96,7 @@ def unlogged(token: str | None):
 class Command:
     """``/mcp`` in any chat of the bot. The answer goes to the admin's private chat; a group only hears that it did."""
 
-    def __init__(self, tokens: Tokens, oauth: OAuth, timezone: datetime.tzinfo, public_host: str | None):
+    def __init__(self, tokens: Tokens, oauth: OAuth, timezone: datetime.tzinfo, public_host: str | None) -> None:
         self.tokens, self.oauth, self.timezone, self.public_host = tokens, oauth, timezone, public_host
 
     def overview(self, first: str = "") -> str:

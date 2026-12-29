@@ -83,7 +83,7 @@ class Unavailable(Exception):
     """A file Telegram or the backup server does not give, with the reason, which names no URL or path, and the HTTP
     status for it."""
 
-    def __init__(self, reason: str, status: int):
+    def __init__(self, reason: str, status: int) -> None:
         super().__init__(reason)
         self.status = status
 
@@ -121,7 +121,7 @@ class Media:
         url: str = "http://127.0.0.1:8766",
         backup: str | None = None,
         saved: qzone.Saved | None = None,
-    ):
+    ) -> None:
         self.reader = reader
         self._bot_manager = bot_manager
         self.url = url
@@ -329,7 +329,7 @@ class Media:
         # Where there may be two copies, the next download can give the other one.
         return Download(source, size, parts.names.get(number), resumable=original is None)
 
-    def _original(self, row, logged: dict, source: tuple[str, str] | None) -> dict | None:
+    def _original(self, row: MsgLog, logged: dict, source: tuple[str, str] | None) -> dict | None:
         """The MD5 and the backup server's address of the picture that Telegram has a copy of, if they are known: from
         the message log, which has ``logged`` for it, or for a QQ picture from the sightings, which do not tell whether
         the server has it; {} if these cannot be read now. ``source`` is the chat and slave message id of its part, or
@@ -435,7 +435,7 @@ def _is_picture(row: MsgLog) -> bool:
     return row.media_type in PICTURES or row.media_type == "Document" and kind
 
 
-def _parts(row, saved: list[list[str]]) -> Parts:
+def _parts(row: MsgLog, saved: list[list[str]]) -> Parts:
     """The parts of a message. The row's pickle has pictures that had not reached Telegram as ``images``: {(chat, slave
     message id): {"md5", "url" if the backup server has a copy}}. The pictures of an album upload that have no part of
     their own are there as <id of the card>_<n> and are numbered after the parts; not those of a recalled card. A picture

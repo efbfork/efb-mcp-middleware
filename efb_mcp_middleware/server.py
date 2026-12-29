@@ -35,7 +35,7 @@ from pydantic_core import to_json
 from starlette.requests import Request
 from starlette.responses import PlainTextResponse, Response, StreamingResponse
 
-from .media import Media, Unavailable
+from .media import Download, Media, Unavailable
 from .oauth import MAX_BODY, OAuth
 from .read import Reader, Running
 from .send import Sender, SendError
@@ -131,7 +131,7 @@ class Links:
     """The keys with which the URL from get_media opens one file for an hour without a header. Each belongs to the token
     or sign-in that asked for it and ends with it. What signs them is kept in a 600 file, so a restart ends none."""
 
-    def __init__(self, tokens: Tokens, oauth: OAuth | None):
+    def __init__(self, tokens: Tokens, oauth: OAuth | None) -> None:
         self.tokens, self.oauth = tokens, oauth
         self.secret = secrets.token_hex(32).encode()
         path = tokens.path.with_name("links.key")
@@ -294,7 +294,7 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
 
         return await unless_given_up(context.request_context.request, running.stop, in_turn)
 
-    def tool(fn):
+    def tool(fn) -> None:
         """Register ``fn``, which runs in a worker thread unless it is async. A refusal becomes an error result for the
         agent."""
 
@@ -469,7 +469,7 @@ def build(reader: Reader, sender: Sender, media: Media) -> MCPServer:
         it, or the one range of bytes asked for. Its type is not told here, so that a browser never opens what somebody
         sent."""
 
-        def opened():
+        def opened() -> Download:
             part = request.query_params.get("part")
             number = None if part is None else int(part)  # not a number: a 404, as for a bad id
             with calls:  # not while the file is sent: that needs no database connection

@@ -83,7 +83,7 @@ class McpBridgeMiddleware(Middleware):
     middleware_name = "MCP bridge"
     __version__ = __version__
 
-    def __init__(self, instance_id: InstanceID | None = None):
+    def __init__(self, instance_id: InstanceID | None = None) -> None:
         super().__init__(instance_id)
         config = load_config()
         reader = Reader(config["timezone"], config["chats"])

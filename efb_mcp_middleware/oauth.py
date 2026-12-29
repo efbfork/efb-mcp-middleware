@@ -194,7 +194,7 @@ class OAuth(OAuthAuthorizationServerProvider[Code, RefreshToken, AccessToken]):
     """The sign-ins by number, in a 600 file, and in memory whatever is not approved yet. The HTTP server's thread and
     /mcp both change them, so every change holds ``lock``. ``listed`` is replaced whole, as in Tokens."""
 
-    def __init__(self, path: Path, url: str, timezone: datetime.tzinfo, tokens: Tokens):
+    def __init__(self, path: Path, url: str, timezone: datetime.tzinfo, tokens: Tokens) -> None:
         self.path, self.url, self.timezone = path, url, timezone
         self.lock = threading.RLock()
         self.waiting: dict[str, Waiting] = {}

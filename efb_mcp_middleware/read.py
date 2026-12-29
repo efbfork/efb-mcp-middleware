@@ -23,7 +23,7 @@ from efb_telegram_master.aggregate import member_message
 from efb_telegram_master.db import MsgLog, MsgLogMember, SlaveChatInfo, TopicAssoc, database
 from efb_telegram_master.db_runtime import connection_scope
 from ehforwarderbot import coordinator
-from peewee import SQL, Asc, Desc, Function, OperationalError, PostgresqlDatabase, Select, ValuesList, fn
+from peewee import SQL, Asc, Desc, Function, Node, OperationalError, PostgresqlDatabase, Select, ValuesList, fn
 from peewee import Tuple as Key
 from telegram.error import BadRequest, Forbidden
 from telegram.helpers import escape_markdown
@@ -248,7 +248,9 @@ def other_pictures(images: dict, ids: dict[int, tuple[str, str]], gone: set[int]
     return dict(enumerate(others, len(ids) + 1))
 
 
-def _album_card(message: dict, n: int, ids: dict[int, tuple[str, str]], files, gone: set[int], images: dict) -> dict:
+def _album_card(
+    message: dict, n: int, ids: dict[int, tuple[str, str]], files: dict[int, MsgLog], gone: set[int], images: dict
+) -> dict:
     """The fields that only ``message``, part ``n`` of its row, has if it is a QQ card about a group album; {} for any
     other. The pictures of an upload are the one it may have itself and those with the slave message id <its own>_<n>, by
     the ids that get_media takes."""
@@ -302,7 +304,7 @@ def _of_source(chat: str, source: str | None) -> bool:
     return not source or (chat.partition(" ")[0] == source.removeprefix("-")) != source.startswith("-")
 
 
-def _pickled(text, pickled=MsgLog.pickle):
+def _pickled(text: bytes | Node, pickled=MsgLog.pickle):
     """Whether a row's pickle has ``text``, in UTF-8, somewhere in it."""
     # By its full name PostgreSQL's position takes the same arguments as SQLite's instr.
     name = "pg_catalog.position" if isinstance(database.obj, PostgresqlDatabase) else "instr"
@@ -340,7 +342,7 @@ def _beyond(time: datetime.datetime, row_id: str | None, later: bool):
 class Running:
     """A search while it runs. Its time counts from here, and another thread can stop it."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.end = monotonic() + SEARCH_TIME
         self.stopped = False
         self.connection = None  # PostgreSQL's, while a query of the search runs on it
@@ -427,14 +429,14 @@ def _scan(
 
 
 class Reader:
-    def __init__(self, timezone: str = "Asia/Shanghai", chats: list[str] | tuple[str, ...] = ("*",)):
+    def __init__(self, timezone: str = "Asia/Shanghai", chats: list[str] | tuple[str, ...] = ("*",)) -> None:
         self.tz = ZoneInfo(timezone)
         self.chats = list(chats)
         self.titles: dict[str, str | None] = {}  # topic groups' titles; None: Telegram does not tell this bot
 
     # ---- tools
 
-    def list_chats(self, query=None, type=None, active_since=None, limit=50, topic_group=None, source=None) -> dict:
+    def list_chats(self, query=None, type=None, active_since=None, limit: int = 50, topic_group=None, source=None) -> dict:
         """Chats with their topic, last message time and the number of Telegram messages (an aggregate counts once)
         since ``active_since`` (default: the last 7 days). With ``active_since`` only chats active since then, with
         ``topic_group`` only chats with a topic in it, with ``source`` only chats of this channel, or with "-" before it
@@ -512,7 +514,7 @@ class Reader:
         return result
 
     def get_messages(
-        self, chat=None, before=None, after=None, from_=None, limit=50, topic_group=None, running=None
+        self, chat=None, before=None, after=None, from_=None, limit: int = 50, topic_group=None, running=None
     ) -> dict:
         """Messages of ``chat``, or of all chats with a topic in ``topic_group``, in time order: the newest ``limit``,
         or those before/after a time or message id. ``from_`` is "me", "others", a member's uid or name. While
@@ -551,7 +553,7 @@ class Reader:
                 clauses.append(_beyond(end[0], end[1], later=descending))
             found: list[dict] = []
 
-            def take(row, *edges):
+            def take(row: MsgLog, *edges) -> None:
                 """Add the row's messages between the times given, in scan order, only children past each (anchor row, n)
                 edge."""
                 items = [
@@ -567,14 +569,14 @@ class Reader:
                     if _matches(message, sender):
                         found.append(message)
 
-            def take_page(rows):
+            def take_page(rows) -> None:
                 for row in rows:
                     if len(found) > limit:
                         break
                     take(row)
 
             if start and start[2]:
-                take(self.row(start[1]), (start, True), (end, False))
+                take(cast(MsgLog, self.row(start[1])), (start, True), (end, False))  # _position found it
             begin = (origin, start and start[1])
             edge, exhausted = _scan(
                 [*clauses, *_may_match(sender, None)],
@@ -592,7 +594,7 @@ class Reader:
             end_children = end and end[2] and (not start or end[1] != start[1])
             end_beyond = end_children and end[0] > boundary
             if exhausted and len(found) <= limit and end_children and not end_beyond:
-                take(self.row(end[1]), (end, False))
+                take(cast(MsgLog, self.row(end[1])), (end, False))  # as above
             cursor, border = None, until if descending else since
             if len(found) > limit:
                 cursor = _resume(found[limit - 1]["id"], border, not descending)
@@ -619,12 +621,12 @@ class Reader:
 
     def search_messages(
         self,
-        query="",
+        query: str = "",
         chat=None,
         from_=None,
         since=None,
         until=None,
-        limit=30,
+        limit: int = 30,
         topic_group=None,
         type=None,
         source=None,
@@ -646,7 +648,7 @@ class Reader:
         notes: list[str] = []
         found: list[dict] = []
 
-        def take(rows, below=None) -> bool:
+        def take(rows: list[MsgLog], below=None) -> bool:
             """Add the hits of ``rows`` between the times given, newest first, only the children numbered below ``below``
             if given. False if the search's time was up before it had their texts."""
             rows = [row for row in rows if _of_source(row.slave_origin_uid, source)]  # until may be of another source
@@ -693,7 +695,7 @@ class Reader:
                 clauses.append(~theirs if source.startswith("-") else theirs)
             floor = start - AGGREGATE_SPAN  # rows from here on can have parts after start
             if below:
-                take([self.row(cast(str, anchor))], below)  # only a place with a message id has a part number
+                take([cast(MsgLog, self.row(cast(str, anchor)))], below)  # only a message id has a part number
             # Also in one chat reading the pickles of weeks for a sender or type can take longer than a search may.
             several = chats is None or len(chats) > 1
             edge, exhausted = _scan(
@@ -727,7 +729,7 @@ class Reader:
             "until": self._out(end),
         }
 
-    def locate(self, ref: str, chat=None, context=10) -> dict:
+    def locate(self, ref: str, chat=None, context: int = 10) -> dict:
         """Find a message by Telegram link, master_msg_id (or its alt, optionally with #n), time, or slave message
         id (without ``chat``: of the last 30 days), and return it with ``context`` messages either side. Several matches in different chats come back as
         ``candidates`` for the agent to choose from; nothing found is an empty ``candidates``."""
@@ -890,7 +892,7 @@ class Reader:
             items.append((child["received_time"], n, message))
         return items
 
-    def _message(self, message_id, row, time, sender, kind, text, reply_to) -> dict:
+    def _message(self, message_id: str, row: MsgLog, time, sender, kind, text, reply_to) -> dict:
         return {
             "id": message_id,
             "chat": row.slave_origin_uid,
@@ -1251,7 +1253,7 @@ class Reader:
     def _chat_id(info: SlaveChatInfo) -> str:
         return f"{info.slave_channel_id} {info.slave_chat_uid}"
 
-    def _chat(self, chat: str, info: SlaveChatInfo | None, last, count) -> dict:
+    def _chat(self, chat: str, info: SlaveChatInfo | None, last, count: int) -> dict:
         return {
             "chat": chat,
             "name": info and info.slave_chat_name,

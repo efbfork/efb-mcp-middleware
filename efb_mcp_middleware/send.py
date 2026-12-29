@@ -18,6 +18,7 @@ from efb_telegram_master.aggregate import MemberStatus, member_message
 from efb_telegram_master.db import database
 from efb_telegram_master.db_runtime import connection_scope
 from ehforwarderbot import Message, MsgType, coordinator
+from ehforwarderbot.channel import MasterChannel, SlaveChannel
 from ehforwarderbot.chat import Chat, ChatMember
 from ehforwarderbot.types import ChatID, MessageID, ModuleID
 from PIL import Image, UnidentifiedImageError
@@ -38,7 +39,7 @@ class Sender:
         send_rate_per_minute: int = 5,
         echo_channels: list[str] | None = None,
         echo_prefix: str = "🤖 ",
-    ):
+    ) -> None:
         self.allowed = set(send_allowed_chats or [])
         self.rate = send_rate_per_minute
         self.echo_channels = set(echo_channels or [])
@@ -97,7 +98,14 @@ class Sender:
             window.append(now)
 
     @staticmethod
-    def _message(chat: Chat, deliver_to, text: str, data: bytes | None, mime: str | None, target) -> Message:
+    def _message(
+        chat: Chat,
+        deliver_to: MasterChannel | SlaveChannel,
+        text: str,
+        data: bytes | None,
+        mime: str | None,
+        target: Message | None,
+    ) -> Message:
         message = Message(
             chat=chat,
             author=cast(ChatMember, chat.self),  # send() refuses a chat without one
@@ -167,7 +175,9 @@ def _reply_target(chat: Chat, chat_id: str, reply_to: str) -> Message:
     return _target(chat, child["source_id"], quoted.text, quoted.type, child["author_uid"], child["author_name"])
 
 
-def _target(chat: Chat, uid: str, text: str, msg_type: MsgType, author_uid: str | None, author_name: str | None):
+def _target(
+    chat: Chat, uid: str, text: str, msg_type: MsgType, author_uid: str | None, author_name: str | None
+) -> Message:
     """A minimum message for the slave to quote."""
     member = member_uid(author_uid) if author_uid and " " in author_uid else ""
     if member == SELF:
