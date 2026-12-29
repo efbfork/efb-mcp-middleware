@@ -391,9 +391,12 @@ and the Access application, and remove `public_host`.
    `mcp.bridge` folder in the profile. The packages it pulled in (`mcp` and its dependencies) stay; they are unused.
 3. On your computer, run `claude mcp remove -s user efb` (`codex mcp remove efb`) and delete `~/.config/efb-mcp`.
 
-## Tests
+## Development
+
+`uv sync` sets up the environment, with ETM from the fork's `dev` branch.
 
 ```bash
-uv pip install -e '.[tests]'   # in an environment that also has the ETM fork
-pytest
+uv sync
+uv run pytest
+uv run pyrefly check
 ```

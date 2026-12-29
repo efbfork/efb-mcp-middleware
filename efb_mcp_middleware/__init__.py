@@ -8,6 +8,7 @@ who gets in: tokens, and clients signed in by OAuth.
 from __future__ import annotations
 
 import logging
+from typing import TYPE_CHECKING, Any, cast
 
 from ehforwarderbot import coordinator, utils
 from ehforwarderbot.middleware import Middleware
@@ -22,11 +23,14 @@ from .send import Sender
 from .server import LOCAL, build, http_app, serve
 from .tokens import Command, Tokens, add_command
 
+if TYPE_CHECKING:  # ETM is the master channel at run time, not a dependency of this package
+    from efb_telegram_master import TelegramChannel
+
 __version__ = "0.1.0"
 
 log = logging.getLogger(__name__)
 
-DEFAULTS = {
+DEFAULTS: dict[str, Any] = {  # and what config.yaml has over them
     "listen": "127.0.0.1:8766",
     "timezone": "Asia/Shanghai",
     "chats": ["*"],
@@ -38,7 +42,7 @@ DEFAULTS = {
 }
 
 
-def load_config() -> dict:
+def load_config() -> dict[str, Any]:
     """The bridge's settings over DEFAULTS."""
     path = utils.get_config_path(McpBridgeMiddleware.middleware_id)
     return {**DEFAULTS, **((YAML(typ="safe").load(path) if path.exists() else None) or {})}
@@ -79,7 +83,7 @@ class McpBridgeMiddleware(Middleware):
     middleware_name = "MCP bridge"
     __version__ = __version__
 
-    def __init__(self, instance_id: InstanceID | None = None):
+    def __init__(self, instance_id: InstanceID | None = None) -> None:
         super().__init__(instance_id)
         config = load_config()
         reader = Reader(config["timezone"], config["chats"])
@@ -104,7 +108,8 @@ class McpBridgeMiddleware(Middleware):
             )
             oauth = OAuth(path, "http://127.0.0.1:8766", reader.tz, tokens)
         try:
-            add_command(coordinator.master.bot_manager, Command(tokens, oauth, reader.tz, config["public_host"]))
+            master = cast("TelegramChannel", coordinator.master)
+            add_command(master.bot_manager, Command(tokens, oauth, reader.tz, config["public_host"]))
         except Exception as error:  # noqa: BLE001 - ETM's internals; without them the bridge still serves the tokens it has
             log.error("MCP bridge: no /mcp command in Telegram: %s: %s", type(error).__name__, error)
         media = Media(reader, url=url, backup=backup_server(), saved=saved_posts())

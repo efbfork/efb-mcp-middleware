@@ -20,9 +20,10 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPMessage, HTTPResponse
 from itertools import zip_longest
 from time import monotonic
-from typing import BinaryIO, NamedTuple
+from typing import IO, TYPE_CHECKING, Any, BinaryIO, NamedTuple, cast
 from urllib.parse import urlsplit
 
 import magic
@@ -37,7 +38,13 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from telegram.error import BadRequest, InvalidToken
 
 from . import qzone
-from .read import FAILED_PICTURE, Reader, other_pictures, parse_message_id, part_files
+from .read import FAILED_PICTURE, Picture, Reader, other_pictures, parse_message_id, part_files
+
+if TYPE_CHECKING:
+    from efb_telegram_master import TelegramChannel
+    from efb_telegram_master.aggregate import AggregatePayload
+    from efb_telegram_master.bot_manager import TelegramBotManager
+    from telegram import File
 
 log = logging.getLogger(__name__)
 
@@ -66,7 +73,9 @@ START = 64 * 1024  # bytes read at most of a file that is only described
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args):  # no answer may send the request on to another address
+    def redirect_request(
+        self, req: urllib.request.Request, fp: IO[bytes], code: int, msg: str, headers: HTTPMessage, newurl: str
+    ) -> None:  # no answer may send the request on to another address
         return None
 
 
@@ -77,7 +86,7 @@ class Unavailable(Exception):
     """A file Telegram or the backup server does not give, with the reason, which names no URL or path, and the HTTP
     status for it."""
 
-    def __init__(self, reason: str, status: int):
+    def __init__(self, reason: str, status: int) -> None:
         super().__init__(reason)
         self.status = status
 
@@ -89,7 +98,7 @@ class Parts(NamedTuple):
     files: dict[int, MsgLog]  # the rows of its files in Telegram; 0 if nothing tells which part the file is of
     # What the message log has of its other pictures, {} for one it only says has failed. For a picture or video of a QQ
     # Zone post: {"saved": the names its file can have}.
-    pictures: dict[int, dict]
+    pictures: dict[int, Picture]
     ids: dict[int, tuple[str, str]]  # chat and slave message id of every part
     gone: set[int]  # recalled, or moved to a message of their own
     names: dict[int, str]  # the file names that are known
@@ -111,11 +120,11 @@ class Media:
     def __init__(
         self,
         reader: Reader,
-        bot_manager=None,
+        bot_manager: TelegramBotManager | None = None,
         url: str = "http://127.0.0.1:8766",
         backup: str | None = None,
         saved: qzone.Saved | None = None,
-    ):
+    ) -> None:
         self.reader = reader
         self._bot_manager = bot_manager
         self.url = url
@@ -125,10 +134,10 @@ class Media:
         self._one_query = threading.Lock()
 
     @property
-    def bot_manager(self):
-        return self._bot_manager or coordinator.master.bot_manager
+    def bot_manager(self) -> TelegramBotManager:
+        return self._bot_manager or cast("TelegramChannel", coordinator.master).bot_manager
 
-    def get(self, message: str, max_side: int = 1024, key: Callable[[str], str] | None = None) -> list:
+    def get(self, message: str, max_side: int = 1024, key: Callable[[str], str] | None = None) -> list[object]:
         """The message's picture shrunk to fit ``max_side`` and a description, or only the description, which has the
         size and download URL of a file; the same again for each picture that never reached Telegram, or why it cannot be
         given. A merged message without #n gives the first of its files in Telegram. The backup server's copy of a
@@ -138,12 +147,12 @@ class Media:
         numbers = [n] if n else [*sorted(parts.files)[:1], *missing] or [0]  # 0: there is only text
         return [item for i in numbers for item in self._part(message, row, parts, i, max_side, key)]
 
-    def describe(self, messages: list[str], key: Callable[[str], str] | None = None) -> dict:
+    def describe(self, messages: list[str], key: Callable[[str], str] | None = None) -> dict[str, object]:
         """The descriptions that get() gives, without the pictures and from no more than the start of each file: in
         ``files`` one for each id, for a message without #n one for each file or picture in it. ``left`` has the ids to
         call again with, if there are more than MAX_FILES or DESCRIBE_TIME was up."""
         look_up = functools.cache(self._look_up)  # many ids can be of one merged message
-        work: list[tuple[str, Callable[[], list] | None]] = []
+        work: list[tuple[str, Callable[[], list[object]] | None]] = []
         for message in messages:
             if len(work) >= MAX_FILES:
                 work.append((message, None))
@@ -151,7 +160,8 @@ class Media:
             try:
                 row, parts, n = self._asked(message, look_up)
             except ValueError as error:
-                work.append((message, lambda about={"id": message, "error": str(error)}: [about]))
+                refusal: list[object] = [{"id": message, "error": str(error)}]
+                work.append((message, functools.partial(list, refusal)))
                 continue
             numbers = [n] if n else sorted({*parts.files, *parts.pictures}) or [0]
             for i in numbers:
@@ -160,8 +170,12 @@ class Media:
                 work.append((part, functools.partial(self._part, part, row, parts, i, None, key)))
         end = monotonic() + DESCRIBE_TIME
         with ThreadPoolExecutor(AT_ONCE) as pool:
-            jobs = [job for _, job in work[:MAX_FILES]]
-            done = list(pool.map(lambda job: job() if monotonic() < end else None, jobs))
+            jobs = [job for _, job in work[:MAX_FILES] if job]  # every one of these has one
+
+            def in_time(job: Callable[[], list[object]]) -> list[object] | None:
+                return job() if monotonic() < end else None
+
+            done = list(pool.map(in_time, jobs))
         left = [part for (part, _), described in zip_longest(work, done) if described is None]
         return {"files": [about for described in done for about in described or []], "left": left}
 
@@ -171,7 +185,9 @@ class Media:
             saved = qzone.files(row) if row else []
         return None if row is None else (row, _parts(row, saved))
 
-    def _asked(self, message: str, look_up: Callable) -> tuple[MsgLog, Parts, int | None]:
+    def _asked(
+        self, message: str, look_up: Callable[[str], tuple[MsgLog, Parts] | None]
+    ) -> tuple[MsgLog, Parts, int | None]:
         """The row of the message id ``message``, its parts, and the number of the one asked for, if the id has one."""
         row_id, n = parse_message_id(message)
         found = look_up(row_id)
@@ -181,7 +197,9 @@ class Media:
             raise ValueError(f"No part #{n} in message {row_id}")
         return *found, n
 
-    def _part(self, message: str, row: MsgLog, parts: Parts, i: int, max_side: int | None, key) -> list:
+    def _part(
+        self, message: str, row: MsgLog, parts: Parts, i: int, max_side: int | None, key: Callable[[str], str] | None
+    ) -> list[object]:
         """Part ``i`` of the message asked for as ``message``: its picture, if it has one, and its description; without
         ``max_side`` only the description."""
         file = parts.files.get(i)
@@ -191,7 +209,7 @@ class Media:
             gone = i in parts.gone or parts.gone == parts.ids.keys()  # without a number: when every part is gone
             note = "this part is no longer in the message" if gone else "only text, no picture or file"
             return [{"id": message, "type": "Text", "mime": None, "note": note}]
-        about = {"id": message, "type": file.media_type, "mime": file.mime}
+        about: dict[str, object] = {"id": message, "type": file.media_type, "mime": file.mime}
         if name := parts.names.get(i):
             about["filename"] = name
             if file.mime in (None, "", "application/octet-stream"):
@@ -216,7 +234,7 @@ class Media:
             about |= {"size": given.file_size, "url": url}
             if not _is_picture(file):
                 return [about]
-            with _open(given.file_path) as source:
+            with _open(cast(str, given.file_path)) as source:  # Telegram gives one with every file
                 if max_side is None:
                     md5 = {"md5": original["md5"]} if original else {}
                     return [{**about, **md5, **_start(source)[1], "copy": "telegram"}]
@@ -235,14 +253,16 @@ class Media:
         """The URL of ``target``, a path that may ask for a part, with a key for exactly that if ``key`` makes them."""
         return self.url + target + (f"{'&' if '?' in target else '?'}key={key(target)}" if key else "")
 
-    def _stored(self, message: str, row: MsgLog, parts: Parts, i: int, max_side: int | None, key) -> list:
+    def _stored(
+        self, message: str, row: MsgLog, parts: Parts, i: int, max_side: int | None, key: Callable[[str], str] | None
+    ) -> list[object]:
         """Part ``i`` as _part() gives it, for a picture that never reached Telegram, or a file of a QQ Zone post."""
         image, numbered = parts.pictures[i], parts.merged or i > 1
         part = f"{row.master_msg_id}#{i}" if numbered else message
         url = self._link(f"/media/{row.master_msg_id}" + (f"?part={i}" if numbered else ""), key)
         if "saved" in image:
             return self._of_post(part, image["saved"], url, max_side)
-        about = {"id": part, "type": "Photo", "mime": None}
+        about: dict[str, object] = {"id": part, "type": "Photo", "mime": None}
         try:
             # The log has an address only for a picture that the server had; one from the sightings is a guess.
             wait = 60 if image and max_side else BACKUP_WAIT
@@ -263,10 +283,10 @@ class Media:
             about["type"] = "Video"
         return _kept(data, {**about, **known}, url, max_side)
 
-    def _of_post(self, part: str, names: list[str], url: str, max_side: int | None) -> list:
+    def _of_post(self, part: str, names: list[str], url: str, max_side: int | None) -> list[object]:
         """The picture or video of a QQ Zone post that is saved under one of ``names``, as _part() gives it. Of a video
         no more than the start is read: it is only described, and can be large."""
-        about = {"id": part, "type": "Video" if names[0].endswith(".mp4") else "Photo", "mime": None}
+        about: dict[str, object] = {"id": part, "type": "Video" if names[0].endswith(".mp4") else "Photo", "mime": None}
         try:
             with self._from_mirror(names, BACKUP_WAIT) as source:
                 size = source.headers["Content-Length"]
@@ -302,10 +322,10 @@ class Media:
             if original:
                 with contextlib.suppress(Unavailable):
                     source = self._from_backup(original["url"], BACKUP_WAIT)
-            source = source or _open(self._file(file).file_path)
+            source = source or _open(cast(str, self._file(file).file_path))  # as above
         else:
             # A merged message without a file in Telegram has no picture of its own, only its parts have.
-            image = parts.pictures.get(part if part is not None else None if parts.merged else 1)
+            image = parts.pictures.get(part if part is not None else 0 if parts.merged else 1)  # no picture is 0
             if image is None:
                 raise ValueError(f"Message {message} has no file in Telegram")
             image = image or self._sighted(*parts.ids[number])
@@ -323,7 +343,7 @@ class Media:
         # Where there may be two copies, the next download can give the other one.
         return Download(source, size, parts.names.get(number), resumable=original is None)
 
-    def _original(self, row, logged: dict, source: tuple[str, str] | None) -> dict | None:
+    def _original(self, row: MsgLog, logged: Picture, source: tuple[str, str] | None) -> Picture | None:
         """The MD5 and the backup server's address of the picture that Telegram has a copy of, if they are known: from
         the message log, which has ``logged`` for it, or for a QQ picture from the sightings, which do not tell whether
         the server has it; {} if these cannot be read now. ``source`` is the chat and slave message id of its part, or
@@ -337,7 +357,7 @@ class Media:
         except Unavailable:
             return {}
 
-    def _sighted(self, chat: str, slave_id: str) -> dict:
+    def _sighted(self, chat: str, slave_id: str) -> Picture:
         """The MD5 and the backup server's address of a QQ message's picture from the sightings, or {} if they have none.
         With several, nothing tells which of them this one is."""
         channel, _, uid = chat.partition(" ")
@@ -356,7 +376,7 @@ class Media:
         md5 = found[0]
         return {"md5": md5, "url": f"{self.backup}/{md5[:2]}/{md5[2:4]}/{md5}"}
 
-    def _from_backup(self, address: str, wait: float = 60) -> BinaryIO:
+    def _from_backup(self, address: str, wait: float = 60) -> HTTPResponse:
         """The picture at the address the message log has for it, fetched only if it is one of the backup server's."""
         if not (self.backup and re.fullmatch(re.escape(self.backup) + BACKUP_FILE, address)):
             log.warning("MCP bridge: a picture's address is not on the backup server; not fetched")
@@ -369,7 +389,7 @@ class Media:
             log.warning("MCP bridge: the backup server did not give a picture (%s)", type(error).__name__)
             raise Unavailable("the backup server does not give the picture now; try again later", 503) from None
 
-    def _from_mirror(self, names: list[str], wait: float = 60) -> BinaryIO:
+    def _from_mirror(self, names: list[str], wait: float = 60) -> HTTPResponse:
         """The first of these files that is in the folder of the QQ Zone mirror. It is only read, by GET."""
         if not self.saved:
             raise Unavailable("no files of QQ Zone posts are saved here; the message in Telegram may show it", 404)
@@ -384,8 +404,8 @@ class Media:
         try:
             for name in names:
                 answer = get(name)
-                if answer.status == 200:
-                    return answer
+                if answer.status == 200:  # which a refusal never has
+                    return cast(HTTPResponse, answer)
                 if answer.status != 404:
                     raise answer
             # A WebDAV server may give 405 for a folder that it has. While its disk is not mounted, it gives 404.
@@ -396,7 +416,7 @@ class Media:
             raise Unavailable(NOT_SAVED, 404)
         raise Unavailable("the server with the files of QQ Zone posts does not give them now; try again later", 503)
 
-    def _fetched(self, address: str, wait: float, max_side: int | None) -> tuple[bytes, dict]:
+    def _fetched(self, address: str, wait: float, max_side: int | None) -> tuple[bytes, dict[str, int]]:
         """The backup server's picture at ``address`` and its size, or without ``max_side`` what _start() gives of it."""
         with self._from_backup(address, wait) as source:
             if max_side:
@@ -406,7 +426,7 @@ class Media:
             data, sides = _start(source)
             return data, {**({"size": int(size)} if size else {}), **sides}
 
-    def _file(self, row: MsgLog):
+    def _file(self, row: MsgLog) -> File:
         """Telegram's answer about the row's file, asked by the bot that holds it. Its ``file_path`` contains a bot
         token: it is never logged or returned."""
         try:
@@ -429,16 +449,19 @@ def _is_picture(row: MsgLog) -> bool:
     return row.media_type in PICTURES or row.media_type == "Document" and kind
 
 
-def _parts(row, saved: list[list[str]]) -> Parts:
+def _parts(row: MsgLog, saved: list[list[str]]) -> Parts:
     """The parts of a message. The row's pickle has pictures that had not reached Telegram as ``images``: {(chat, slave
     message id): {"md5", "url" if the backup server has a copy}}. The pictures of an album upload that have no part of
     their own are there as <id of the card>_<n> and are numbered after the parts; not those of a recalled card. A picture
     that failed since those were written has only its text. ``saved`` has the files of a QQ Zone post, of which the row
     knows nothing."""
-    misc = pickle.loads(bytes(row.pickle)) if row.pickle else {}
-    aggregate, images = misc.get("aggregate"), misc.get("images", {})
+    misc: dict[str, Any] = pickle.loads(bytes(row.pickle)) if row.pickle else {}
+    aggregate: AggregatePayload | None = misc.get("aggregate")
+    images: dict[tuple[str, str], Picture] = misc.get("images", {})
     files = {1: row} if row.file_id else {}
-    ids, gone, texts = {1: (row.slave_origin_uid, row.slave_message_id)}, set(), {1: row.text}
+    ids: dict[int, tuple[str, str]] = {1: (row.slave_origin_uid, row.slave_message_id)}
+    gone: set[int] = set()
+    texts: dict[int, str | None] = {1: row.text}
     if aggregate:
         files = part_files(row, aggregate, images)
         children = dict(enumerate(aggregate["children"], 1))
@@ -455,16 +478,16 @@ def _parts(row, saved: list[list[str]]) -> Parts:
     return Parts(bool(aggregate), files, pictures, ids | more, gone, names)
 
 
-def _kept(data: bytes, about: dict, url: str, max_side: int | None) -> list:
+def _kept(data: bytes, about: dict[str, object], url: str, max_side: int | None) -> list[object]:
     """The backup server's copy of a picture, whose MD5 and size ``about`` has, to look at, and its description; without
     ``max_side`` only the description, and then ``data`` is too little to tell whether the copy is the original."""
     if max_side is None:
         return [{**about, "url": url, "copy": "backup"}]
-    copy = "original" if hashlib.md5(data).hexdigest() == about["md5"].lower() else "re-encoded"
+    copy = "original" if hashlib.md5(data).hexdigest() == cast(str, about["md5"]).lower() else "re-encoded"
     return _shown(data, {**about, "url": url, "copy": copy}, max_side)
 
 
-def _shown(data: bytes, about: dict, max_side: int) -> list:
+def _shown(data: bytes, about: dict[str, object], max_side: int) -> list[object]:
     """A picture to look at, and its description ``about``."""
     try:
         return [ImageResult(data=_still(data, max_side), format="jpeg"), about]
@@ -473,7 +496,7 @@ def _shown(data: bytes, about: dict, max_side: int) -> list:
         return [{**about, "error": "the picture cannot be shown; download the file from its url"}]
 
 
-def _open(path: str) -> BinaryIO:
+def _open(path: str) -> io.BufferedReader | HTTPResponse:
     """The file at a URL, or at a path, which is what a local Bot API server gives."""
     try:
         if not urlsplit(path).scheme:
@@ -485,7 +508,7 @@ def _open(path: str) -> BinaryIO:
         raise Unavailable("the file cannot be downloaded from Telegram now; try again later", 503) from None
 
 
-def _start(source: BinaryIO) -> tuple[bytes, dict]:
+def _start(source: BinaryIO) -> tuple[bytes, dict[str, int]]:
     """The start of a file, and a picture's width and height if START bytes tell them, which they do not for a video or
     a large WebP."""
     data = b""

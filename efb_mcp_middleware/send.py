@@ -12,13 +12,15 @@ import time
 import uuid
 from collections import defaultdict, deque
 from pathlib import Path
+from typing import BinaryIO, cast
 
 from efb_telegram_master.aggregate import MemberStatus, member_message
 from efb_telegram_master.db import database
 from efb_telegram_master.db_runtime import connection_scope
 from ehforwarderbot import Message, MsgType, coordinator
+from ehforwarderbot.channel import MasterChannel, SlaveChannel
 from ehforwarderbot.chat import Chat, ChatMember
-from ehforwarderbot.types import MessageID
+from ehforwarderbot.types import ChatID, MessageID, ModuleID
 from PIL import Image, UnidentifiedImageError
 
 from .read import SELF, find_row, member_uid, parse_message_id
@@ -37,26 +39,28 @@ class Sender:
         send_rate_per_minute: int = 5,
         echo_channels: list[str] | None = None,
         echo_prefix: str = "🤖 ",
-    ):
+    ) -> None:
         self.allowed = set(send_allowed_chats or [])
         self.rate = send_rate_per_minute
         self.echo_channels = set(echo_channels or [])
         self.echo_prefix = echo_prefix
-        self._sent: dict[str, deque[float]] = defaultdict(deque)
+        self._sent: dict[str, deque[float]] = defaultdict(deque[float])
         self._lock = threading.Lock()
 
-    def send(self, chat: str, text: str | None = None, image: str | None = None, reply_to: str | None = None) -> dict:
+    def send(
+        self, chat: str, text: str | None = None, image: str | None = None, reply_to: str | None = None
+    ) -> dict[str, object]:
         """Send to the slave chat ``chat`` (``<channel> <chat uid>``); blocking, call it off the event loop."""
         if "*" not in self.allowed and chat not in self.allowed:
             raise SendError(f"sending to {chat!r} is not allowed")
         if not text and not image:
             raise SendError("give text, an image, or both")
         channel_id, _, chat_uid = chat.partition(" ")
-        slave = coordinator.slaves.get(channel_id)
+        slave = coordinator.slaves.get(ModuleID(channel_id))
         if slave is None or not chat_uid:
             raise SendError(f"unknown chat {chat!r}")
         try:
-            slave_chat = slave.get_chat(chat_uid)
+            slave_chat = slave.get_chat(ChatID(chat_uid))
         except Exception as e:
             raise SendError(f"chat {chat!r} not found on its channel: {e}") from e
         if slave_chat.self is None:
@@ -72,7 +76,7 @@ class Sender:
             raise SendError(f"the channel failed to send: {e}") from e
         if sent is None:
             raise SendError("the channel did not accept the message")
-        result = {"id": sent.uid, "chat": chat, "echoed": False}
+        result: dict[str, object] = {"id": sent.uid, "chat": chat, "echoed": False}
         if channel_id in self.echo_channels:
             echo_text = (self.echo_prefix + text) if text else self.echo_prefix.rstrip()
             echo = self._message(slave_chat, coordinator.master, echo_text, data, mime, target)
@@ -96,10 +100,17 @@ class Sender:
             window.append(now)
 
     @staticmethod
-    def _message(chat: Chat, deliver_to, text: str, data: bytes | None, mime: str | None, target) -> Message:
+    def _message(
+        chat: Chat,
+        deliver_to: MasterChannel | SlaveChannel,
+        text: str,
+        data: bytes | None,
+        mime: str | None,
+        target: Message | None,
+    ) -> Message:
         message = Message(
             chat=chat,
-            author=chat.self,
+            author=cast(ChatMember, chat.self),  # send() refuses a chat without one
             deliver_to=deliver_to,
             type=MsgType.Text,
             text=text,
@@ -112,15 +123,16 @@ class Sender:
             file.write(data)
             file.seek(0)
             message.type = MsgType.Image
-            message.file, message.path, message.mime = file, Path(file.name), mime
+            # The wrapper NamedTemporaryFile returns is a binary file, which typeshed does not say.
+            message.file, message.path, message.mime = cast(BinaryIO, file), Path(file.name), mime
             message.filename = "image" + suffix
         return message
 
 
 def _read_image(image: str) -> tuple[bytes, str]:
     """Bytes and MIME type of ``image``, a local file path or base64; anything but a real picture is refused."""
+    path = Path(image)
     try:
-        path = Path(image)
         is_file = path.is_file()
     except (OSError, ValueError):  # a long base64 string is not a usable path
         is_file = False
@@ -165,11 +177,13 @@ def _reply_target(chat: Chat, chat_id: str, reply_to: str) -> Message:
     return _target(chat, child["source_id"], quoted.text, quoted.type, child["author_uid"], child["author_name"])
 
 
-def _target(chat: Chat, uid: str, text: str, msg_type: MsgType, author_uid: str | None, author_name: str | None):
+def _target(
+    chat: Chat, uid: str, text: str, msg_type: MsgType, author_uid: str | None, author_name: str | None
+) -> Message:
     """A minimum message for the slave to quote."""
     member = member_uid(author_uid) if author_uid and " " in author_uid else ""
     if member == SELF:
-        author = chat.self
+        author = cast(ChatMember, chat.self)
     else:
-        author = ChatMember(chat, name=author_name or member, uid=member)
+        author = ChatMember(chat, name=author_name or member, uid=ChatID(member))
     return Message(chat=chat, author=author, text=text, type=msg_type, uid=MessageID(uid))

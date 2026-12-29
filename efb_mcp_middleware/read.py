@@ -13,8 +13,10 @@ import operator
 import pickle
 import re
 import threading
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from time import monotonic
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast, overload
 from urllib.parse import unquote
 from zoneinfo import ZoneInfo
 
@@ -22,12 +24,17 @@ from efb_telegram_master.aggregate import member_message
 from efb_telegram_master.db import MsgLog, MsgLogMember, SlaveChatInfo, TopicAssoc, database
 from efb_telegram_master.db_runtime import connection_scope
 from ehforwarderbot import coordinator
-from peewee import SQL, Asc, Desc, Function, OperationalError, PostgresqlDatabase, Select, ValuesList, fn
+from peewee import SQL, Asc, Desc, Function, Node, OperationalError, PostgresqlDatabase, Select, ValuesList, fn
 from peewee import Tuple as Key
 from telegram.error import BadRequest, Forbidden
 from telegram.helpers import escape_markdown
 
 from . import qzone
+
+if TYPE_CHECKING:
+    from efb_telegram_master import TelegramChannel
+    from efb_telegram_master.aggregate import AggregatePayload, SourceMember
+    from ehforwarderbot.chat import Chat
 
 log = logging.getLogger(__name__)
 
@@ -110,6 +117,96 @@ CLOCK = re.compile(r"\d{1,2}:\d{2}(?::\d{2})?")
 ISO_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")  # not "20261217": Python 3.11+ reads it as a date
 
 
+class Author(TypedDict):
+    uid: str | None
+    name: str | None
+    me: bool
+
+
+class TypedAuthor(Author, total=False):
+    telegram_sender_name: str
+
+
+class Member(TypedAuthor):
+    last_seen: str
+
+
+class AlbumFields(TypedDict, total=False):
+    """What _album_card gives a message."""
+
+    event: str
+    batch_id: str
+    album: str
+    declared_count: int
+    pictures: list[str]
+
+
+# Written as a call because "from" is a Python keyword.
+MessageFields = TypedDict(
+    "MessageFields",
+    {
+        "id": str,
+        "chat": str,
+        "time": str,
+        "from": TypedAuthor,
+        "type": str,
+        "text": str,
+        "reply_to": "tuple[str, str] | str | None",  # the pair until _link has put the message's id there
+        "media": bool,
+    },
+)
+
+
+class Message(MessageFields, AlbumFields, total=False):
+    """A message as the tools give it."""
+
+    media_status: str
+    original_time: str
+    shared_post: str | None
+
+
+class PageNotes(TypedDict, total=False):
+    incomplete: str
+    note: str
+
+
+class Page(PageNotes):
+    messages: list[Message]
+    has_more: bool
+    cursor: str | None
+
+
+class TopicOfChat(TypedDict, total=False):
+    topic_group: dict[str, str] | None
+    topic_id: str | None
+
+
+class ChatEntry(TopicOfChat):
+    """A chat as list_chats and get_chat give it."""
+
+    chat: str
+    name: str | None
+    alias: str | None
+    type: str | None
+    last_message_time: str | None
+    messages_since: int
+
+
+class Picture(TypedDict, total=False):
+    """A picture that has no file in Telegram of its own: what the message log or the sightings have of it, or the names
+    that the files of a QQ Zone post can have."""
+
+    md5: str
+    url: str
+    saved: list[str]
+
+
+Names = dict[tuple[str, str | None], str]  # by (chat, uid)
+Edge = tuple[datetime.datetime, str | None]  # a place in the order of the rows: a time, and a master_msg_id if known
+# A place as _position gives it: time, master_msg_id, part number, and the time a message itself must be before (after).
+Place = tuple[datetime.datetime, str | None, int | None, datetime.datetime | None]
+
+
 def parse_message_id(text: str) -> tuple[str, int | None]:
     """``<master_msg_id>`` or ``<master_msg_id>#n`` as (master_msg_id, n); n counts from 1 over all of the
     aggregate's children, removed ones included."""
@@ -139,6 +236,10 @@ def _resume(place: str | datetime.datetime, border: datetime.datetime | None, la
     return f"{place}@{'after' if later else 'before'}:{_cursor(border)}" if border else place
 
 
+@overload
+def member_uid(member: str) -> str: ...
+@overload
+def member_uid(member: None) -> None: ...
 def member_uid(member: str | None) -> str | None:
     """The member's own id: the second of ``<channel> <uid> <chat_uid>``."""
     return member.split(" ")[1] if member and " " in member else member
@@ -149,7 +250,7 @@ def _known(name: str | None, uid: str | None) -> str | None:
     return name if name and name != uid else None
 
 
-def _etm_chats() -> dict:
+def _etm_chats() -> dict[tuple[str, str], Chat]:
     """The chats ETM has in memory, by (channel, chat uid). This only looks: its get_chat would ask QQ for another."""
     manager = getattr(getattr(coordinator, "master", None), "chat_manager", None)
     return manager.cache if manager else {}
@@ -180,14 +281,14 @@ def _unescaped(text: str) -> str:
     return text
 
 
-def find_row(row_id: str, scope=None) -> MsgLog | None:
+def find_row(row_id: str, scope: object = None) -> MsgLog | None:
     """The row whose master_msg_id (preferred) or master_msg_id_alt is ``row_id``, within ``scope`` (a where clause) if given."""
     where = (MsgLog.master_msg_id == row_id) | (MsgLog.master_msg_id_alt == row_id)
     query = MsgLog.select().where(where).order_by((MsgLog.master_msg_id == row_id).desc())
     return (query if scope is None else query.where(scope)).limit(1).first()
 
 
-def part_files(row: MsgLog, aggregate: dict, images: dict) -> dict[int, MsgLog]:
+def part_files(row: MsgLog, aggregate: AggregatePayload, images: dict[tuple[str, str], Picture]) -> dict[int, MsgLog]:
     """The Telegram files of a merged message's active parts by part number, each as the row it would have as a message
     of its own. ETM keeps the file of a picture with its part. Where it has kept none, the message is a photo to which
     text was added, its first part, or a text that was later given the picture of a part whose download had failed: the
@@ -195,7 +296,8 @@ def part_files(row: MsgLog, aggregate: dict, images: dict) -> dict[int, MsgLog]:
     in brackets, as for a shop sticker. If there is none, nothing tells which part the file is of: its number is 0."""
     if not row.file_id:
         return {}
-    files, parts = {}, [member_message(child) for child in aggregate["children"]]
+    files: dict[int, MsgLog] = {}
+    parts = [member_message(child) for child in aggregate["children"]]
     for n, (child, part) in enumerate(zip(aggregate["children"], parts), 1):
         if part.file_id and child["status"] == "active":
             files[n] = MsgLog(
@@ -218,7 +320,7 @@ def part_files(row: MsgLog, aggregate: dict, images: dict) -> dict[int, MsgLog]:
     return {found[0] if len(found) == 1 else 0: row}
 
 
-def answered_by(child: dict) -> tuple[str, str] | None:
+def answered_by(child: SourceMember) -> tuple[str, str] | None:
     """The chat and slave message id of the message that this part of a merged message answers."""
     if child["reply"]:
         return child["reply"]["origin_uid"], child["reply"]["source_id"]
@@ -229,7 +331,9 @@ def answered_by(child: dict) -> tuple[str, str] | None:
     return (child["origin_uid"], answered) if answered else None
 
 
-def other_pictures(images: dict, ids: dict[int, tuple[str, str]], gone: set[int]) -> dict[int, tuple[str, str]]:
+def other_pictures(
+    images: dict[tuple[str, str], Picture], ids: dict[int, tuple[str, str]], gone: set[int]
+) -> dict[int, tuple[str, str]]:
     """The pictures in a row's ``images`` that have no part of their own, those of album uploads, as <id of the card>_<n>:
     their keys, numbered after the parts. ``ids`` has the keys of the parts; the pictures of one in ``gone`` are left
     out."""
@@ -239,7 +343,14 @@ def other_pictures(images: dict, ids: dict[int, tuple[str, str]], gone: set[int]
     return dict(enumerate(others, len(ids) + 1))
 
 
-def _album_card(message: dict, n: int, ids: dict[int, tuple[str, str]], files, gone: set[int], images: dict) -> dict:
+def _album_card(
+    message: Message,
+    n: int,
+    ids: dict[int, tuple[str, str]],
+    files: dict[int, MsgLog],
+    gone: set[int],
+    images: dict[tuple[str, str], Picture],
+) -> AlbumFields:
     """The fields that only ``message``, part ``n`` of its row, has if it is a QQ card about a group album; {} for any
     other. The pictures of an upload are the one it may have itself and those with the slave message id <its own>_<n>, by
     the ids that get_media takes."""
@@ -247,7 +358,7 @@ def _album_card(message: dict, n: int, ids: dict[int, tuple[str, str]], files, g
     if not upload and not ALBUM_COMMENT.match(message["text"]):
         return {}
     batch = ALBUM_BATCH.search(unquote(message["text"]))
-    fields = {"event": "upload" if upload else "comment", **({"batch_id": batch[1]} if batch else {})}
+    fields: AlbumFields = {"event": "upload" if upload else "comment", **({"batch_id": batch[1]} if batch else {})}
     if not upload:
         return fields
     fields["album"] = upload[1]
@@ -276,7 +387,7 @@ def _not_echo():
     return ~(echo & fn.EXISTS(sent))
 
 
-def _matches(message: dict, sender: str | None, type: str | None = None) -> bool:
+def _matches(message: Message, sender: str | None, type: str | None = None) -> bool:
     who = message["from"]
     if type in CARDS:
         if not CARDS[type][1].match(message["text"]):
@@ -293,17 +404,17 @@ def _of_source(chat: str, source: str | None) -> bool:
     return not source or (chat.partition(" ")[0] == source.removeprefix("-")) != source.startswith("-")
 
 
-def _pickled(text, pickled=MsgLog.pickle):
+def _pickled(text: bytes | Node, pickled: object = MsgLog.pickle):
     """Whether a row's pickle has ``text``, in UTF-8, somewhere in it."""
     # By its full name PostgreSQL's position takes the same arguments as SQLite's instr.
     name = "pg_catalog.position" if isinstance(database.obj, PostgresqlDatabase) else "instr"
     return Function(name, (pickled, text)) > 0
 
 
-def _may_match(sender: str | None, type: str | None) -> list:
+def _may_match(sender: str | None, type: str | None) -> list[object]:
     """Clauses that leave out most rows without a message for which _matches is true, but none with one: the columns of a
     merged message have only its first sender and its first file's type, the pickle has all of them as plain text."""
-    clauses = []
+    clauses: list[object] = []
     if sender and sender != "others":
         uid = f" {SELF if sender == 'me' else sender}"  # after the channel's id
         clauses.append(MsgLog.slave_member_uid.contains(uid) | _pickled(uid.encode()))
@@ -331,10 +442,10 @@ def _beyond(time: datetime.datetime, row_id: str | None, later: bool):
 class Running:
     """A search while it runs. Its time counts from here, and another thread can stop it."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.end = monotonic() + SEARCH_TIME
         self.stopped = False
-        self.connection = None  # PostgreSQL's, while a query of the search runs on it
+        self.connection: Any = None  # PostgreSQL's, while a query of the search runs on it
         self.lock = threading.Lock()
 
     def left(self) -> float:
@@ -347,7 +458,7 @@ class Running:
             if self.connection:
                 self.connection.cancel()
 
-    def rows(self, query: Select, seconds: float | None = None) -> list | None:
+    def rows(self, query: Select, seconds: float | None = None) -> list[Any] | None:
         """The rows of ``query``, or None if the search was stopped or its time was up before it had them. With
         ``seconds`` the query has these instead of the time left. SQLite cannot limit the time of a query, so there one
         that has started runs to its end."""
@@ -374,7 +485,18 @@ class Running:
             return None
 
 
-def _scan(clauses, edge, stop, later: bool, take, full, reach, longest=SEARCH_SLICE, size=BATCH, running=None):
+def _scan(
+    clauses: list[object],
+    edge: Edge,
+    stop: datetime.datetime,
+    later: bool,
+    take: Callable[[list[MsgLog]], object],
+    full: Callable[[], bool],
+    reach: datetime.timedelta,
+    longest: datetime.timedelta = SEARCH_SLICE,
+    size: int = BATCH,
+    running: Running | None = None,
+) -> tuple[Edge, bool]:
     """Give ``take`` the rows matching ``clauses`` in (time, master_msg_id) order, or in reverse if not ``later``, from
     the place ``edge``, a time and a master_msg_id or None, to the time ``stop``, at most BATCH rows at once. This ends
     when ``full`` is true, ``take`` returns False, MAX_SCAN rows have been read or the time of ``running``, if given, is
@@ -407,14 +529,22 @@ def _scan(clauses, edge, stop, later: bool, take, full, reach, longest=SEARCH_SL
 
 
 class Reader:
-    def __init__(self, timezone: str = "Asia/Shanghai", chats: list[str] | tuple[str, ...] = ("*",)):
+    def __init__(self, timezone: str = "Asia/Shanghai", chats: list[str] | tuple[str, ...] = ("*",)) -> None:
         self.tz = ZoneInfo(timezone)
         self.chats = list(chats)
         self.titles: dict[str, str | None] = {}  # topic groups' titles; None: Telegram does not tell this bot
 
     # ---- tools
 
-    def list_chats(self, query=None, type=None, active_since=None, limit=50, topic_group=None, source=None) -> dict:
+    def list_chats(
+        self,
+        query: str | None = None,
+        type: str | None = None,
+        active_since: str | None = None,
+        limit: int = 50,
+        topic_group: str | None = None,
+        source: str | None = None,
+    ) -> dict[str, object]:
         """Chats with their topic, last message time and the number of Telegram messages (an aggregate counts once)
         since ``active_since`` (default: the last 7 days). With ``active_since`` only chats active since then, with
         ``topic_group`` only chats with a topic in it, with ``source`` only chats of this channel, or with "-" before it
@@ -422,7 +552,7 @@ class Reader:
         since = self._utc(active_since) if active_since else _now() - RECENT
         with connection_scope(database):
             topics = {topic.slave_uid: topic for topic in self._topics(topic_group)}
-            activity = {
+            activity: dict[str, tuple[datetime.datetime, int]] = {
                 row.slave_origin_uid: (row.last, row.count)
                 for row in MsgLog.select(
                     MsgLog.slave_origin_uid, fn.MAX(MsgLog.time).alias("last"), fn.COUNT(SQL("*")).alias("count")
@@ -459,12 +589,12 @@ class Reader:
         self._ask_titles({topics[c["chat"]].topic_chat_id for c in page if c["chat"] in topics})
         for chat in page:
             topic = topics.get(chat["chat"])
-            group = topic and topic.topic_chat_id
+            group = topic.topic_chat_id if topic else ""
             chat["topic_group"] = topic and {"id": group, "title": self.titles.get(group) or group}
             chat["topic_id"] = topic and topic.message_thread_id
         return {"chats": page, "since": self._out(since)}
 
-    def get_chat(self, chat: str) -> dict:
+    def get_chat(self, chat: str) -> dict[str, object]:
         """The chat and the members seen in its messages of the last 7 days (no slave is asked)."""
         chat = self._readable(chat)
         since = _now() - RECENT
@@ -481,34 +611,50 @@ class Reader:
                 .order_by(MsgLog.time.desc())
                 .limit(MAX_SCAN)
             )
-        names: dict = {}
+        names: Names = {}
         found = sorted((item for row in rows for item in self._expand(row, names)), key=lambda item: item[0])
         last = {message["from"]["uid"]: message for _, _, message in found}
         self._name(list(last.values()), names)
-        members = [{**message["from"], "last_seen": message["time"]} for message in last.values()]
-        result = self._chat(chat, info, rows[0].time if rows else None, len(rows)) if info else {"chat": chat}
+        members = [cast("Member", {**message["from"], "last_seen": message["time"]}) for message in last.values()]
+        entry = self._chat(chat, info, rows[0].time if rows else None, len(rows)) if info else {"chat": chat}
+        result: dict[str, object] = {**entry}
         result["members"] = sorted(members, key=lambda m: m["last_seen"], reverse=True)
         result["members_seen_since"] = self._out(since)
         return result
 
     def get_messages(
-        self, chat=None, before=None, after=None, from_=None, limit=50, topic_group=None, running=None
-    ) -> dict:
+        self,
+        chat: str | None = None,
+        before: str | None = None,
+        after: str | None = None,
+        from_: str | None = None,
+        limit: int = 50,
+        topic_group: str | None = None,
+        running: Running | None = None,
+    ) -> Page:
         """Messages of ``chat``, or of all chats with a topic in ``topic_group``, in time order: the newest ``limit``,
         or those before/after a time or message id. ``from_`` is "me", "others", a member's uid or name. While
         ``has_more``, pass ``cursor`` again as ``before`` (if this call had no ``after``) or as ``after`` to get the
         next page. One call reads at most 30 days, and with ``from_`` only as long as a search may take or until
         ``running`` is stopped. ``incomplete`` is there only if the page is not full and there may be more, and says how
         far it got. ``note`` is there only if an argument was not taken as it is."""
-        names: dict = {}
+        names: Names = {}
         page = self._page(names, chat, before, after, from_, limit, topic_group, running)
         self._name(page["messages"], names, running)
         self._link(page["messages"], running)
         return page
 
     def _page(
-        self, names: dict, chat=None, before=None, after=None, from_=None, limit=50, topic_group=None, running=None
-    ) -> dict:
+        self,
+        names: Names,
+        chat: str | None = None,
+        before: str | None = None,
+        after: str | None = None,
+        from_: str | None = None,
+        limit: int = 50,
+        topic_group: str | None = None,
+        running: Running | None = None,
+    ) -> Page:
         """What get_messages returns, before _name and _link."""
         if not chat and not topic_group:
             raise ValueError("Give a chat or a topic group, or use search_messages, which can do without")
@@ -516,6 +662,7 @@ class Reader:
         notes: list[str] = []
         with connection_scope(database):
             chats = self._chats([chat] if chat else [], topic_group)
+            assert chats is not None  # a chat or a topic group was given
             several = len(chats) > 1
             low = self._position(chats, after, later=True, notes=notes)
             high = self._position(chats, before, later=False, notes=notes)
@@ -528,9 +675,9 @@ class Reader:
             clauses = [self._within(chats), _not_echo()]
             if end:
                 clauses.append(_beyond(end[0], end[1], later=descending))
-            found: list[dict] = []
+            found: list[Message] = []
 
-            def take(row, *edges):
+            def take(row: MsgLog, *edges: tuple[Place | None, bool]) -> None:
                 """Add the row's messages between the times given, in scan order, only children past each (anchor row, n)
                 edge."""
                 items = [
@@ -546,14 +693,14 @@ class Reader:
                     if _matches(message, sender):
                         found.append(message)
 
-            def take_page(rows):
+            def take_page(rows: list[MsgLog]) -> None:
                 for row in rows:
                     if len(found) > limit:
                         break
                     take(row)
 
             if start and start[2]:
-                take(self.row(start[1]), (start, True), (end, False))
+                take(cast(MsgLog, self.row(cast(str, start[1]))), (start, True), (end, False))  # _position found it
             begin = (origin, start and start[1])
             edge, exhausted = _scan(
                 [*clauses, *_may_match(sender, None)],
@@ -569,9 +716,9 @@ class Reader:
             # An end anchor (there is one only when paging forward) gives its children before #n last, and only once
             # the 30 days reach its row; until then the next page starts from the window's edge.
             end_children = end and end[2] and (not start or end[1] != start[1])
-            end_beyond = end_children and end[0] > boundary
-            if exhausted and len(found) <= limit and end_children and not end_beyond:
-                take(self.row(end[1]), (end, False))
+            end_beyond = end and end_children and end[0] > boundary
+            if exhausted and len(found) <= limit and end and end_children and not end_beyond:
+                take(cast(MsgLog, self.row(cast(str, end[1]))), (end, False))  # as above
             cursor, border = None, until if descending else since
             if len(found) > limit:
                 cursor = _resume(found[limit - 1]["id"], border, not descending)
@@ -581,15 +728,17 @@ class Reader:
                 # The 30 days ran out short of a page: point past them if the chat has older (newer) rows.
                 past = MsgLog.time < boundary if descending else MsgLog.time > boundary
                 rest = MsgLog.select(MsgLog.master_msg_id).where(*clauses, past).limit(1)
-                if (descending or boundary < _now()) and ((end_beyond and end[2] > 1) or rest.exists()):
+                if (descending or boundary < _now()) and (
+                    (end and end_beyond and cast(int, end[2]) > 1) or rest.exists()
+                ):
                     edge = (boundary, None)
                     cursor = _resume(boundary, border, not descending)
-        page, incomplete = found[:limit], {}
+        page, incomplete = found[:limit], ""
         if cursor and len(found) <= limit:
             how_far = self._how_far(edge, begin, border, not descending)
-            incomplete = {"incomplete": f"{how_far} with cursor as {'before' if descending else 'after'}."}
+            incomplete = f"{how_far} with cursor as {'before' if descending else 'after'}."
         return {
-            **incomplete,
+            **({"incomplete": incomplete} if incomplete else {}),
             **({"note": "; ".join(notes)} if notes else {}),
             "messages": page[::-1] if descending else page,
             "has_more": cursor is not None,
@@ -598,17 +747,17 @@ class Reader:
 
     def search_messages(
         self,
-        query="",
-        chat=None,
-        from_=None,
-        since=None,
-        until=None,
-        limit=30,
-        topic_group=None,
-        type=None,
-        source=None,
-        running=None,
-    ) -> dict:
+        query: str = "",
+        chat: str | None = None,
+        from_: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        limit: int = 30,
+        topic_group: str | None = None,
+        type: str | None = None,
+        source: str | None = None,
+        running: Running | None = None,
+    ) -> dict[str, object]:
         """Messages with all words of ``query`` (case ignored) from ``from_`` and of ``type`` (as in results, or one of
         CARDS), each if given, in all chats, ``chat`` or ``topic_group``, newest first, in ``since``..``until``
         (default: the last 7 days; of a longer range only the last 30 days). ``until`` is a time or a message id; while
@@ -621,11 +770,11 @@ class Reader:
         if not (words or chat or topic_group or from_ or type):
             raise ValueError("Give a query, a chat, from or type")
         running = running or Running()
-        names: dict = {}
+        names: Names = {}
         notes: list[str] = []
-        found: list[dict] = []
+        found: list[Message] = []
 
-        def take(rows, below=None) -> bool:
+        def take(rows: list[MsgLog], below: int | None = None) -> bool:
             """Add the hits of ``rows`` between the times given, newest first, only the children numbered below ``below``
             if given. False if the search's time was up before it had their texts."""
             rows = [row for row in rows if _of_source(row.slave_origin_uid, source)]  # until may be of another source
@@ -672,7 +821,7 @@ class Reader:
                 clauses.append(~theirs if source.startswith("-") else theirs)
             floor = start - AGGREGATE_SPAN  # rows from here on can have parts after start
             if below:
-                take([self.row(anchor)], below)
+                take([cast(MsgLog, self.row(cast(str, anchor)))], below)  # only a message id has a part number
             # Also in one chat reading the pickles of weeks for a sender or type can take longer than a search may.
             several = chats is None or len(chats) > 1
             edge, exhausted = _scan(
@@ -688,7 +837,8 @@ class Reader:
             )
         self._name(found[:limit], names, running)
         self._link(found[:limit], running)
-        cursor, incomplete = None, {}
+        cursor: str | None = None
+        incomplete: dict[str, str] = {}
         if len(found) > limit:
             cursor = _resume(found[limit - 1]["id"], border, later=False)
         elif not exhausted:
@@ -706,7 +856,7 @@ class Reader:
             "until": self._out(end),
         }
 
-    def locate(self, ref: str, chat=None, context=10) -> dict:
+    def locate(self, ref: str, chat: str | None = None, context: int = 10) -> dict[str, object]:
         """Find a message by Telegram link, master_msg_id (or its alt, optionally with #n), time, or slave message
         id (without ``chat``: of the last 30 days), and return it with ``context`` messages either side. Several matches in different chats come back as
         ``candidates`` for the agent to choose from; nothing found is an empty ``candidates``."""
@@ -716,6 +866,7 @@ class Reader:
         link = TME_LINK.search(ref)
         if link:
             ref = f"-100{link[1]}.{link[2]}"
+        hits: Sequence[tuple[MsgLog, datetime.datetime | int | None]]
         with connection_scope(database):
             if MESSAGE_ID.fullmatch(ref):
                 row_id, n = parse_message_id(ref)
@@ -729,8 +880,8 @@ class Reader:
                 else:
                     hits = self._by_time(moment, chat)
             hits = [(row, n) for row, n in hits if not chat or row.slave_origin_uid == chat]
-            names: dict = {}
-            picked = []
+            names: Names = {}
+            picked: list[Message] = []
             for row, n in hits:
                 items = self._expand(row, names)
                 if isinstance(n, datetime.datetime):  # by time: the child that arrived nearest to it
@@ -749,7 +900,9 @@ class Reader:
         self._link([message, *before, *after])
         return {"message": message, "before": before, "after": after}
 
-    def get_updates(self, since: str, chats=None, topic_group=None) -> dict:
+    def get_updates(
+        self, since: str, chats: list[str] | None = None, topic_group: str | None = None
+    ) -> dict[str, object]:
         """Messages that arrived after ``since`` (a cursor from an earlier call, or a time), including children
         appended later to an aggregate, in arrival order, with the cursor for the next call. A call returns about
         UPDATES_PAGE messages; while has_more, call again with the cursor. Messages show up here 60 s after they
@@ -783,7 +936,7 @@ class Reader:
         more = len(new) == UPDATES_MAX
         # When rows were left out, stop just before the last one read: the rows after it come next time.
         until = new[-1].time - datetime.timedelta(microseconds=1) if more else settled
-        names: dict = {}
+        names: Names = {}
         found = [
             (received, message)
             for row in older + new
@@ -809,17 +962,18 @@ class Reader:
 
     # ---- rows to messages
 
-    def _expand(self, row: MsgLog, names: dict) -> list[tuple[datetime.datetime, int, dict]]:
+    def _expand(self, row: MsgLog, names: Names) -> list[tuple[datetime.datetime, int, Message]]:
         """The row's messages as (arrival time, n, message): each active child of an aggregate as ``<id>#n``, else
         the row itself with n = 0. An author whose name the row does not have gets it from _name; ``names`` collects
         those that aggregate children carry. Where the row has only the slave message id of an answered message,
         ``reply_to`` is (chat, slave message id) until _link."""
-        misc = pickle.loads(bytes(row.pickle)) if row.pickle else {}
-        aggregate, images = misc.get("aggregate"), misc.get("images", {})
+        misc: dict[str, Any] = pickle.loads(bytes(row.pickle)) if row.pickle else {}
+        aggregate: AggregatePayload | None = misc.get("aggregate")
+        images: dict[tuple[str, str], Picture] = misc.get("images", {})
         chat = row.slave_origin_uid
         if not aggregate:
             uid = member_uid(row.slave_member_uid)
-            sender = {"uid": uid, "name": "我" if uid == SELF else None, "me": uid == SELF}
+            sender: TypedAuthor = {"uid": uid, "name": "我" if uid == SELF else None, "me": uid == SELF}
             if misc.get("telegram_sender_name"):
                 sender["telegram_sender_name"] = misc["telegram_sender_name"]
             text = row.text or ""
@@ -838,14 +992,14 @@ class Reader:
                 message["original_time"] = self._out(misc["source_time"])
             self._mark_failed(message, images.get((chat, row.slave_message_id), {}))
             ids, files = {1: (chat, row.slave_message_id)}, {1: row} if row.file_id else {}
-            message |= _album_card(message, 1, ids, files, set(), images)
+            message |= cast("Message", _album_card(message, 1, ids, files, set(), images))  # only its fields
             return [(row.time, 0, message)]
         encoded = aggregate["confirmed_text"].encode("utf-16-le")
         spans = {(r["origin_uid"], r["source_id"]): r for r in aggregate["confirmed_ranges"]}
         files = part_files(row, aggregate, images)
         ids = {n: (c["origin_uid"], c["source_id"]) for n, c in enumerate(aggregate["children"], 1)}
         gone = {n for n, c in enumerate(aggregate["children"], 1) if c["status"] != "active"}
-        items = []
+        items: list[tuple[datetime.datetime, int, Message]] = []
         for n, child in enumerate(aggregate["children"], 1):
             uid = member_uid(child["author_uid"])
             name = _known(child.get("author_name"), uid)
@@ -865,11 +1019,20 @@ class Reader:
             self._mark_failed(message, images.get(ids[n], {}))
             if child.get("source_time"):
                 message["original_time"] = self._out(child["source_time"])
-            message |= _album_card(message, n, ids, files, gone, images)
+            message |= cast("Message", _album_card(message, n, ids, files, gone, images))  # as above
             items.append((child["received_time"], n, message))
         return items
 
-    def _message(self, message_id, row, time, sender, kind, text, reply_to) -> dict:
+    def _message(
+        self,
+        message_id: str,
+        row: MsgLog,
+        time: datetime.datetime,
+        sender: TypedAuthor,
+        kind: str | None,
+        text: str,
+        reply_to: tuple[str, str] | None,
+    ) -> Message:
         return {
             "id": message_id,
             "chat": row.slave_origin_uid,
@@ -882,19 +1045,21 @@ class Reader:
         }
 
     @staticmethod
-    def _mark_failed(message: dict, image: dict) -> None:
+    def _mark_failed(message: Message, image: Picture) -> None:
         """Give a message that stands for a picture whose download failed its ``media_status``: "backup" if ``image``,
         what the message log has of the picture, says that the backup server has a copy, else "failed"."""
         if not message["media"] and FAILED_PICTURE.fullmatch(message["text"]):
             message["media_status"] = "backup" if "url" in image else "failed"
 
-    def _name(self, messages: list[dict], names: dict, running: Running | None = None) -> None:
+    def _name(self, messages: list[Message], names: Names, running: Running | None = None) -> None:
         """Name the authors that have none yet (a row of its own has only the uid): as ETM knows them now, else as a
         merged message near theirs does. Neither depends on what else is in the answer, so a message has the same name in
         every answer. Only for those still left ``names`` counts, then the uid. Posts of the QQ Zone mirror get theirs,
         with their text, from its tables."""
         self._fill_in(messages)
-        places: dict[tuple, list[dict]] = {}  # messages by what the name depends on
+        places: dict[
+            tuple[str, str | None, datetime.datetime], list[Message]
+        ] = {}  # messages by what the name depends on
         for message in messages:
             sender = message["from"]
             if sender["name"] is None:
@@ -907,12 +1072,12 @@ class Reader:
             for message in unnamed:
                 message["from"]["name"] = near.get(place) or names.get(place[:2]) or place[1]
 
-    def _mirrored(self, chats) -> bool:
+    def _mirrored(self, chats: list[str] | set[str] | None) -> bool:
         """Whether posts of the QQ Zone mirror can be in ``chats`` (None: every readable chat) and its tables are there."""
         chats = self.chats if chats is None else chats
         return any(chat == "*" or chat.startswith(qzone.CHATS) for chat in chats) and qzone.installed()
 
-    def _fill_in(self, messages: list[dict], running: Running | None = None) -> bool:
+    def _fill_in(self, messages: list[Message], running: Running | None = None) -> bool:
         """Give the posts of the QQ Zone mirror among ``messages`` their text, the time they were published and the
         poster's name. False if ``running`` ended before that."""
         # A post is never part of a merged message, so ETM gives it no original time: one that has it was filled in before.
@@ -944,7 +1109,9 @@ class Reader:
         return next((m.long_name for m in members if m.uid == uid and _known(m.long_name, uid)), None)
 
     @staticmethod
-    def _nearby(places: list[tuple], running: Running) -> dict[tuple, str]:
+    def _nearby(
+        places: list[tuple[str, str | None, datetime.datetime]], running: Running
+    ) -> dict[tuple[str, str | None, datetime.datetime], str]:
         """For each place, a (chat, uid, time), the member's name in the last merged message before it with a part of
         theirs, else in the first one after it, among NAME_REACH rows each way. One query for all places."""
         values = [
@@ -954,7 +1121,7 @@ class Reader:
         # PostgreSQL and SQLite both name the columns of a VALUES list like this.
         number, chat, author, time = (getattr(wanted.c, f"column{n}") for n in (1, 2, 3, 4))
 
-        def nearest(side, order):
+        def nearest(side: object, order: Callable[[object], object]) -> Select:
             rows = MsgLog.select(MsgLog.time, MsgLog.pickle).where(MsgLog.slave_origin_uid == chat, side)
             rows = rows.order_by(order(MsgLog.time)).limit(NAME_REACH).alias("near")
             theirs = _pickled(author, rows.c.pickle) & _pickled(b"aggregate", rows.c.pickle)
@@ -964,7 +1131,7 @@ class Reader:
         query = Select([wanted], [number, merged]).tuples().bind(database)
         with connection_scope(database):
             found = running.rows(query, NAME_TIME) or []
-        names = {}
+        names: dict[tuple[str, str | None, datetime.datetime], str] = {}
         for n, raw in found:
             chat, uid, _ = places[n]
             for child in pickle.loads(bytes(raw))["aggregate"]["children"] if raw else ():
@@ -973,12 +1140,14 @@ class Reader:
                     names[places[n]] = name
         return names
 
-    def _link(self, messages: list[dict], running: Running | None = None) -> None:
+    def _link(self, messages: list[Message], running: Running | None = None) -> None:
         """Put the message's id in each ``reply_to`` that is still a (chat, slave message id), or None if no list has
         that message or the query takes longer than NAME_TIME, and give a message with the link of a QQ Zone post, as a
         card that shares one has, the id of the mirror's message as ``shared_post``, if there is one. One query for
         all."""
-        links = [(m, "reply_to", m["reply_to"]) for m in messages if isinstance(m["reply_to"], tuple)]
+        links: list[tuple[Message, Literal["reply_to", "shared_post"], tuple[str, str]]] = [
+            (m, "reply_to", m["reply_to"]) for m in messages if isinstance(m["reply_to"], tuple)
+        ]
         links += [(m, "shared_post", post) for m in messages if (post := qzone.shared(m["text"]))]
         if not links:
             return
@@ -990,7 +1159,9 @@ class Reader:
         rows = MsgLog.select().where(MsgLog.master_msg_id.in_(single | part), self._scope(), _not_echo())
         with connection_scope(database):
             holders = (running or Running()).rows(rows.limit(MAX_SCAN), NAME_TIME) or []
-        shown: dict[tuple, list[tuple]] = {}  # the times and ids of the messages in the lists, by what links have
+        shown: dict[
+            tuple[str, str], list[tuple[datetime.datetime, str]]
+        ] = {}  # the times and ids of the messages in the lists, by what links have
         for row in holders:
             for n, child in enumerate(row.aggregate["children"] if row.aggregate else (), 1):
                 if child["status"] == "active":
@@ -1012,7 +1183,7 @@ class Reader:
     def row(self, row_id: str) -> MsgLog | None:
         return find_row(row_id, self._scope())
 
-    def _position(self, chats: list[str] | None, ref, later: bool, notes: list[str]):
+    def _position(self, chats: list[str] | None, ref: str | None, later: bool, notes: list[str]) -> Place | None:
         """A before value (or after, if ``later``) as (time, master_msg_id or None, n or None, border or None), or None:
         a place in the order of the rows, and the time each message itself must be before (after). A message id is only
         a place; if ``chats`` are given and it is of another readable chat, it counts as its time, and ``notes`` gets a
@@ -1042,7 +1213,7 @@ class Reader:
                 return time, None, None, border
         return time - AGGREGATE_SPAN if later else time + AGGREGATE_SPAN, None, None, time
 
-    def _how_far(self, edge: tuple, begin: tuple, border: datetime.datetime | None, later: bool) -> str:
+    def _how_far(self, edge: Edge, begin: Edge, border: datetime.datetime | None, later: bool) -> str:
         """The start of ``incomplete``, for a call that read from the place ``begin`` to ``edge`` for messages before
         the time ``border``, or after it if ``later``."""
         if edge == begin:
@@ -1069,7 +1240,7 @@ class Reader:
         rows = running.rows(query.order_by(MsgLog.time.desc()).limit(SENDER_ROWS), NAME_TIME)
         if rows is None:
             raise ValueError("The database is busy: give the uid as from, or try again in a few minutes")
-        seen = [(SELF, "我")]
+        seen: list[tuple[str, str | None]] = [(SELF, "我")]
         scope = set(chats or self.chats)
         for key, chat in list(_etm_chats().items()):
             if "*" in scope or " ".join(key) in scope:
@@ -1085,8 +1256,8 @@ class Reader:
         for fits in (str.__eq__, str.__contains__):
             people: dict[str, str] = {}  # each with the latest name that fits, those seen last first
             for uid, name in seen:
-                if _known(name, uid) and fits(name.casefold(), who.casefold()):
-                    people.setdefault(uid, name)
+                if (known := _known(name, uid)) and fits(known.casefold(), who.casefold()):
+                    people.setdefault(uid, known)
             if len(people) == 1:
                 return next(iter(people))
             if people:
@@ -1095,7 +1266,7 @@ class Reader:
                 raise ValueError(f"{who!r} fits several people, give the uid of one as from: {shown}{more}")
         raise ValueError(f"Nobody called {who!r} was seen here in the last {days.days} days; give the uid as from")
 
-    def _by_slave_id(self, slave_id: str, chat) -> list[tuple[MsgLog, int | None]]:
+    def _by_slave_id(self, slave_id: str, chat: str | None) -> list[tuple[MsgLog, int | None]]:
         """Rows holding a slave message id: as a single row, or as an aggregate child (in msglogmember). The two are
         separate queries, each on ETM's (chat, slave message id) index of its table; joined by OR, PostgreSQL scans
         the whole msglog. Without a chat only rows of the last 30 days are read."""
@@ -1113,7 +1284,7 @@ class Reader:
                 hits.setdefault(row.master_msg_id, (row, n))
         return list(hits.values())[:20]
 
-    def _by_time(self, moment: datetime.datetime, chat) -> list[tuple[MsgLog, datetime.datetime]]:
+    def _by_time(self, moment: datetime.datetime, chat: str | None) -> list[tuple[MsgLog, datetime.datetime]]:
         """The row nearest to a time in ``chat`` (within a day), or without a chat the nearest row of each chat with a
         message within 10 minutes of it."""
         reach = datetime.timedelta(days=1) if chat else NEAR
@@ -1136,7 +1307,7 @@ class Reader:
 
     # ---- chats, scope and time
 
-    def _scope(self, column=MsgLog.slave_origin_uid):
+    def _scope(self, column: Node = MsgLog.slave_origin_uid):
         return column.is_null(False) if "*" in self.chats else column.in_(self.chats)
 
     def _within(self, chats: list[str] | None):
@@ -1215,7 +1386,8 @@ class Reader:
 
         def ask(group: str) -> None:
             try:
-                self.titles[group] = coordinator.master.bot_manager.get_chat_info(int(group)).title
+                master = cast("TelegramChannel", coordinator.master)
+                self.titles[group] = master.bot_manager.get_chat_info(int(group)).title
             except (BadRequest, Forbidden):  # the bot is not in that group: asking again is no use
                 self.titles[group] = None
             except Exception as error:  # noqa: BLE001 - Telegram does not answer: the next call asks again
@@ -1229,7 +1401,7 @@ class Reader:
     def _chat_id(info: SlaveChatInfo) -> str:
         return f"{info.slave_channel_id} {info.slave_chat_uid}"
 
-    def _chat(self, chat: str, info: SlaveChatInfo | None, last, count) -> dict:
+    def _chat(self, chat: str, info: SlaveChatInfo | None, last: datetime.datetime | None, count: int) -> ChatEntry:
         return {
             "chat": chat,
             "name": info and info.slave_chat_name,

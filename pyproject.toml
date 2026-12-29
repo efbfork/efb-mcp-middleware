@@ -18,11 +18,20 @@ dependencies = [
     "peewee",
 ]
 
-[project.optional-dependencies]
-tests = ["pytest", "httpx"]
-
 [project.entry-points."ehforwarderbot.middleware"]
 "mcp.bridge" = "efb_mcp_middleware:McpBridgeMiddleware"
+
+[dependency-groups]
+dev = [
+    "efb-telegram-master",  # whose message log and bot the bridge uses
+    "httpx",
+    "pyrefly==1.5.3",
+    "pytest",
+    "setuptools<82",  # ehforwarderbot imports pkg_resources, which setuptools 82 dropped
+]
+
+[tool.uv.sources]
+efb-telegram-master = { git = "https://github.com/Ovler-Young/efb-telegram-master", branch = "dev" }
 
 [build-system]
 requires = ["setuptools>=61"]
@@ -34,3 +43,20 @@ include = ["efb_mcp_middleware*"]
 [tool.ruff]
 line-length = 120
 target-version = "py310"
+
+[tool.pyrefly]
+preset = "strict"
+# where the server is going; the code still has to run on 3.10
+python-version = "3.12"
+search-path = [".", "tests"]  # the tests import each other
+# pyrefly does not take the ClassVar callables in peewee's stubs as methods, so it would refuse every &, |, < and in_ of
+# a query. peewee and what derives from it, ETM's models included, are therefore not checked.
+replace-imports-with-any = ["peewee", "playhouse.*"]
+project-includes = ["efb_mcp_middleware", "tests"]
+# typing.override exists only from Python 3.12
+errors = { missing-override-decorator = false }
+
+# Tests hand stand-ins to typed code on purpose; "basic" still finds names, imports and syntax that are wrong.
+[[tool.pyrefly.sub-config]]
+matches = "tests/**"
+preset = "basic"

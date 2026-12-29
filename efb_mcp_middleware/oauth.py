@@ -16,6 +16,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 from urllib.parse import unquote
 
 from mcp.server.auth.handlers.metadata import MetadataHandler
@@ -178,7 +179,8 @@ class ClientRequest(Request):
     """A request to /token or /revoke as the SDK's handlers can check it: with the client's id and secret in the form, also
     if they came in a Basic header or there is no secret; with the secret hashed, as it is stored; and without a scope."""
 
-    async def form(self, **limits) -> FormData:
+    # Starlette's form() can also be entered with async with; the SDK's handlers only await it.
+    async def form(self, **limits: int) -> FormData:  # pyrefly: ignore[bad-override]
         fields = {name: value for name, value in (await super().form(**limits)).items() if name != "scope"}
         scheme, _, basic = self.headers.get("Authorization", "").partition(" ")
         if scheme.lower() == "basic":
@@ -192,7 +194,7 @@ class OAuth(OAuthAuthorizationServerProvider[Code, RefreshToken, AccessToken]):
     """The sign-ins by number, in a 600 file, and in memory whatever is not approved yet. The HTTP server's thread and
     /mcp both change them, so every change holds ``lock``. ``listed`` is replaced whole, as in Tokens."""
 
-    def __init__(self, path: Path, url: str, timezone: datetime.tzinfo, tokens: Tokens):
+    def __init__(self, path: Path, url: str, timezone: datetime.tzinfo, tokens: Tokens) -> None:
         self.path, self.url, self.timezone = path, url, timezone
         self.lock = threading.RLock()
         self.waiting: dict[str, Waiting] = {}
@@ -215,12 +217,15 @@ class OAuth(OAuthAuthorizationServerProvider[Code, RefreshToken, AccessToken]):
             revocation_options=RevocationOptions(enabled=True),
         )
         validate_issuer_url(self.settings.issuer_url)  # here, so that an address routes() would refuse fails at once
+        assert self.settings.resource_server_url is not None  # set just above
         metadata_url = build_resource_metadata_url(self.settings.resource_server_url)
         self.challenge = f'Bearer resource_metadata="{metadata_url}", scope="{SCOPE}"'
 
     def routes(self) -> list[Route]:
         issuer, registration = self.settings.issuer_url, self.settings.client_registration_options
-        metadata = build_metadata(issuer, None, registration, self.settings.revocation_options)
+        revoking, resource = self.settings.revocation_options, self.settings.resource_server_url
+        assert registration is not None and revoking is not None and resource is not None  # all set in __init__
+        metadata = build_metadata(issuer, None, registration, revoking)
         metadata.scopes_supported = [SCOPE]
         methods = ["none", "client_secret_post", "client_secret_basic"]
         metadata.token_endpoint_auth_methods_supported = methods
@@ -240,8 +245,8 @@ class OAuth(OAuthAuthorizationServerProvider[Code, RefreshToken, AccessToken]):
             Route("/.well-known/oauth-authorization-server", MetadataHandler(metadata).handle),
             Route("/token", token, methods=["POST"]),
             Route("/revoke", revoke, methods=["POST"]),
-            *create_auth_routes(self, issuer, None, registration, self.settings.revocation_options),
-            *create_protected_resource_routes(self.settings.resource_server_url, [issuer], [SCOPE]),
+            *create_auth_routes(self, issuer, None, registration, revoking),
+            *create_protected_resource_routes(resource, [issuer], [SCOPE]),
             Route("/approve", self.approve, methods=["GET", "POST"]),
         ]
 
@@ -308,8 +313,8 @@ class OAuth(OAuthAuthorizationServerProvider[Code, RefreshToken, AccessToken]):
 
     def approves(self, typed: object) -> bool:
         with self.lock:
-            right = isinstance(typed, str) and self.login is not None and self.login[0] == digest(plain(typed))
-            if not right or self.login[1] < time.time():
+            login = self.login
+            if not (isinstance(typed, str) and login and login[0] == digest(plain(typed))) or login[1] < time.time():
                 return False
             self.login = None
             return True
@@ -332,6 +337,7 @@ class OAuth(OAuthAuthorizationServerProvider[Code, RefreshToken, AccessToken]):
         if waiting is None:
             return HTMLResponse(PAGE.format(ended), 400, headers=PAGE_HEADERS)
         client, params, error = waiting.client, waiting.params, ""
+        assert params is not None  # authorize() gives a page only together with them
         if request.method == "POST":
             if self.approves(sent.get("code")):
                 del self.waiting[client.client_id]
@@ -357,7 +363,7 @@ class OAuth(OAuthAuthorizationServerProvider[Code, RefreshToken, AccessToken]):
         uri = params.redirect_uri
         where = " on this computer" if is_loopback(uri) else ", an app on this device" if is_app(uri) else ""
         form = FORM.format(
-            name=html.escape(client.client_name),
+            name=html.escape(cast(str, client.client_name)),  # register_client names every client
             target=html.escape(target(uri) + where),
             address=html.escape(str(uri)),
             error=error,
@@ -412,7 +418,8 @@ class OAuth(OAuthAuthorizationServerProvider[Code, RefreshToken, AccessToken]):
             raise AuthorizeError("invalid_request", "state is too long")
         params.resource = None  # checked, and the one other value of any length
         page = secrets.token_urlsafe(16)
-        self.wait(Waiting(client, time.time() + WAITING_LIFE, params, page))
+        own = cast(Client, client)  # what get_client returned
+        self.wait(Waiting(own, time.time() + WAITING_LIFE, params, page))
         return f"/approve?request={page}"
 
     async def load_authorization_code(self, client: OAuthClientInformationFull, authorization_code: str) -> Code | None:
