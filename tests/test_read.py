@@ -37,14 +37,14 @@ ids = itertools.count(100)
 
 
 def now():
-    return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+    return datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
 
 
 def yesterday(hour, minute):
     """Yesterday in Shanghai at hour:minute, as the naive UTC msglog stores."""
     day = datetime.datetime.now(SHANGHAI).date() - datetime.timedelta(days=1)
     local = datetime.datetime.combine(day, datetime.time(hour, minute), SHANGHAI)
-    return local.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+    return local.astimezone(datetime.UTC).replace(tzinfo=None)
 
 
 @pytest.fixture

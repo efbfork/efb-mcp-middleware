@@ -23,7 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPMessage, HTTPResponse
 from itertools import zip_longest
 from time import monotonic
-from typing import IO, TYPE_CHECKING, Any, BinaryIO, NamedTuple, cast
+from typing import IO, TYPE_CHECKING, Any, BinaryIO, NamedTuple, cast, override
 from urllib.parse import urlsplit
 
 import magic
@@ -73,6 +73,7 @@ START = 64 * 1024  # bytes read at most of a file that is only described
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    @override
     def redirect_request(
         self, req: urllib.request.Request, fp: IO[bytes], code: int, msg: str, headers: HTTPMessage, newurl: str
     ) -> None:  # no answer may send the request on to another address

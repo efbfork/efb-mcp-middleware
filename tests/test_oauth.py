@@ -512,7 +512,8 @@ def test_nothing_a_stranger_sends_is_kept_at_any_length(efb, caplog):
     assert efb_oauth(efb).waiting[client.id] is kept
     for name, status in (("Host", 421), ("Origin", 403)):
         assert client.http.post("/token", headers={name: "x" * 10_000}).status_code == status
-        assert f"Invalid {name} header: xxx" in caplog.messages[-1] and len(caplog.messages[-1]) == 200
+        refused = caplog.messages[-1]  # newer mcp releases quote the header
+        assert re.search(f"Invalid {name} header: '?xxx", refused) and len(refused) == 200
 
 
 def efb_oauth(efb):

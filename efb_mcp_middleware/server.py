@@ -110,7 +110,7 @@ QUERY = re.compile(rf"(?:part=([0-9]{{1,4}})&)?{KEY.pattern}")  # all that a URL
 
 def shortened(record: logging.LogRecord) -> bool:
     """The SDK logs a Host or Origin it refuses in full, and on the paths of the sign-in anybody can send one."""
-    record.msg = str(record.msg)[:200]
+    record.msg, record.args = record.getMessage()[:200], ()  # the header may be among the arguments
     return True
 
 
@@ -224,7 +224,7 @@ def compact(result: object) -> object:
     return to_json(result, fallback=str).decode() if isinstance(result, dict) else result
 
 
-async def unless_given_up(request: Request | None, stop: Callable[[], object], work: Callable[[], Awaitable[T]]) -> T:
+async def unless_given_up[T](request: Request | None, stop: Callable[[], object], work: Callable[[], Awaitable[T]]) -> T:
     """What ``work`` returns. When the client gives up, ``work`` is cancelled and ``stop`` called: cancelling alone waits
     for the thread that runs a query. The SDK cancels a call for a cancel notice, but for a lost connection only from
     protocol 2026-07-28 on, so that is looked for here too."""

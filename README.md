@@ -54,7 +54,7 @@ locally; the optional [Cloudflare section](#public-https-cloudflare-access) puts
 
 ## Requirements
 
-- Python 3.10 or newer, ehforwarderbot 2.1.1 or newer.
+- Python 3.12 or newer, ehforwarderbot 2.1.1 or newer.
 - ETM from the Ovler-Young fork, installed in the same environment. The plugin imports its message log models and
   its `bot_manager`, so it does not work with the ETM release on PyPI. It does not list ETM as a dependency, so
   installing the plugin never replaces the ETM you run.

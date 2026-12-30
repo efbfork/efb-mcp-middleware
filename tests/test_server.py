@@ -88,7 +88,7 @@ class FakeBotManager:
 
 
 def now():
-    return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+    return datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
 
 
 def add(master_id, text, minutes_ago, media_type="Text", file_id=None, mime=None, misc=None, who="10001", kind=None):

@@ -16,7 +16,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import cast, override
 from urllib.parse import unquote
 
 from mcp.server.auth.handlers.metadata import MetadataHandler
@@ -134,6 +134,7 @@ def is_allowed(uri: AnyUrl) -> bool:
 class Client(OAuthClientInformationFull):
     """A registered client. Its secret, if it has one, is kept as SHA-256; see ClientRequest."""
 
+    @override
     def validate_scope(self, requested_scope: str | None) -> list[str]:
         """There is one scope, and a client gets it whatever it asks for; the answer with the tokens says so."""
         return [SCOPE]
@@ -152,6 +153,7 @@ class SignIn(BaseModel):
     refresh: str
     expires: int
 
+    @override
     def __str__(self) -> str:
         """As /mcp lists it."""
         return f"{self.client.client_name}, for {self.redirect_host}, since {self.created}"
@@ -180,6 +182,7 @@ class ClientRequest(Request):
     if they came in a Basic header or there is no secret; with the secret hashed, as it is stored; and without a scope."""
 
     # Starlette's form() can also be entered with async with; the SDK's handlers only await it.
+    @override
     async def form(self, **limits: int) -> FormData:  # pyrefly: ignore[bad-override]
         fields = {name: value for name, value in (await super().form(**limits)).items() if name != "scope"}
         scheme, _, basic = self.headers.get("Authorization", "").partition(" ")
