@@ -110,7 +110,7 @@ QUERY = re.compile(rf"(?:part=([0-9]{{1,4}})&)?{KEY.pattern}")  # all that a URL
 
 def shortened(record: logging.LogRecord) -> bool:
     """The SDK logs a Host or Origin it refuses in full, and on the paths of the sign-in anybody can send one."""
-    record.msg = str(record.msg)[:200]
+    record.msg, record.args = record.getMessage()[:200], ()  # the header may be among the arguments
     return True
 
 
