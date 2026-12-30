@@ -217,12 +217,12 @@ def parse_message_id(text: str) -> tuple[str, int | None]:
 
 
 def _now() -> datetime.datetime:
-    return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+    return datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
 
 
 def _cursor(time: datetime.datetime) -> str:
     """A time to pass back, to the microsecond so that no row falls between two calls."""
-    return time.replace(tzinfo=datetime.timezone.utc).isoformat()
+    return time.replace(tzinfo=datetime.UTC).isoformat()
 
 
 def _resume(place: str | datetime.datetime, border: datetime.datetime | None, later: bool) -> str:
@@ -1096,7 +1096,7 @@ class Reader:
             if message["id"] in posts:
                 raw, published, name = posts[message["id"]]
                 message["text"] = qzone.text(raw)
-                message["original_time"] = self._out(datetime.datetime.fromtimestamp(published, datetime.timezone.utc))
+                message["original_time"] = self._out(datetime.datetime.fromtimestamp(published, datetime.UTC))
                 message["from"]["name"] = name
         return True
 
@@ -1412,7 +1412,7 @@ class Reader:
         }
 
     def _out(self, time: datetime.datetime) -> str:
-        return time.replace(tzinfo=datetime.timezone.utc).astimezone(self.tz).isoformat(timespec="seconds")
+        return time.replace(tzinfo=datetime.UTC).astimezone(self.tz).isoformat(timespec="seconds")
 
     def _utc(self, value: str) -> datetime.datetime:
         """A time the agent gave (ISO 8601, "2026-12-16 21:30", "昨天 21:30", "今天 21:30" or "21:30"; without an
@@ -1435,4 +1435,4 @@ class Reader:
             raise ValueError(f"Not a time: {value!r}") from None
         if moment.tzinfo is None:
             moment = moment.replace(tzinfo=self.tz)
-        return moment.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+        return moment.astimezone(datetime.UTC).replace(tzinfo=None)

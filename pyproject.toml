@@ -42,7 +42,7 @@ include = ["efb_mcp_middleware*"]
 
 [tool.ruff]
 line-length = 120
-target-version = "py310"
+target-version = "py312"
 
 [tool.pyrefly]
 preset = "strict"
