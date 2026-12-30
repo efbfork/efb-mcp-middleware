@@ -1428,7 +1428,7 @@ class Reader:
                 clock = datetime.datetime.strptime(text, "%H:%M:%S" if text.count(":") == 2 else "%H:%M").time()
                 moment = datetime.datetime.combine(day or today, clock)
             elif day is None and ISO_DAY.match(text):
-                moment = datetime.datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
+                moment = datetime.datetime.fromisoformat(text)
             else:
                 raise ValueError
         except ValueError:
